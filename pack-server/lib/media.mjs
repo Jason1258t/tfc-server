@@ -128,5 +128,14 @@ export async function openMedia(dataDir, { maxFile, maxTotal, minFree }) {
     }
     throw new HttpError(404, 'Нет такого адреса файла');
   }
-  return { ...storage, put, route };
+  return {
+    ...storage,
+    put,
+    route,
+    close() {
+      clearInterval(heartbeat);
+      for (const res of clients) res.end();
+      clients.clear();
+    },
+  };
 }

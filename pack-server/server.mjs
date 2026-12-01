@@ -876,6 +876,7 @@ for (const sig of ['SIGINT', 'SIGTERM'])
     stopping = true;
     console.log('Остановка: ожидаю завершения очереди заданий', jobs.busy());
     const drained = jobs.drain();
+    media.close();
     const closed = new Promise((resolve) => server.close(resolve));
     await drained;
     console.log('Все задания завершены; останавливаю сервер');
