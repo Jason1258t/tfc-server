@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Readable } from 'node:stream';
 import { HttpError } from './util.mjs';
 import { inspectSchematic } from './schematic-nbt.mjs';
 
@@ -44,13 +45,11 @@ const VERSION_RE = /^[0-9][\w.+-]{0,39}$/;
 /** Бета аддона — хвост после номера (2.7.0-beta.3), как isPrerelease в packages/core/src/addonVersions.ts */
 const isPrerelease = (v) => /^v?[\d.]+[^\d.+]/.test(String(v ?? '').trim());
 const JAR_RE = /^[\w.+-]+\.jar$/;
-/** Кусок файла в Firestore (исходники схем) — как у сайта (packages/core/src/files.config.ts) */
-const FILE_CHUNK = 700 * 1024;
 const ID_ABC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 /** id документа как у Firestore: 20 знаков */
 const randomId = () => [...randomBytes(20)].map((b) => ID_ABC[b % ID_ABC.length]).join('');
 
-export function openSite(dataDir, { repoDir, ttlMs = 5 * 60_000, docsUrl }) {
+export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl }) {
   const filesDir = path.join(dataDir, 'site-files');
   let rest = null;
 
@@ -209,6 +208,7 @@ export function openSite(dataDir, { repoDir, ttlMs = 5 * 60_000, docsUrl }) {
   /** Исходник схемы: files/{id} + files/{id}/chunks/{n} (пакет firestore-files) → диск; только файлы схем */
   async function filePath(id) {
     if (!FILE_ID_RE.test(id)) throw new HttpError(400, 'Неверный id файла');
+    if (media?.get(id)) return media.contentPath(id);
     const target = path.join(filesDir, id);
     if (fs.existsSync(target)) return target;
     const { items } = await schematics();
@@ -309,39 +309,17 @@ export function openSite(dataDir, { repoDir, ttlMs = 5 * 60_000, docsUrl }) {
     const id = m.id ?? randomId();
     const fileId = randomId();
     const now = Date.now();
-    const chunks = Math.ceil(bytes.length / FILE_CHUNK);
-    const fileUrl = `/files/${fileId}`;
-    const cleanup = async () => {
-      for (let i = 0; i < chunks; i++) await api(`${fileUrl}/chunks/${i}`, { method: 'DELETE' }).catch(() => {});
-      await api(fileUrl, { method: 'DELETE' }).catch(() => {});
-    };
-    await api(`${fileUrl}?currentDocument.exists=false`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        fields: toFields({
-          name: m.fileName,
-          size: bytes.length,
-          type: 'application/octet-stream',
-          chunks,
-          complete: false,
-          createdAt: now,
-          sha256: info.sha256,
-          author: who.name,
-          taskId: null,
-        }),
-      }),
+    if (!media) throw new HttpError(503, 'Хранилище медиа не подключено');
+    const cleanup = () => media.remove(fileId);
+    await media.put(Readable.from([bytes]), {
+      id: fileId,
+      name: m.fileName,
+      type: 'application/octet-stream',
+      sha256: info.sha256,
+      author: who.name,
+      taskId: null,
     });
     try {
-      for (let i = 0; i < chunks; i++)
-        await api(`${fileUrl}/chunks/${i}`, {
-          method: 'PATCH',
-          body: JSON.stringify({
-            fields: {
-              i: { integerValue: String(i) },
-              data: { bytesValue: bytes.subarray(i * FILE_CHUNK, (i + 1) * FILE_CHUNK).toString('base64') },
-            },
-          }),
-        });
       const data = {
         fileId,
         fileSize: bytes.length,
@@ -363,15 +341,11 @@ export function openSite(dataDir, { repoDir, ttlMs = 5 * 60_000, docsUrl }) {
             }),
       };
       const fullName = (suffix) => `${fsr.docs.replace(/^.*\/v1\//, '')}${suffix}`;
-      // Файл становится доступным одновременно с карточкой; ревизия защищает и от правки в браузере.
+      // Исходник уже записан в медиа; ревизия защищает карточку от правки в браузере.
       const result = await api(':commit', {
         method: 'POST',
         body: JSON.stringify({
           writes: [
-            {
-              update: { name: fullName(fileUrl), fields: { complete: { booleanValue: true } } },
-              updateMask: { fieldPaths: ['complete'] },
-            },
             {
               update: { name: fullName(`/schematics/${id}`), fields: toFields(data) },
               ...(old ? { updateMask: { fieldPaths: Object.keys(data) } } : {}),
@@ -384,7 +358,7 @@ export function openSite(dataDir, { repoDir, ttlMs = 5 * 60_000, docsUrl }) {
       return {
         id,
         fileId,
-        revision: result.writeResults?.[1]?.updateTime,
+        revision: result.writeResults?.[0]?.updateTime,
         url: 'https://tfc-plans-fd2c.web.app/schematics',
       };
     } catch (e) {
