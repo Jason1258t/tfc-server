@@ -1,0 +1,24 @@
+[Unit]
+Description=Очистка просроченных заходов TFC Studio
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tfcpack
+Group=tfcpack
+WorkingDirectory=/opt/tfc-plans
+Environment=GOOGLE_APPLICATION_CREDENTIALS=/etc/tfc-pack/firebase-sa.json
+ExecStart=/usr/bin/node /opt/tfc-plans/scripts/visits-cleanup.mjs --apply
+TimeoutStartSec=15min
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=128M

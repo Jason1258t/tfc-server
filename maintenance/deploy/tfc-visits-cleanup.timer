@@ -1,0 +1,11 @@
+[Unit]
+Description=Ежедневная очистка заходов TFC Studio
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+RandomizedDelaySec=15min
+Persistent=true
+Unit=tfc-visits-cleanup.service
+
+[Install]
+WantedBy=timers.target
