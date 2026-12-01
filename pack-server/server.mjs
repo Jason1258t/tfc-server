@@ -74,6 +74,7 @@ import { openStore } from './lib/store.mjs';
 import { openNeoforge } from './lib/neoforge.mjs';
 import { openPrintChecks } from './lib/print-checks.mjs';
 import { openReports } from './lib/reports.mjs';
+import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 
@@ -100,6 +101,11 @@ const dev = openDev(config.dataDir, {
 });
 const reports = openReports(config.dataDir, {
   maxTotal: Number(env.REPORTS_MAX_BYTES ?? 5 * 1024 ** 3),
+  minFree: config.minFreeBytes,
+});
+const media = await openMedia(path.join(config.dataDir, 'media'), {
+  maxFile: Number(env.MEDIA_FILE_MAX_BYTES ?? 25 * 1024 ** 2),
+  maxTotal: Number(env.MEDIA_MAX_BYTES ?? 5 * 1024 ** 3),
   minFree: config.minFreeBytes,
 });
 /** Страница «Разработка» сайта: откуда пускать (CORS) и чей вход принимать */
@@ -132,6 +138,7 @@ const jobs = openJobs(config.dataDir, {
 });
 const site = openSite(config.dataDir, {
   repoDir,
+  media,
   ttlMs: Number(env.SITE_CACHE_SEC ?? 300) * 1000,
   docsUrl: env.SITE_DOCS_URL, // для проверки на заглушке Firestore
 });
@@ -196,7 +203,7 @@ function devCors(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Authorization, Content-Type, X-Firebase-AppCheck, X-File-Name, X-File-Sha256, X-File-By',
+    'Authorization, Content-Type, X-Firebase-AppCheck, X-File-Name, X-File-Sha256, X-File-By, X-File-Meta',
   );
   res.setHeader('Access-Control-Max-Age', '86400');
 }
@@ -451,6 +458,17 @@ async function handle(req, res) {
     if (req.method !== 'POST' || parts.length !== 2 || !action) throw new HttpError(404, 'Нет такого адреса');
     const who = await authorize(req, action === 'recheck' ? 'admin' : 'worker');
     return json(res, 200, await printChecks[action](await readJsonBody(req), who));
+  }
+
+  // --- общее хранилище медиа сайта; авторизация та же, что у dev-вложений
+  if (parts[0] === 'files') {
+    devCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
+    await authorizeDev(req);
+    return media.route(req, res, parts.map(decodeURIComponent));
   }
 
   // --- задачи разработки

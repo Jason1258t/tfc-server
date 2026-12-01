@@ -4,7 +4,7 @@
 #   sudo bash deploy/install.sh                       — обновление кода (настройки, сборку и ключи не трогает)
 # Порты 80/443 заняты — свой порт и сертификат через DuckDNS (см. server/common/caddy-site.sh):
 #   sudo HTTPS_PORT=8443 DUCKDNS_TOKEN_FILE=/etc/tfc-pack/duckdns.token bash deploy/install.sh pack.duckdns.org
-# Можно ставить рядом с сервером файлов: другая служба, другой порт, свой блок в Caddy.
+# Файлы сайта и dev-вложения обслуживаются той же службой, отдельного порта нет.
 set -euo pipefail
 
 DOMAIN="${1:-}"

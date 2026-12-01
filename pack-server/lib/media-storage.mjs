@@ -1,5 +1,5 @@
 /**
- * Файлы на диске. Раскладка (её же понимает scripts/files-migrate.mjs как «dir:<папка>»):
+ * Файлы на диске. Файлы сайта внутри сервера сборки; отдельной службы нет. Раскладка:
  *   <DATA_DIR>/files/<id>.json  — запись: { id, name, size, type, createdAt, sha256, ...свои поля }
  *   <DATA_DIR>/files/<id>.bin   — содержимое
  *   <DATA_DIR>/tmp/             — недописанные загрузки
@@ -12,6 +12,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
+import { HttpError } from './util.mjs';
 
 export const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -26,13 +27,6 @@ export function newId() {
     if (id.length === 20) break;
   }
   return id.length === 20 ? id : newId();
-}
-
-export class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
 }
 
 export async function openStorage(dataDir) {
@@ -83,8 +77,9 @@ export async function openStorage(dataDir) {
      * Принимает поток содержимого. maxSize — обрыв с 413, sha256 — сверка (409 при расхождении).
      * fields: { id?, name, type, createdAt?, ...свои }. Существующий id перезаписывается (импорт).
      */
-    async put(stream, { maxSize, sha256, ...fields }) {
+    async put(stream, { maxSize, maxTotal, minFree = 0, sha256, ...fields }) {
       const id = fields.id ?? newId();
+      if (records.has(id)) throw new HttpError(409, 'Файл с таким id уже существует');
       if (!ID_RE.test(id)) throw new HttpError(400, 'Недопустимый id');
       const tmp = path.join(tmpDir, `${id}.${randomBytes(4).toString('hex')}.bin`);
       const hash = createHash('sha256');
@@ -102,6 +97,10 @@ export async function openStorage(dataDir) {
         const digest = hash.digest('hex');
         if (sha256 && sha256.toLowerCase() !== digest)
           throw new HttpError(409, 'Не совпала контрольная сумма — файл повредился при передаче');
+        const used = [...records.values()].reduce((sum, record) => sum + record.size, 0);
+        if (maxTotal != null && used + size > maxTotal) throw new HttpError(507, 'Хранилище файлов сайта заполнено');
+        const disk = await fsp.statfs(dataDir);
+        if (disk.bavail * disk.bsize < minFree) throw new HttpError(507, 'На диске сервера мало места');
         const rec = { ...fields, id, size, sha256: digest, createdAt: fields.createdAt ?? Date.now() };
         await fsp.rename(tmp, binPath(id));
         await writeJson(jsonPath(id), rec);
