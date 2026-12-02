@@ -13,6 +13,7 @@ const { task, attempt, project, config } = input;
 const resultFile = path.join(attempt.dir, 'result.json');
 const logFile = path.join(attempt.dir, 'output.log');
 let secrets = [];
+const proxySecrets = [];
 let written = 0,
   toolUsed = false,
   agentStarted = false,
@@ -21,6 +22,8 @@ let written = 0,
   errorEvent = null,
   retryAfterMs = 0;
 function redact(text) {
+  for (const secret of [...proxySecrets].sort((a, b) => b.length - a.length))
+    if (secret) text = text.replaceAll(secret, '[скрыто]');
   for (const secret of secrets) if (secret.length >= 8) text = text.replaceAll(secret, '[скрыто]');
   return text.replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+/g, '[скрыто]');
 }
@@ -72,8 +75,30 @@ async function main() {
     CI: '1',
   };
   secrets = Object.entries(env)
-    .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD/.test(k))
+    .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD|PROXY/.test(k))
     .map(([, v]) => v);
+  for (const [name, value] of Object.entries(env)) {
+    if (!/PROXY$/i.test(name)) continue;
+    try {
+      const proxy = new URL(value);
+      const parts = [
+        value,
+        proxy.username,
+        proxy.password,
+        decodeURIComponent(proxy.username),
+        decodeURIComponent(proxy.password),
+      ];
+      if (proxy.username || proxy.password)
+        parts.push(
+          Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64'),
+        );
+      for (const part of parts) {
+        if (part) proxySecrets.push(part, JSON.stringify(part).slice(1, -1));
+      }
+    } catch {
+      /* NO_PROXY — список адресов, а не URL. */
+    }
+  }
   for (const p of [
     env.GOOGLE_APPLICATION_CREDENTIALS,
     env.TFC_FIRESTORE_KEY,

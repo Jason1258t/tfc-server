@@ -54,7 +54,7 @@ const [home,root]=process.argv.slice(2);
 const token=randomBytes(32).toString('hex');
 fs.writeFileSync(home+'/.config/ocw/config.json',JSON.stringify({token,stateDir:root+'/control',agentHome:home,
  environmentFile:home+'/.config/tfc/worker.env',opencode:'/opt/ocw-tools/bin/opencode',
- model:'nvidia/deepseek-ai/deepseek-v3.1',workflowRepo:root+'/projects/tfc-plans',
+ model:'nvidia/minimaxai/minimax-m3.1-flash',workflowRepo:root+'/projects/tfc-plans',
  hostContext:'Minecraft Stand установлен на том же test1a под пользователем master. Не меняй его службы и очереди; доступ для живой приёмки отслеживается в #468.',projects:{'tfc-plans':{repo:root+'/projects/tfc-plans'}}},null,2),{mode:0o600});
 fs.writeFileSync(home+'/.config/ocw/client.json',JSON.stringify({url:'http://127.0.0.1:8790',token,project:'tfc-plans'},null,2),{mode:0o600});
 JS
@@ -71,7 +71,7 @@ if [[ ! -f "$worker_home/.config/opencode/opencode.json" ]]; then
       "env": ["NVIDIA_API_KEY"],
       "name": "NVIDIA",
       "settings": { "baseURL": "https://integrate.api.nvidia.com/v1" },
-      "models": { "deepseek-ai/deepseek-v3.1": { "name": "DeepSeek V3.1" } }
+      "models": { "minimaxai/minimax-m3.1-flash": { "name": "MiniMax M3.1 Flash" } }
     }
   }
 }

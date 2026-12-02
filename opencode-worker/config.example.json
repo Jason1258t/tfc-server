@@ -6,7 +6,7 @@
   "agentHome": "/var/lib/ocworker/agent",
   "environmentFile": "/var/lib/ocworker/agent/.config/tfc/worker.env",
   "opencode": "/opt/ocw-tools/bin/opencode",
-  "model": "nvidia/deepseek-ai/deepseek-v3.1",
+  "model": "nvidia/minimaxai/minimax-m3.1-flash",
   "projects": {
     "tfc-plans": {
       "repo": "/var/lib/ocworker/projects/tfc-plans"
