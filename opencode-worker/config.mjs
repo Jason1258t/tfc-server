@@ -1,0 +1,92 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+export const defaultConfigPath = () => process.env.OCW_CONFIG ?? path.join(os.homedir(), '.config/ocw/config.json');
+export function loadConfig(file = defaultConfigPath()) {
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const config = {
+    host: '127.0.0.1',
+    port: 8790,
+    pollMs: 3000,
+    maxAttempts: 3,
+    retryBaseMs: 30000,
+    retryMaxMs: 900000,
+    timeoutMs: 7200000,
+    idleTimeoutMs: 1200000,
+    logMaxBytes: 32 * 1024 * 1024,
+    memoryHigh: '3G',
+    memoryMax: '4G',
+    memorySwapMax: '256M',
+    cpuQuota: '400%',
+    busyCpuQuota: '100%',
+    ioReadMax: '20M',
+    ioWriteMax: '10M',
+    disk: '/dev/sda',
+    minAvailableMiB: 6144,
+    criticalAvailableMiB: 1536,
+    resumeAvailableMiB: 7168,
+    criticalGraceMs: 60000,
+    settleMs: 15000,
+    memoryPsiMax: 10,
+    swapFreeMinMiB: 512,
+    minecraftPattern: 'net\\.minecraft|neoforge.*(?:server|client)|minecraft.*(?:server|client)|@.*(?:unix|win)_args',
+    opencode: 'opencode',
+    model: '',
+    agentName: 'OpenCode',
+    ...raw,
+  };
+  if (!['127.0.0.1', '::1'].includes(config.host) && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(config.host))
+    throw new Error('HTTP разрешён только на loopback или IPv4 Tailscale');
+  if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Неверный порт');
+  if (typeof config.token !== 'string' || config.token.length < 32) throw new Error('Нужен token длиной не менее 32');
+  for (const key of ['stateDir', 'environmentFile'])
+    if (typeof config[key] !== 'string' || !path.isAbsolute(config[key])) throw new Error(`Нужен абсолютный ${key}`);
+  if (!config.projects || !Object.keys(config.projects).length) throw new Error('Нужен список projects');
+  for (const [name, project] of Object.entries(config.projects)) {
+    if (!/^[a-z][a-z0-9-]{0,40}$/.test(name) || !path.isAbsolute(project.repo ?? ''))
+      throw new Error('Неверный проект');
+    project.repo = fs.realpathSync(project.repo);
+  }
+  for (const key of [
+    'pollMs',
+    'maxAttempts',
+    'retryBaseMs',
+    'retryMaxMs',
+    'timeoutMs',
+    'idleTimeoutMs',
+    'logMaxBytes',
+    'minAvailableMiB',
+    'criticalAvailableMiB',
+    'resumeAvailableMiB',
+    'criticalGraceMs',
+    'settleMs',
+    'memoryPsiMax',
+    'swapFreeMinMiB',
+  ])
+    if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
+  if (!Number.isInteger(config.maxAttempts) || config.maxAttempts > 10 || config.pollMs < 250)
+    throw new Error('maxAttempts: 1–10, pollMs: от 250');
+  if (config.criticalAvailableMiB >= config.minAvailableMiB || config.minAvailableMiB > config.resumeAvailableMiB)
+    throw new Error('Пороги памяти: critical < min <= resume');
+  new RegExp(config.minecraftPattern, 'i');
+  config.file = path.resolve(file);
+  config.stateDir = path.resolve(config.stateDir);
+  fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  return config;
+}
+
+export function readEnvironment(file) {
+  const result = {};
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const m = line.match(/^([A-Z_][A-Z_0-9]*)=(.*)$/);
+    if (!m) throw new Error('Файл окружения: ожидается KEY=value');
+    let value = m[2];
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+      value = value.slice(1, -1);
+    if (value.includes('\0')) throw new Error('Недопустимое значение окружения');
+    result[m[1]] = value;
+  }
+  return result;
+}

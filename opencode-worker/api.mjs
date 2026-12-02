@@ -1,0 +1,76 @@
+import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+
+function authorised(header, token) {
+  const actual = Buffer.from(header ?? '');
+  const expected = Buffer.from(`Bearer ${token}`);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+async function body(req) {
+  let size = 0;
+  const parts = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 70000) throw Object.assign(new Error('Запрос слишком большой'), { statusCode: 413 });
+    parts.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(parts).toString() || '{}');
+  } catch {
+    throw new Error('Неверный JSON');
+  }
+}
+export function createApi(worker) {
+  const { config, store } = worker;
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const reply = (code, value) => {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(value));
+    };
+    if (!authorised(req.headers.authorization, config.token)) return reply(401, { error: 'Нужен Bearer token' });
+    // Браузерный доступ появится отдельным этапом вместе с интерфейсом сайта.
+    if (req.headers.origin) return reply(403, { error: 'Запросы из браузера пока отключены' });
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (req.method === 'GET') {
+        if (url.pathname === '/status') return reply(200, worker.status());
+        if (url.pathname === '/resources') return reply(200, worker.resources());
+        if (url.pathname === '/tasks') {
+          const status = url.searchParams.get('status');
+          return reply(
+            200,
+            store.list().filter((t) => !status || status.split(',').includes(t.status)),
+          );
+        }
+        if (parts[0] === 'tasks' && parts.length === 2) return reply(200, store.get(parts[1]));
+        if (parts[0] === 'tasks' && parts.length === 3 && parts[2] === 'logs')
+          return reply(200, { text: worker.logs(parts[1], url.searchParams.get('attempt')) });
+      }
+      if (req.method === 'POST') {
+        if (url.pathname === '/tasks') {
+          const data = await body(req);
+          if (!Object.hasOwn(config.projects, data.project ?? '')) throw new Error('Неизвестный project');
+          return reply(201, store.add(data.project, data.text));
+        }
+        if (url.pathname === '/pause' || url.pathname === '/resume') {
+          store.pause(url.pathname === '/pause');
+          return reply(200, worker.status());
+        }
+        if (parts[0] === 'tasks' && parts.length === 3) {
+          if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));
+          if (parts[2] === 'retry') return reply(200, await worker.retry(parts[1]));
+        }
+      }
+      reply(404, { error: 'Маршрут не найден' });
+    } catch (e) {
+      reply(e.statusCode ?? 400, { error: e.message });
+    }
+  });
+  server.requestTimeout = 15000;
+  server.headersTimeout = 10000;
+  server.timeout = 120000;
+  return server;
+}

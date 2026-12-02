@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+import { git, run } from './process.mjs';
+import { readEnvironment } from './config.mjs';
+import { retryAfter } from './retry.mjs';
+
+const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { task, attempt, project, config } = input;
+const resultFile = path.join(attempt.dir, 'result.json');
+const logFile = path.join(attempt.dir, 'output.log');
+let secrets = [];
+let written = 0,
+  toolUsed = false,
+  agentStarted = false,
+  sessionId = null,
+  lastText = '',
+  errorEvent = null,
+  retryAfterMs = 0;
+function redact(text) {
+  for (const secret of secrets) if (secret.length >= 8) text = text.replaceAll(secret, '[скрыто]');
+  return text.replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+/g, '[скрыто]');
+}
+function log(text) {
+  fs.writeFileSync(path.join(attempt.dir, 'heartbeat'), String(Date.now()), { mode: 0o600 });
+  const value = redact(text);
+  if (written + Buffer.byteLength(value) <= config.logMaxBytes) {
+    fs.appendFileSync(logFile, value, { mode: 0o600 });
+    written += Buffer.byteLength(value);
+  }
+}
+function save(result) {
+  const out = {
+    ...result,
+    sessionId,
+    toolUsed,
+    agentStarted,
+    finishedAt: Date.now(),
+    result: redact(lastText).slice(-60000),
+  };
+  fs.writeFileSync(resultFile + '.tmp', JSON.stringify(out, null, 2), { mode: 0o600 });
+  fs.renameSync(resultFile + '.tmp', resultFile);
+}
+async function dev(env, method, endpoint, body) {
+  if (!env.TFC_PACK_URL || !env.TFC_PACK_TOKEN) throw new Error('Не настроен dev tracker');
+  const response = await fetch(env.TFC_PACK_URL.replace(/\/$/, '') + '/dev/' + endpoint, {
+    method,
+    headers: { Authorization: `Bearer ${env.TFC_PACK_TOKEN}`, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify({ ...body, by: config.agentName }) : undefined,
+    signal: AbortSignal.timeout(20000),
+  });
+  const out = await response.json();
+  if (!response.ok)
+    throw Object.assign(new Error(`Dev tracker HTTP ${response.status}: ${out.error ?? 'ошибка'}`), {
+      retryAfterMs: retryAfter(response.headers.get('retry-after')),
+    });
+  return out;
+}
+async function main() {
+  const env = {
+    ...process.env,
+    ...readEnvironment(config.environmentFile),
+    TFC_AGENT_NICK: config.agentName,
+    HOME: config.agentHome,
+    XDG_CONFIG_HOME: path.join(config.agentHome, '.config'),
+    XDG_DATA_HOME: path.join(config.agentHome, '.local/share'),
+    XDG_CACHE_HOME: path.join(config.agentHome, '.cache'),
+    GIT_TERMINAL_PROMPT: '0',
+    CI: '1',
+  };
+  secrets = Object.entries(env)
+    .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD/.test(k))
+    .map(([, v]) => v);
+  for (const p of [
+    env.GOOGLE_APPLICATION_CREDENTIALS,
+    env.TFC_FIRESTORE_KEY,
+    path.join(env.XDG_DATA_HOME, 'opencode/auth.json'),
+  ].filter(Boolean)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+      function collect(v) {
+        if (typeof v === 'string' && v.length >= 16) secrets.push(v);
+        else if (v && typeof v === 'object') Object.values(v).forEach(collect);
+      }
+      collect(data);
+    } catch {
+      /* Отсутствие ключа будет видно при обращении к провайдеру. */
+    }
+  }
+  // OpenCode 2 хранит ключи в собственной БД; получаем их через штатный CLI только для редактирования логов.
+  const credentials = await run(config.opencode, ['auth', 'export', '--standalone'], {
+    cwd: config.agentHome,
+    env,
+    timeout: 20000,
+  });
+  function collectCredentials(value) {
+    if (typeof value === 'string' && value.length >= 8) secrets.push(value, JSON.stringify(value).slice(1, -1));
+    else if (value && typeof value === 'object') Object.values(value).forEach(collectCredentials);
+  }
+  collectCredentials(JSON.parse(credentials.stdout));
+  await git(project.repo, 'fetch', 'origin', 'main');
+  if (
+    (await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main' ||
+    (await git(project.repo, 'status', '--porcelain')).stdout.trim()
+  )
+    throw new Error('Основной clone должен быть чистым и на main');
+  await git(project.repo, 'merge', '--ff-only', 'origin/main');
+  await dev(env, 'POST', `tasks/${task.devId}/start`, {
+    branch: attempt.branch,
+    note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.`,
+  });
+  const detail = await dev(env, 'GET', `tasks/${task.devId}?notes=20`);
+  await git(project.repo, 'worktree', 'add', '-b', attempt.branch, attempt.worktree, 'main');
+  const base = (await git(attempt.worktree, 'rev-parse', 'HEAD')).stdout.trim();
+  fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
+  if (fs.existsSync(path.join(project.repo, '.env.local')))
+    fs.copyFileSync(path.join(project.repo, '.env.local'), path.join(attempt.worktree, '.env.local'));
+  if (
+    fs.existsSync(path.join(attempt.worktree, '.gitmodules')) &&
+    fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
+  )
+    await git(attempt.worktree, 'submodule', 'update', '--init', 'tools');
+  const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
+Работай по AGENTS.md и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
+Пользователь явно разрешил стандартный выпуск для задач этой очереди. Соблюдай ограничения и отдельные подтверждения, которые требуют навыки.
+Dev-задача уже взята от имени ${config.agentName}; отдельный worktree уже создан: ${attempt.worktree}, ветка ${attempt.branch}.
+Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
+Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main. Не бери другие dev-задачи.
+Для shell MCP используй node scripts/mcp-call.mjs. Доступны npm, git и средства деплоя сайта.
+Если для нужного деплоя нет инструмента, доступа или среды, создай dev-задачу (dev_create) с описанием:
+что задеплоить; исходный репозиторий, ветка, полный SHA/артефакт; целевой сервер/сервис/путь;
+точные команды и порядок; чего не хватает; как проверить. Свяжи её с исходной задачей и укажи ссылку в итоговом отчёте.
+Не выдавай отложенный деплой за выполненный. Не меняй настройки очереди, systemd и чужих служб. Не выводи секреты.
+После выполнения сохрани итоговый отчёт, результаты проверок и сведения о выпуске в dev tracker согласно навыкам.
+Если требуется ответ человека — зафиксируй блокировку в tracker и завершись с пояснением; не жди ввода бесконечно.
+
+Исходный текст пользователя:
+${task.text}
+
+Текущая карточка из dev tracker:
+${JSON.stringify(detail, null, 2)}
+`;
+  const promptFile = path.join(attempt.dir, 'prompt.txt');
+  fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
+  fs.writeFileSync(path.join(attempt.dir, 'agent-started'), String(Date.now()), { mode: 0o600 });
+  agentStarted = true;
+  const child = spawn(
+    config.opencode,
+    [
+      'run',
+      '--standalone',
+      '--auto',
+      '--format',
+      'json',
+      '--model',
+      config.model,
+      '--title',
+      `Dev #${task.devId} / ${task.id}`,
+      '--file',
+      promptFile,
+      'Выполни задачу и инструкции из приложенного файла.',
+    ],
+    { cwd: attempt.worktree, env, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const consume = (stream, structured) => {
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    lines.on('line', (line) => {
+      log(line.slice(0, 1048576) + '\n');
+      if (!structured) return;
+      try {
+        const event = JSON.parse(line);
+        sessionId = event.sessionID ?? event.sessionId ?? event.session?.id ?? sessionId;
+        if (event.type?.includes('tool') || event.part?.type === 'tool') toolUsed = true;
+        if (event.type === 'error' || event.part?.type === 'error') errorEvent = redact(JSON.stringify(event));
+        if (event.type === 'text' || event.part?.type === 'text')
+          lastText += (event.part?.text ?? event.text ?? '') + '\n';
+        lastText = lastText.slice(-60000);
+        const retry = event.error?.retryAfter ?? event.retryAfter ?? event.error?.headers?.['retry-after'];
+        if (retry !== undefined) retryAfterMs = retryAfter(retry);
+      } catch {
+        /* Диагностика OpenCode может содержать обычный текст. */
+      }
+    });
+    return new Promise((r) => lines.on('close', r));
+  };
+  const outputs = [consume(child.stdout, true), consume(child.stderr, false)];
+  const exit = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code, signal) => resolve({ code, signal }));
+  });
+  await Promise.all(outputs);
+  if (exit.code !== 0 || errorEvent)
+    throw Object.assign(new Error(errorEvent ?? `OpenCode завершился: ${exit.signal ?? exit.code}`), { retryAfterMs });
+  let commits = [];
+  if (fs.existsSync(attempt.worktree))
+    commits = (await git(attempt.worktree, 'log', '--format=%H', `${base}..HEAD`)).stdout
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+  else
+    commits = (await git(project.repo, 'log', '--format=%H', `${base}..HEAD`)).stdout
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+  save({ ok: true, commits, branch: attempt.branch });
+}
+main().catch((e) => {
+  const message = redact(e.message);
+  log(`\nОшибка: ${message}\n`);
+  // Повтор после запуска модели может повторить внешние действия. Такие ошибки оставляем человеку.
+  const transient =
+    (!agentStarted || (!!errorEvent && !toolUsed)) &&
+    /(?:HTTP (?:429|5\d\d)|statusCode[^0-9]*(?:429|5\d\d)|ECONNRESET|ETIMEDOUT|fetch failed|network)/i.test(message);
+  save({ ok: false, error: message, retryable: transient, retryAfterMs: e.retryAfterMs ?? retryAfterMs });
+  process.exitCode = 1;
+});

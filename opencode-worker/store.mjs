@@ -1,0 +1,79 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+export const ACTIVE = ['pending', 'blocked', 'running'];
+export const TERMINAL = ['completed', 'failed', 'cancelled'];
+
+export function parseTaskText(text) {
+  if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 65536)
+    throw new Error('Текст задачи должен содержать от 1 до 65536 байт');
+  const ids = [...text.matchAll(/(?:dev_get\s+id\s*=\s*|Dev-задача\s*#)(\d+)/giu)].map((m) => Number(m[1]));
+  if (!ids.length || ids.some((id) => !Number.isSafeInteger(id) || id < 1) || new Set(ids).size !== 1)
+    throw new Error('Нужен однозначный номер: Dev-задача #… или dev_get id=…');
+  return ids[0];
+}
+
+export class Store {
+  constructor(file) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(file);
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
+      CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project TEXT NOT NULL, dev_id INTEGER NOT NULL,
+        status TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS active_dev ON tasks(project,dev_id)
+        WHERE status IN ('pending','blocked','running');
+      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);`);
+    this.file = file;
+  }
+  lock() {
+    this.mutex = new DatabaseSync(`${this.file}.lock`);
+    this.mutex.exec('PRAGMA busy_timeout=0; CREATE TABLE IF NOT EXISTS mutex (id); BEGIN EXCLUSIVE;');
+  }
+  close() {
+    this.mutex?.close();
+    this.db.close();
+  }
+  get(id) {
+    const row = this.db.prepare('SELECT data FROM tasks WHERE id=?').get(id);
+    if (!row) throw Object.assign(new Error('Задача очереди не найдена'), { statusCode: 404 });
+    return JSON.parse(row.data);
+  }
+  list() {
+    return this.db
+      .prepare('SELECT data FROM tasks ORDER BY created,rowid')
+      .all()
+      .map((r) => JSON.parse(r.data));
+  }
+  next() {
+    return this.list().find((t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= Date.now());
+  }
+  add(project, text) {
+    const devId = parseTaskText(text);
+    const task = { id: randomUUID(), project, devId, text, status: 'pending', createdAt: Date.now(), attempts: [] };
+    try {
+      this.db
+        .prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?)')
+        .run(task.id, project, devId, task.status, task.createdAt, JSON.stringify(task));
+    } catch (e) {
+      if (e.code?.includes('CONSTRAINT') || e.message.includes('UNIQUE'))
+        throw Object.assign(new Error('Эта dev-задача уже находится в очереди'), { statusCode: 409 });
+      throw e;
+    }
+    return task;
+  }
+  update(id, fields) {
+    const task = { ...this.get(id), ...fields, updatedAt: Date.now() };
+    this.db.prepare('UPDATE tasks SET status=?,data=? WHERE id=?').run(task.status, JSON.stringify(task), id);
+    return task;
+  }
+  paused() {
+    return this.db.prepare("SELECT value FROM settings WHERE key='paused'").get()?.value === 'true';
+  }
+  pause(value) {
+    this.db
+      .prepare("INSERT INTO settings VALUES ('paused',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(String(value));
+  }
+}
