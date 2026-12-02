@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { git, run } from './process.mjs';
@@ -122,13 +123,22 @@ async function main() {
     fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
   )
     await git(attempt.worktree, 'submodule', 'update', '--init', 'tools');
+  const workflowRepo = config.workflowRepo ?? project.repo;
   const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
-Работай по AGENTS.md и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
+Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
+${config.hostContext ?? ''}
+Работай по AGENTS.md целевого репозитория и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
+Общие навыки TFC доступны в ${workflowRepo}/.claude/skills. Исходники отдельного ядра стенда: ${config.standRepo ?? 'не настроены'}.
+Для задач по SDK стенда читай его собственные AGENTS.md, README.md, INSTALL.md и MIGRATION.md; не правь установленный read-only выпуск.
+Если для живой приёмки недоступен приватный socket/CAS пользователя master, сохрани declaration/артефакты и явно укажи блокировку;
+не обходи права и не выдавай fixture-проверки за живую приёмку. Безопасный sender-доступ отслеживается в dev-задаче #468.
 Пользователь явно разрешил стандартный выпуск для задач этой очереди. Соблюдай ограничения и отдельные подтверждения, которые требуют навыки.
 Dev-задача уже взята от имени ${config.agentName}; отдельный worktree уже создан: ${attempt.worktree}, ветка ${attempt.branch}.
 Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
 Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main. Не бери другие dev-задачи.
-Для shell MCP используй node scripts/mcp-call.mjs. Доступны npm, git и средства деплоя сайта.
+Для dev tracker используй shell MCP: node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev <tool> '<json>'.
+Git-инструменты этого MCP относятся только к TFC clone ${workflowRepo}. Для другого репозитория выполняй Git по его AGENTS.md
+из его worktree, не сливай его ветку через TFC ship. Доступны npm, git и средства деплоя сайта.
 Если для нужного деплоя нет инструмента, доступа или среды, создай dev-задачу (dev_create) с описанием:
 что задеплоить; исходный репозиторий, ветка, полный SHA/артефакт; целевой сервер/сервис/путь;
 точные команды и порядок; чего не хватает; как проверить. Свяжи её с исходной задачей и укажи ссылку в итоговом отчёте.

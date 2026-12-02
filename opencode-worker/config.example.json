@@ -7,7 +7,11 @@
   "environmentFile": "/var/lib/ocworker/agent/.config/tfc/worker.env",
   "opencode": "/opt/ocw-tools/bin/opencode",
   "model": "nvidia/deepseek-ai/deepseek-v3.1",
-  "projects": { "tfc-plans": { "repo": "/var/lib/ocworker/projects/tfc-plans" } },
+  "projects": {
+    "tfc-plans": {
+      "repo": "/var/lib/ocworker/projects/tfc-plans"
+    }
+  },
   "memoryHigh": "3G",
   "memoryMax": "4G",
   "memorySwapMax": "256M",
@@ -22,5 +26,7 @@
   "criticalGraceMs": 60000,
   "maxAttempts": 3,
   "retryBaseMs": 30000,
-  "retryMaxMs": 900000
+  "retryMaxMs": 900000,
+  "workflowRepo": "/var/lib/ocworker/projects/tfc-plans",
+  "hostContext": "Minecraft Stand уже установлен на этом же test1a под пользователем master. Не меняй его очередь и службы; доступ для живой приёмки отслеживается в #468."
 }

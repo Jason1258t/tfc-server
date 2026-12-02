@@ -54,7 +54,8 @@ const [home,root]=process.argv.slice(2);
 const token=randomBytes(32).toString('hex');
 fs.writeFileSync(home+'/.config/ocw/config.json',JSON.stringify({token,stateDir:root+'/control',agentHome:home,
  environmentFile:home+'/.config/tfc/worker.env',opencode:'/opt/ocw-tools/bin/opencode',
- model:'nvidia/deepseek-ai/deepseek-v3.1',projects:{'tfc-plans':{repo:root+'/projects/tfc-plans'}}},null,2),{mode:0o600});
+ model:'nvidia/deepseek-ai/deepseek-v3.1',workflowRepo:root+'/projects/tfc-plans',
+ hostContext:'Minecraft Stand установлен на том же test1a под пользователем master. Не меняй его службы и очереди; доступ для живой приёмки отслеживается в #468.',projects:{'tfc-plans':{repo:root+'/projects/tfc-plans'}}},null,2),{mode:0o600});
 fs.writeFileSync(home+'/.config/ocw/client.json',JSON.stringify({url:'http://127.0.0.1:8790',token,project:'tfc-plans'},null,2),{mode:0o600});
 JS
   chown "$worker_user:$worker_user" "$worker_home/.config/ocw/"*.json
