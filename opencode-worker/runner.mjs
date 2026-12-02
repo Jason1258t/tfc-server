@@ -63,6 +63,13 @@ async function dev(env, method, endpoint, body) {
   return out;
 }
 async function main() {
+  // В private user namespace системный root не отображается: OpenSSH отклоняет его конфиги по владельцу.
+  const sshDir = path.join(config.agentHome, '.ssh');
+  const sshConfig = path.join(sshDir, 'config');
+  fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(sshConfig)) fs.writeFileSync(sshConfig, '', { mode: 0o600 });
+  const quotedConfig = "'" + sshConfig.replaceAll("'", "'\\''") + "'";
+  process.env.GIT_SSH_COMMAND = `ssh -F ${quotedConfig} -o BatchMode=yes -o StrictHostKeyChecking=yes`;
   const env = {
     ...process.env,
     ...readEnvironment(config.environmentFile),
