@@ -15,7 +15,10 @@ worker_uid=$(id -u "$worker_user")
 install -d -m 755 "$worker_code"
 install -m 644 "$source_dir/"*.mjs "$worker_code/"
 install -m 644 "$source_dir/README.md" "$worker_code/README.md"
+install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
 install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_root/control" "$worker_root/projects" "$worker_home"
+install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_home/.config" "$worker_home/.local" \
+  "$worker_home/.local/share" "$worker_home/.local/state" "$worker_home/.cache"
 install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_home/.config/ocw" "$worker_home/.config/opencode" \
   "$worker_home/.local/share/opencode" "$worker_home/.config/tfc" "$worker_home/.ssh"
 # Дерево пользователя получает io без изменения служб Minecraft и их конфигов.
@@ -99,7 +102,6 @@ IOWriteBandwidthMax=/dev/sda 10M
 WantedBy=default.target
 UNIT
 chown "$worker_user:$worker_user" "$worker_home/.config/systemd/user/ocw.service"
-chown -R "$worker_user:$worker_user" "$worker_home"
 as_worker systemctl --user daemon-reload
 as_worker systemctl --user enable --now ocw.service
 # Клиент владельца: ключ очереди недоступен агенту через sandbox исполнения.
