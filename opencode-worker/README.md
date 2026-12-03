@@ -16,7 +16,7 @@ Ollama, Docker, AutoLab и разделы дисков не меняет. Тре
 
 - `agent/.config/ocw/config.json`: адрес, случайный token, projects (allowlist), модель, лимиты;
 - `agent/.config/tfc/worker.env`: `TFC_PACK_URL`, `TFC_PACK_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`,
-  `TFC_FIRESTORE_KEY` и при необходимости PATH. Формат `KEY=value`, без shell expansion;
+  `TFC_FIRESTORE_KEY`, `TFC_HOSTING_KEY` и при необходимости PATH. Формат `KEY=value`, без shell expansion;
 - `agent/.config/tfc/mcp-firestore.json`: ключ для работы MCP с Firestore;
 - `agent/.config/tfc/site-deploy.json`: отдельный service account с Firebase Hosting Admin для деплоя сайта;
 - `agent/.local/share/opencode/opencode.db`: учётные данные OpenCode 2, ключ NVIDIA вводится владельцем через CLI;
@@ -31,8 +31,9 @@ sudo -H -u ocworker sh -c 'cd "$HOME" && exec /opt/ocw-tools/bin/opencode auth l
 
 После подключения worker обнаружит учётные данные автоматически (до 30 секунд). Выбранная модель задаётся
 в `config.json`; после её изменения нужно перезапустить `ocw`. Пример параметров — `config.example.json`.
-В `worker.env` `GOOGLE_APPLICATION_CREDENTIALS` указывает на `site-deploy.json`, а `TFC_FIRESTORE_KEY` — на
-`mcp-firestore.json`: эти ключи имеют разные назначения.
+В `worker.env` `TFC_HOSTING_KEY` указывает на `site-deploy.json`, а `TFC_FIRESTORE_KEY` — на
+`mcp-firestore.json`. Hosting и аренда выпуска в Firestore используют каждый свой ключ;
+`GOOGLE_APPLICATION_CREDENTIALS` остаётся общим запасным ключом для скриптов.
 
 Для управления user manager от администратора:
 
