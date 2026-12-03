@@ -28,5 +28,7 @@
   "retryBaseMs": 30000,
   "retryMaxMs": 900000,
   "workflowRepo": "/var/lib/ocworker/projects/tfc-plans",
-  "hostContext": "Minecraft Stand уже установлен на этом же test1a под пользователем master. Не меняй его очередь и службы; доступ для живой приёмки отслеживается в #468."
+  "hostContext": "Minecraft Stand уже установлен на этом же test1a под пользователем master. Не меняй его очередь и службы; доступ для живой приёмки отслеживается в #468.",
+  "timeoutMs": 43200000,
+  "idleTimeoutMs": 3600000
 }

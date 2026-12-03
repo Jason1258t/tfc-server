@@ -6,6 +6,7 @@ import { classifyResources, readResources } from './resources.mjs';
 import { retryDelay } from './retry.mjs';
 import { run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
+import { recoverAttempt } from './recovery.mjs';
 
 export class Worker {
   constructor(config, executor = new Executor(config), sensor = () => readResources(config)) {
@@ -91,12 +92,16 @@ export class Worker {
       throw e;
     }
   }
-  retry(id) {
+  retry(id, { resume = false } = {}) {
     return this.serial(async () => {
       const task = this.store.get(id);
       if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
         throw new Error('Повтор доступен после завершённой ошибки или отмены');
+      const recovery = resume
+        ? await recoverAttempt(this.config.projects[task.project], task.attempts.at(-1), this.config)
+        : null;
       return this.store.update(id, {
+        recovery,
         status: 'pending',
         error: null,
         cancelRequested: false,
@@ -142,8 +147,9 @@ export class Worker {
       number: n,
       unit,
       dir,
-      worktree: path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`),
-      branch: `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`,
+      worktree: task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`),
+      branch: task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`,
+      ...(task.recovery ? { recovery: task.recovery } : {}),
       startedAt: Date.now(),
       activeMs: 0,
       resourceMode: null,
@@ -151,6 +157,7 @@ export class Worker {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     task = this.store.update(task.id, {
       status: 'running',
+      recovery: null,
       startedAt: Date.now(),
       error: null,
       attempts: [...task.attempts, attempt],
@@ -218,6 +225,7 @@ export class Worker {
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
     this.store.update(task.id, {
       status: result.ok ? 'completed' : retry ? 'pending' : 'failed',
+      recovery: retry ? (attempt.recovery ?? null) : null,
       result,
       attempts: task.attempts,
       error: result.error ?? null,

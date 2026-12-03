@@ -7,7 +7,7 @@ const help = `Очередь OpenCode Worker
   ocw add --project tfc-plans --text 'Dev-задача #430 «…» — dev_get id=430 — URL'
   ocw add --project tfc-plans --file prompt.txt  (или --file - для stdin)
   ocw list | current | history | status | resources
-  ocw show ID | logs ID [--attempt N] | cancel ID | retry ID
+  ocw show ID | logs ID [--attempt N] | cancel ID | retry ID [--resume]
   ocw pause | resume
   Общие флаги: --json, --url URL, --config PATH
   Ключ: OCW_TOKEN или token в ~/.config/ocw/client.json.
@@ -24,6 +24,7 @@ async function main() {
       return;
     }
     if (arg === '--json') flags.json = true;
+    else if (arg === '--resume') flags.resume = true;
     else if (['--project', '--text', '--file', '--attempt', '--url', '--config'].includes(arg)) {
       if (process.argv[i + 1] === undefined) throw new Error(`Нет значения ${arg}`);
       flags[arg.slice(2)] = process.argv[++i];
@@ -67,6 +68,7 @@ async function main() {
     route = '/tasks/' + encodeURIComponent(id) + (command === 'show' ? '' : '/' + command);
     if (flags.attempt) route += '?attempt=' + encodeURIComponent(flags.attempt);
     if (['cancel', 'retry'].includes(command)) method = 'POST';
+    if (command === 'retry') data = { resume: !!flags.resume };
   } else throw new Error(`Неизвестная команда ${command}`);
   const response = await fetch(new URL(route, base), {
     method,

@@ -61,7 +61,12 @@ export function createApi(worker) {
         }
         if (parts[0] === 'tasks' && parts.length === 3) {
           if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));
-          if (parts[2] === 'retry') return reply(200, await worker.retry(parts[1]));
+          if (parts[2] === 'retry') {
+            const data = await body(req);
+            if (!data || typeof data !== 'object' || (data.resume !== undefined && typeof data.resume !== 'boolean'))
+              throw new Error('resume должен быть boolean');
+            return reply(200, await worker.retry(parts[1], { resume: data.resume === true }));
+          }
         }
       }
       reply(404, { error: 'Маршрут не найден' });

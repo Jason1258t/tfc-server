@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
+import { verifyRecovery, confirmSession } from './recovery.mjs';
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { task, attempt, project, config } = input;
@@ -133,30 +134,42 @@ async function main() {
     else if (value && typeof value === 'object') Object.values(value).forEach(collectCredentials);
   }
   collectCredentials(JSON.parse(credentials.stdout));
-  await git(project.repo, 'fetch', 'origin', 'main');
-  if (
-    (await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main' ||
-    (await git(project.repo, 'status', '--porcelain')).stdout.trim()
-  )
-    throw new Error('Основной clone должен быть чистым и на main');
-  await git(project.repo, 'merge', '--ff-only', 'origin/main');
+  if (attempt.recovery) {
+    await verifyRecovery(project, attempt.recovery);
+    await confirmSession(config, attempt.recovery, env);
+  } else {
+    await git(project.repo, 'fetch', 'origin', 'main');
+    if (
+      (await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main' ||
+      (await git(project.repo, 'status', '--porcelain')).stdout.trim()
+    )
+      throw new Error('Основной clone должен быть чистым и на main');
+    await git(project.repo, 'merge', '--ff-only', 'origin/main');
+  }
   await dev(env, 'POST', `tasks/${task.devId}/start`, {
     branch: attempt.branch,
-    note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.`,
+    note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   });
   const detail = await dev(env, 'GET', `tasks/${task.devId}?notes=20`);
-  await git(project.repo, 'worktree', 'add', '-b', attempt.branch, attempt.worktree, 'main');
-  const base = (await git(attempt.worktree, 'rev-parse', 'HEAD')).stdout.trim();
-  fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
-  if (fs.existsSync(path.join(project.repo, '.env.local')))
-    fs.copyFileSync(path.join(project.repo, '.env.local'), path.join(attempt.worktree, '.env.local'));
-  if (
-    fs.existsSync(path.join(attempt.worktree, '.gitmodules')) &&
-    fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
-  )
-    await git(attempt.worktree, 'submodule', 'update', '--init', 'tools');
+  let base;
+  if (attempt.recovery) {
+    base = attempt.recovery.base;
+    fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
+  } else {
+    await git(project.repo, 'worktree', 'add', '-b', attempt.branch, attempt.worktree, 'main');
+    base = (await git(attempt.worktree, 'rev-parse', 'HEAD')).stdout.trim();
+    fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
+    if (fs.existsSync(path.join(project.repo, '.env.local')))
+      fs.copyFileSync(path.join(project.repo, '.env.local'), path.join(attempt.worktree, '.env.local'));
+    if (
+      fs.existsSync(path.join(attempt.worktree, '.gitmodules')) &&
+      fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
+    )
+      await git(attempt.worktree, 'submodule', 'update', '--init', 'tools');
+  }
   const workflowRepo = config.workflowRepo ?? project.repo;
   const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
+${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
 Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
 ${config.hostContext ?? ''}
 Работай по AGENTS.md целевого репозитория и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
@@ -196,6 +209,7 @@ ${JSON.stringify(detail, null, 2)}
       '--auto',
       '--format',
       'json',
+      ...(attempt.recovery ? ['--session', attempt.recovery.sessionId] : []),
       '--model',
       config.model,
       '--title',
