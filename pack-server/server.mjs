@@ -50,6 +50,9 @@
  *   /dev/…                           — задачи разработки (SQLite, lib/dev.mjs): ключ любой роли или вход сайта
  *     GET|POST /dev/tasks, GET|PATCH|DELETE /dev/tasks/:id, POST /dev/tasks/:id/notes,
  *     POST /dev/tasks/:id/checks | start | finish (без baseRev),
+ *     GET /dev/tasks?order=queue — порядок очереди воркера (queued_at), POST /dev/queue {ids} — пересортировать,
+ *     PUT /dev/worker — снимок состояния воркера (публикует сам воркер своим ключом),
+ *     GET /dev/worker — снимок для сайта (null, воркер ещё не публиковал),
  *     GET|POST /dev/docs, GET|PATCH|DELETE /dev/docs/:id, GET /dev/meta, POST /dev/import (admin),
  *     журнал и документы (lib/dev-log.mjs): GET /dev/tasks/:id/notes, GET /dev/find, GET /dev/docs/:id/read,
  *     POST /dev/docs/:id/edit, POST /dev/docs/:id/append,
@@ -93,6 +96,7 @@ const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dev = openDev(config.dataDir, {
+  workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
   files: {
     maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
     maxTotal: Number(env.DEV_FILES_MAX_BYTES ?? 5 * 1024 ** 3),
@@ -480,7 +484,8 @@ async function handle(req, res) {
     }
     const who = await authorizeDev(req);
     if (await devFileRoute(req, res, parts.slice(1).map(decodeURIComponent), who)) return;
-    const body = req.method === 'POST' || req.method === 'PATCH' ? await readJsonBody(req) : null;
+    const body =
+      req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' ? await readJsonBody(req) : null;
     const [status, out] = dev.route(req.method, parts.slice(1).map(decodeURIComponent), url.searchParams, body, who);
     if (req.method !== 'GET' && status < 300 && out?.task)
       console.log(`✎ dev #${out.task.id} ${req.method} ${out.task.status} — ${body?.by ?? who.name} (${who.name})`);
@@ -715,6 +720,23 @@ async function handle(req, res) {
     return json(res, 201, await site.publishSchematic(await readRawBody(req, 10 * 1024 ** 2), meta, who));
   }
 
+  // Отчёты стенда: отдельный контракт для ключа worker; метаданные не ограничены размером HTTP-заголовка.
+  if (route === 'POST /stand/reports' && parts.length === 2) {
+    const who = await authorize(req, 'worker');
+    const bytes = await readRawBody(req, 258 * 1024 ** 2);
+    const split = bytes.indexOf(10);
+    if (split < 0 || split > 512 * 1024) throw new HttpError(400, 'Нужны JSON-метаданные, перевод строки и ZIP');
+    let meta;
+    try {
+      meta = JSON.parse(bytes.subarray(0, split).toString('utf8'));
+    } catch {
+      throw new HttpError(400, 'Некорректные метаданные отчёта');
+    }
+    if (meta?.kind !== 'stand') throw new HttpError(400, 'Нужен отчёт стенда');
+    const { report, existed } = await reports.put(bytes.subarray(split + 1), meta, who.name, { admin: true });
+    return json(res, existed ? 200 : 201, { id: report.id });
+  }
+
   // --- отчёты tfc report → lib/reports.mjs (dev #360; раньше — Firestore files)
   if (route === 'POST /site/reports' && parts.length === 2) {
     const who = await authorize(req, 'player');
@@ -724,7 +746,9 @@ async function handle(req, res) {
     } catch {
       throw new HttpError(400, 'X-Report — JSON с описанием отчёта (encodeURIComponent)');
     }
-    const { report: r, existed } = await reports.put(await readRawBody(req, 26 * 1024 ** 2), meta, who.name, {
+    if (meta?.kind === 'stand' && who.role !== 'admin')
+      throw new HttpError(403, 'Отчёты стенда публикует worker через /stand/reports');
+    const { report: r, existed } = await reports.put(await readRawBody(req, 66 * 1024 ** 2), meta, who.name, {
       admin: who.role === 'admin',
     });
     if (!existed) console.log(`+ отчёт ${r.id} ${r.report.type} ${r.name} ${r.size} Б — ${who.name}`);
@@ -752,7 +776,7 @@ async function handle(req, res) {
     const [, id, sub, more] = parts.map(decodeURIComponent);
     if (!id && req.method === 'GET') {
       const kind = url.searchParams.get('kind');
-      return json(res, 200, { reports: reports.list(kind === 'crash' || kind === 'log' ? kind : null) });
+      return json(res, 200, { reports: reports.list(['crash', 'log', 'stand'].includes(kind) ? kind : null) });
     }
     if (id && !sub && req.method === 'GET') return json(res, 200, { report: reports.get(id) });
     if (id && !sub && req.method === 'DELETE') {

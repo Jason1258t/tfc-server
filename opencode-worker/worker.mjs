@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
@@ -17,12 +18,29 @@ import {
   readProviderKey,
   resolveModel,
 } from './model.mjs';
+import { taskText } from './tracker.mjs';
+
+/** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
+function readProgress(dir) {
+  const file = path.join(dir, 'progress.json');
+  try {
+    const p = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      ...p,
+      lastText: typeof p.lastText === 'string' ? p.lastText.slice(-1000) : undefined,
+      lastTools: Array.isArray(p.lastTools) ? p.lastTools.slice(-8) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export class Worker {
-  constructor(config, executor = new Executor(config), sensor = () => readResources(config)) {
+  constructor(config, executor = new Executor(config), sensor = () => readResources(config), tracker = null) {
     this.config = config;
     this.executor = executor;
     this.sensor = sensor;
+    this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
     this.sample = { mode: 'unknown' };
     this.error = null;
@@ -39,6 +57,8 @@ export class Worker {
       error: null,
       replaced: null,
     };
+    this.snapshotFingerprint = null;
+    this.snapshotPublishedAt = 0;
   }
   serial(operation) {
     const result = this.mutating.then(operation);
@@ -84,6 +104,85 @@ export class Worker {
     this.environmentCache = env;
     return env;
   }
+  /**
+   * Живой снимок для сайта (dev #491): текущая задача с прогрессом попытки, ждущие записи, недавние попытки,
+   * ресурсы и пауза. Публикует publishSnapshot; сайт читает с сервера сборки, к воркеру напрямую не ходит.
+   */
+  async snapshot() {
+    const tasks = this.store.list();
+    const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
+    const running = tasks.find((t) => t.status === 'running');
+    const attempt = running?.attempts.at(-1);
+    return {
+      host: os.hostname(),
+      model: this.config.model || null,
+      modelReady: (await this.providerReady()) || false,
+      paused: this.store.paused(),
+      error: this.error,
+      resources: {
+        mode: this.sample.mode,
+        availableMiB: this.sample.availableMiB,
+        swapFreeMiB: this.sample.swapFreeMiB,
+        memoryPsi: this.sample.memoryPsi,
+        minecraft: this.sample.minecraft,
+        checkedAt: this.sample.checkedAt,
+      },
+      current:
+        running && attempt
+          ? {
+              ...entry(running),
+              status: running.status,
+              startedAt: running.startedAt,
+              attempt: {
+                number: attempt.number,
+                startedAt: attempt.startedAt,
+                activeMs: Math.round(attempt.activeMs),
+                branch: attempt.branch,
+              },
+              progress: readProgress(attempt.dir),
+            }
+          : null,
+      waiting: tasks
+        .filter((t) => ['pending', 'blocked'].includes(t.status))
+        .map((t) => ({ ...entry(t), status: t.status, ...(t.status === 'blocked' && { reason: t.error ?? null }) })),
+      history: tasks
+        .flatMap((t) =>
+          t.attempts
+            .filter((a) => a.outcome)
+            .map((a) => ({
+              devId: t.devId,
+              queueId: t.id,
+              number: a.number,
+              startedAt: a.startedAt,
+              finishedAt: a.finishedAt ?? null,
+              outcome: a.outcome,
+              error: a.outcome === 'completed' ? null : (t.error ?? '').slice(0, 300) || null,
+            })),
+        )
+        .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+        .slice(0, 30),
+      updatedAt: Date.now(),
+    };
+  }
+  /**
+   * Публикация снимка: цикл serve.mjs зовёт раз в snapshotPollMs; при смене состояния уходит сразу,
+   * без изменения — раз в snapshotHeartbeatMs, чтобы сайт видел, что воркер жив.
+   */
+  async publishSnapshot() {
+    if (!this.tracker || this.stopping) return;
+    const snapshot = await this.snapshot();
+    // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
+    const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
+    const heartbeat = Date.now() - this.snapshotPublishedAt > this.config.snapshotHeartbeatMs;
+    if (!heartbeat && fingerprint === this.snapshotFingerprint) return;
+    try {
+      await this.tracker.publish(snapshot);
+      this.snapshotFingerprint = fingerprint;
+      this.snapshotPublishedAt = Date.now();
+    } catch (e) {
+      console.error(`Публикация снимка воркера: ${e.message}`);
+    }
+  }
   logs(id, number) {
     const task = this.store.get(id);
     const index = number === null || number === undefined ? task.attempts.length - 1 : Number(number) - 1;
@@ -105,6 +204,12 @@ export class Worker {
   cancel(id) {
     return this.serial(() => this.cancelTask(id));
   }
+  /** Задача дошла до агента OpenCode: по файлу, который runner пишет перед запуском модели */
+  agentStarted(attempt, result = null) {
+    if (result && result.agentStarted !== undefined) return result.agentStarted === true;
+    const dir = attempt?.dir;
+    return !!dir && fs.existsSync(path.join(dir, 'agent-started'));
+  }
   async cancelTask(id) {
     let task = this.store.get(id);
     if (task.status === 'cancelled' && !task.cleanupError) return task;
@@ -120,13 +225,15 @@ export class Worker {
         const cleanup = await archiveAndRemove(this.config.projects[task.project], attempt);
         task.attempts[task.attempts.length - 1] = { ...attempt, cleanup, finishedAt: Date.now(), outcome: 'cancelled' };
       }
-      return this.store.update(id, {
+      const updated = this.store.update(id, {
         status: 'cancelled',
         finishedAt: Date.now(),
         attempts: task.attempts,
         cleanupError: null,
         error: null,
       });
+      this.trackOutcome(updated, this.agentStarted(attempt));
+      return updated;
     } catch (e) {
       this.store.update(id, {
         status: stopped ? 'failed' : 'running',
@@ -144,15 +251,105 @@ export class Worker {
       const recovery = resume
         ? await recoverAttempt(this.config.projects[task.project], task.attempts.at(-1), this.config)
         : null;
+      if (this.tracker) {
+        // Повтор возможен, только если задача снова в очереди трекера; чужую в работе он не отдаст
+        try {
+          await this.tracker.queue(task.devId, resume ? 'Повтор с продолжением сессии' : 'Повтор задачи');
+        } catch (e) {
+          throw Object.assign(new Error(`Трекер не вернул задачу в очередь: ${e.message}`), { statusCode: 409 });
+        }
+      }
       return this.store.update(id, {
         recovery,
         status: 'pending',
         error: null,
         cancelRequested: false,
+        trackerOutcome: null,
         finishedAt: null,
         notBefore: 0,
         retryCount: 0,
       });
+    });
+  }
+  /** Проект, в который попадают задачи, забранные из очереди трекера */
+  pullProjectName() {
+    const names = Object.keys(this.config.projects);
+    const want = this.config.pullProject;
+    if (want && this.config.projects[want]) return want;
+    let workflow = this.config.workflowRepo;
+    try {
+      if (workflow) workflow = fs.realpathSync(workflow);
+    } catch {
+      /* workflowRepo может ещё не существовать */
+    }
+    return names.find((n) => this.config.projects[n].repo === workflow) ?? names[0];
+  }
+  /** Записать на задаче, что нужно сообщить трекеру: release (запуск не состоялся) или note (агент уже работал) */
+  trackOutcome(task, started) {
+    if (!this.tracker || task.status === 'completed') return;
+    this.store.update(task.id, { trackerOutcome: started ? 'note' : 'release' });
+  }
+  /** Доставить в трекер отложенные итоги (release/note); ошибка — повторим на следующем такте */
+  async flushTracker() {
+    if (!this.tracker) return;
+    for (const t of this.store.list().filter((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) {
+      const reason = t.error ?? 'причина не указана';
+      const text =
+        t.trackerOutcome === 'release'
+          ? `Очередь воркера: запуск не состоялся — ${reason}`
+          : `Очередь воркера: попытка ${t.attempts.length} остановлена — ${reason}`;
+      try {
+        await (t.trackerOutcome === 'release' ? this.tracker.release(t.devId, text) : this.tracker.note(t.devId, text));
+        this.store.update(t.id, { trackerOutcome: 'done' });
+      } catch (e) {
+        this.error = `Отчёт трекеру (#${t.devId}): ${e.message}`;
+        return;
+      }
+    }
+  }
+  /**
+   * Сверка с очередью трекера: он — источник правды (задача в queued ждёт воркер).
+   * Новые queued забираем, исчезнувшие из queued снимаем, пока по ним не началась работа агента.
+   */
+  syncTracker() {
+    return this.serial(async () => {
+      if (!this.tracker || this.stopping) return;
+      let queued;
+      try {
+        queued = await this.tracker.queued();
+      } catch (e) {
+        this.error = `Очередь трекера недоступна: ${e.message}`;
+        return;
+      }
+      this.error = null;
+      const ids = new Set(queued.map((t) => t.id));
+      for (const task of this.store
+        .list()
+        .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
+        try {
+          const cancelled = await this.cancelTask(task.id);
+          this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
+          this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
+        } catch (e) {
+          this.error = `Снятие ${task.id}: ${e.message}`;
+          return;
+        }
+      }
+      for (const t of queued) {
+        const mine = this.store.list().filter((x) => x.devId === t.id);
+        if (
+          mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status)) ||
+          mine.some((x) => x.status === 'completed' || x.trackerOutcome === 'release' || x.trackerOutcome === 'note')
+        )
+          continue;
+        try {
+          const created = this.store.add(this.pullProjectName(), taskText(t, this.tracker.siteUrl));
+          await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
+        } catch (e) {
+          this.error = `Очередь трекера (#${t.id}): ${e.message}`;
+          return;
+        }
+      }
     });
   }
   async providerReady() {
@@ -314,7 +511,10 @@ export class Worker {
       // Неудачный ответ systemd-run не доказывает, что unit не запустился.
       const state = await this.executor.inspect(unit);
       if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) this.error = e.message;
-      else this.store.update(task.id, { status: 'failed', error: e.message, finishedAt: Date.now() });
+      else {
+        const failed = this.store.update(task.id, { status: 'failed', error: e.message, finishedAt: Date.now() });
+        this.trackOutcome(failed, false);
+      }
     }
   }
   async reconcile(task) {
@@ -338,7 +538,7 @@ export class Worker {
       const critical = mode === 'critical' && now - this.criticalSince > this.config.criticalGraceMs;
       if (idle || exhausted || critical) {
         await this.executor.stop(attempt.unit);
-        this.store.update(task.id, {
+        const failed = this.store.update(task.id, {
           status: 'failed',
           finishedAt: now,
           error: critical
@@ -347,6 +547,7 @@ export class Worker {
               ? 'Нет вывода дольше разрешённого времени'
               : 'Превышено время выполнения',
         });
+        this.trackOutcome(failed, this.agentStarted(attempt));
       } else this.store.update(task.id, { attempts: task.attempts });
       return;
     }
@@ -366,7 +567,7 @@ export class Worker {
     const retries = task.retryCount ?? 0;
     const retry = !result.ok && result.retryable && retries + 1 < this.config.maxAttempts;
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
-    this.store.update(task.id, {
+    const updated = this.store.update(task.id, {
       status: result.ok ? 'completed' : retry ? 'pending' : 'failed',
       recovery: retry ? (attempt.recovery ?? null) : null,
       result,
@@ -376,10 +577,17 @@ export class Worker {
       retryCount: retry ? retries + 1 : retries,
       notBefore: retry ? Date.now() + delay : 0,
     });
+    // Автоповтор остаётся в очереди; окончательный сбой уходит в трекер: агент работал — запись, нет — возврат в todo
+    if (!result.ok && !retry) this.trackOutcome(updated, this.agentStarted(attempt, result));
   }
   tick() {
     return this.serial(async () => {
       if (this.stopping) return;
+      try {
+        await this.flushTracker();
+      } catch (e) {
+        this.error = e.message;
+      }
       try {
         const snapshot = this.sensor();
         const mode = classifyResources(snapshot, this.config, this.sample.mode);

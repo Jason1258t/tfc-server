@@ -3,16 +3,32 @@ import { loadConfig, readEnvironment } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
 import { applyProxyEnv } from './model.mjs';
+import { createTrackerClient } from './tracker.mjs';
 
 process.umask(0o077);
 const config = loadConfig(process.argv[2]);
+if (config.pullProject && !config.projects[config.pullProject]) throw new Error('Неизвестный pullProject');
 // Прокси из worker.env нужен до первого запроса worker: каталог NVIDIA иначе недоступен.
+let env = {};
 try {
-  applyProxyEnv(readEnvironment(config.environmentFile));
+  env = readEnvironment(config.environmentFile);
 } catch {
-  applyProxyEnv({});
+  console.error(`Нет файла окружения ${config.environmentFile}: очередь без трекера`);
 }
-const worker = new Worker(config);
+applyProxyEnv(env);
+// Очередь задач живёт в dev-трекере; без worker.env (TFC_PACK_URL/TFC_PACK_TOKEN) — только локальная очередь
+let tracker = null;
+try {
+  tracker = createTrackerClient({
+    url: env.TFC_PACK_URL,
+    token: env.TFC_PACK_TOKEN,
+    agentName: config.agentName,
+    siteUrl: config.trackerSiteUrl,
+  });
+} catch {
+  console.error(`Не удалось подключить трекер: только локальная очередь`);
+}
+const worker = new Worker(config, undefined, undefined, tracker);
 worker.store.lock();
 const server = createApi(worker);
 await new Promise((resolve, reject) => {
@@ -30,13 +46,40 @@ async function cycle() {
   if (!worker.stopping) timer = setTimeout(cycle, config.pollMs);
 }
 await cycle();
-console.log(`OpenCode Worker: http://${config.host}:${config.port}`);
+// Очередь трекера сверяется своим циклом: он медленный (сеть), тик ресурсов — быстрый и локальный
+let trackerTimer;
+function trackerCycle() {
+  worker
+    .syncTracker()
+    .catch((e) => {
+      worker.error = e.message;
+      console.error(`Ошибка сверки очереди: ${e.message}`);
+    })
+    .finally(() => {
+      if (!worker.stopping) trackerTimer = setTimeout(trackerCycle, config.trackerPollMs);
+    });
+}
+trackerCycle();
+// Живой снимок воркера для сайта — своим циклом: он сетевой, тик ресурсов — быстрый и локальный
+let snapshotTimer;
+function snapshotCycle() {
+  worker
+    .publishSnapshot()
+    .catch((e) => console.error(`Ошибка публикации снимка: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) snapshotTimer = setTimeout(snapshotCycle, config.snapshotPollMs);
+    });
+}
+snapshotCycle();
+console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
 let closing = false;
 async function shutdown() {
   if (closing) return;
   closing = true;
   worker.stopping = true;
   clearTimeout(timer);
+  clearTimeout(trackerTimer);
+  clearTimeout(snapshotTimer);
   server.close();
   server.closeIdleConnections();
   await worker.shutdown();

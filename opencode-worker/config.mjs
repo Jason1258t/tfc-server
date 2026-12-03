@@ -41,6 +41,12 @@ export function loadConfig(file = defaultConfigPath()) {
     modelCatalogTimeoutMs: 45000,
     modelControlTimeoutMs: 120000,
     agentName: 'OpenCode',
+    trackerPollMs: 15000,
+    trackerSiteUrl: 'https://tfc-plans-fd2c.web.app/dev',
+    /** Живой снимок для сайта: цикл публикации и как часто повторять снимок без изменений */
+    snapshotPollMs: 5000,
+    snapshotHeartbeatMs: 30000,
+    pullProject: '',
     ...raw,
   };
   if (!['127.0.0.1', '::1'].includes(config.host) && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(config.host))
@@ -73,6 +79,9 @@ export function loadConfig(file = defaultConfigPath()) {
     'modelCheckMs',
     'modelCatalogTimeoutMs',
     'modelControlTimeoutMs',
+    'trackerPollMs',
+    'snapshotPollMs',
+    'snapshotHeartbeatMs',
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
   if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');

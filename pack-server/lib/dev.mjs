@@ -3,6 +3,7 @@
  * Раньше жили в Firestore (группы «Разработка» и «Фиксы») и съедали бесплатный лимит чтений. План —
  * docs/plans/dev-tracker.md. Таблицы: tasks (задачи), notes (журнал по задаче, только дописывается), docs (планы).
  * Правка задачи и плана — с baseRev: изменилось после чтения — 409. Смена статуса сама пишет запись в журнал.
+ * Статус queued — задача в очереди OpenCode Worker: сервер только хранит его, очередь читает сам воркер.
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
@@ -13,6 +14,7 @@ import { devLogRoutes } from './dev-log.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
+import { openWorkerSnapshot } from './dev-worker.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
 const emit = process.emitWarning;
@@ -22,8 +24,10 @@ process.emitWarning = emit;
 
 export const KINDS = ['feature', 'fix', 'refactor', 'docs', 'infra', 'idea'];
 export const AREAS = ['site', 'mcp', 'addon', 'server', 'pack', 'app', 'agents'];
-export const STATUSES = ['backlog', 'todo', 'doing', 'review', 'done', 'dropped'];
+export const STATUSES = ['backlog', 'todo', 'queued', 'doing', 'review', 'done', 'dropped'];
 const CLOSED = new Set(['done', 'dropped']);
+/** В очередь воркера задача уходит только из этих статусов */
+const QUEUEABLE = new Set(['backlog', 'todo', 'queued']);
 
 const SCHEMA = `
 pragma journal_mode = wal;
@@ -43,6 +47,7 @@ create table if not exists tasks (
   created_at integer not null,
   updated_at integer not null,
   done_at integer,
+  queued_at integer,
   rev integer not null default 1,
   legacy text unique
 );
@@ -84,7 +89,7 @@ const TASK_WRITE = [
   'by',
 ];
 const CHECK_HINT = { checklist: 'Пункты правятся через POST /dev/tasks/:id/checks (MCP dev_check).' };
-const ACTIVE = new Set(['doing', 'review']);
+const ACTIVE = new Set(['queued', 'doing', 'review']);
 
 // ---------------------------------------------------------------- проверка полей
 
@@ -146,6 +151,7 @@ const taskOut = (r, list) =>
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     doneAt: r.done_at,
+    queuedAt: r.queued_at,
     rev: r.rev,
     ...(r.legacy && { legacy: r.legacy }),
     ...(r.notes !== undefined && { notes: r.notes, docs: r.docs, lastNoteAt: r.last_note }),
@@ -176,13 +182,24 @@ export function openDev(
   dataDir,
   {
     backupDays = 14,
+    /** Ник агента очереди OpenCode Worker: в queued задача принадлежит ему */
+    workerNick = 'OpenCode',
     files: fileLimits = { maxFile: 50 * 1024 ** 2, maxTotal: 5 * 1024 ** 3, minFree: 1024 ** 3 },
   } = {},
 ) {
   fs.mkdirSync(dataDir, { recursive: true });
+  const isWorker = (nick) => nick?.toLowerCase() === workerNick.toLowerCase();
   const db = new DatabaseSync(path.join(dataDir, 'dev.db'));
   db.exec(SCHEMA);
   db.exec(CHECKS_SCHEMA);
+  // Порядок очереди воркера — время постановки в queued; колонка добавляется старым базам
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'queued_at')
+  )
+    db.exec('alter table tasks add column queued_at integer');
 
   const q = {
     list: db.prepare(`
@@ -221,6 +238,8 @@ export function openDev(
   };
 
   const checks = openChecks(db, tx);
+  /** Живой снимок воркера: публикует сам воркер (PUT /dev/worker), сайт только читает — lib/dev-worker.mjs */
+  const workerSnapshot = openWorkerSnapshot(db);
   const files = openDevFiles(db, dataDir, {
     ...fileLimits,
     note: (taskId, by, text) => {
@@ -271,12 +290,16 @@ export function openDev(
     if (!legacy && typeof b.body === 'string' && b.body.length > 2400)
       throw bad('Описание — до 2400 символов (примерно один экран). Подробный план прикрепите документом к задаче.');
     const f = { kind: 'feature', status: 'todo', priority: 1, ...taskFields(b, true) };
+    if (f.status === 'queued') {
+      f.assignee = workerNick;
+      f.queued_at ??= createdAt ?? now;
+    }
     const note = text(b.note, 'note', LIMITS.note);
     return tx(() => {
       const r = db
         .prepare(
           `insert into tasks (title, body, kind, area, status, priority, assignee, branch, checklist, author,
-            created_at, updated_at, done_at, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            created_at, updated_at, done_at, queued_at, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           f.title,
@@ -292,6 +315,7 @@ export function openDev(
           createdAt ?? now,
           updatedAt ?? now,
           CLOSED.has(f.status) ? (doneAt ?? now) : null,
+          f.queued_at ?? null,
           legacy,
         );
       const id = Number(r.lastInsertRowid);
@@ -301,11 +325,35 @@ export function openDev(
     });
   }
 
+  /**
+   * Очередь воркера: в queued задача принадлежит воркеру, поэтому чужой dev_start её не возьмёт. Выход из очереди
+   * без явного исполнителя задачу освобождает. Из работы, проверки и закрытой в очередь не попасть. Момент
+   * постановки (queued_at) — позиция в очереди: панель на сайте пересортировывает её, воркер забирает по порядку.
+   */
+  function queueFields(cur, f) {
+    const status = f.status ?? cur.status;
+    if (status === 'queued') {
+      if (!QUEUEABLE.has(cur.status))
+        throw new HttpError(
+          409,
+          CLOSED.has(cur.status)
+            ? `Задача #${cur.id} закрыта (${cur.status}): сначала переоткройте`
+            : `Задачу #${cur.id} ведёт ${cur.assignee ?? 'другой агент'} (${cur.status}) — верните в «Надо» перед очередью`,
+        );
+      f.assignee = workerNick;
+      if (cur.status !== 'queued') f.queued_at = Date.now();
+    } else if (cur.status === 'queued') {
+      if (f.assignee === undefined && isWorker(cur.assignee)) f.assignee = null;
+      f.queued_at = null;
+    }
+  }
+
   function updateTask(id, b, by) {
     const cur = getTask(id);
     const guarded = b.title !== undefined || b.body !== undefined || b.checklist !== undefined;
     if (guarded || b.baseRev !== undefined) checkRev(cur, b.baseRev, `Задача #${cur.id}`);
     const f = taskFields(b, false);
+    queueFields(cur, f);
     const note = text(b.note, 'note', LIMITS.note);
     const now = Date.now();
     const changed = Object.keys(f).filter((k) => f[k] !== cur[k]);
@@ -527,6 +575,42 @@ export function openDev(
     const logged = logRoute(method, parts, params, body);
     if (logged) return logged;
 
+    /** Снимок воркера: публикует он сам своим ключом (вход сайта писать не может), читают все /dev-читатели */
+    if (res === 'worker' && !id) {
+      if (method === 'PUT') {
+        if (who.via !== 'key')
+          throw new HttpError(403, 'Снимок публикует воркер ключом сервера сборки, не входом сайта');
+        return [200, { worker: workerSnapshot.put(b, who) }];
+      }
+      if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
+    }
+
+    /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
+    function reorderQueue() {
+      rejectUnknown(b, ['ids', 'by']);
+      const ids = b.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 200 || !ids.every(Number.isInteger))
+        throw bad('ids — номера задач по порядку очереди');
+      if (new Set(ids).size !== ids.length) throw bad('ids — без повторов');
+      const rows = ids.map(getTask);
+      const outside = rows.find((t) => t.status !== 'queued');
+      if (outside) throw new HttpError(409, `Задача #${outside.id} не в очереди (${outside.status})`);
+      const queuedCount = db.prepare(`select count(*) c from tasks where status = 'queued'`).get().c;
+      if (queuedCount !== ids.length)
+        throw new HttpError(409, `В очереди ${queuedCount} задач, а в списке ${ids.length} — нужен полный порядок`);
+      const now = Date.now();
+      tx(() => {
+        // Позиция — время постановки: чем раньше в списке, тем раньше штамп, новые в очереди встают в конец
+        ids.forEach((id, i) =>
+          db
+            .prepare('update tasks set queued_at = ?, updated_at = ?, rev = rev + 1 where id = ?')
+            .run(now - (ids.length - i), now, id),
+        );
+      });
+      return ids.map((id) => taskView(getTask(id)));
+    }
+    if (res === 'queue' && !id && method === 'POST') return [200, { tasks: reorderQueue() }];
+
     if (res === 'tasks') {
       if (!id && method === 'GET') {
         const want = (k) => params.get(k)?.split(',').filter(Boolean);
@@ -535,6 +619,7 @@ export function openDev(
         const area = want('area');
         const assignee = params.get('assignee')?.toLowerCase();
         const words = (params.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const byQueue = params.get('order') === 'queue';
         let list = q.list.all();
         if (status) list = list.filter((t) => status.includes(t.status));
         if (kind) list = list.filter((t) => kind.includes(t.kind));
@@ -546,6 +631,10 @@ export function openDev(
             const hay = `#${t.id} ${t.title} ${t.body} ${t.branch ?? ''}`.toLowerCase();
             return words.every((w) => hay.includes(w));
           });
+        if (byQueue)
+          list = list.sort(
+            (x, y) => (x.queued_at ?? Number.MAX_SAFE_INTEGER) - (y.queued_at ?? Number.MAX_SAFE_INTEGER),
+          );
         return [200, { tasks: list.map(taskView) }];
       }
       if (!id && method === 'POST') {
