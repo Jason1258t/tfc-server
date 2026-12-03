@@ -38,6 +38,7 @@ export function createApi(worker) {
       if (req.method === 'GET') {
         if (url.pathname === '/status') return reply(200, worker.status());
         if (url.pathname === '/resources') return reply(200, worker.resources());
+        if (url.pathname === '/model') return reply(200, worker.modelState());
         if (url.pathname === '/tasks') {
           const status = url.searchParams.get('status');
           return reply(
@@ -58,6 +59,10 @@ export function createApi(worker) {
         if (url.pathname === '/pause' || url.pathname === '/resume') {
           store.pause(url.pathname === '/pause');
           return reply(200, worker.status());
+        }
+        if (url.pathname === '/model/check') {
+          await worker.ensureModel({ force: true });
+          return reply(200, worker.modelState());
         }
         if (parts[0] === 'tasks' && parts.length === 3) {
           if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));

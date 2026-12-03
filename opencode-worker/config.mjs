@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { catalogUrl, chatUrl } from './model.mjs';
 
 export const defaultConfigPath = () => process.env.OCW_CONFIG ?? path.join(os.homedir(), '.config/ocw/config.json');
 export function loadConfig(file = defaultConfigPath()) {
@@ -33,6 +34,12 @@ export function loadConfig(file = defaultConfigPath()) {
     minecraftPattern: 'net\\.minecraft|neoforge.*(?:server|client)|minecraft.*(?:server|client)|@.*(?:unix|win)_args',
     opencode: 'opencode',
     model: '',
+    modelSource: 'auto',
+    modelCatalogUrl: catalogUrl,
+    modelChatUrl: chatUrl,
+    modelCheckMs: 900000,
+    modelCatalogTimeoutMs: 45000,
+    modelControlTimeoutMs: 120000,
     agentName: 'OpenCode',
     ...raw,
   };
@@ -63,8 +70,19 @@ export function loadConfig(file = defaultConfigPath()) {
     'settleMs',
     'memoryPsiMax',
     'swapFreeMinMiB',
+    'modelCheckMs',
+    'modelCatalogTimeoutMs',
+    'modelControlTimeoutMs',
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
+  if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');
+  if (typeof config.model !== 'string') throw new Error('Нужна строка model');
+  for (const key of ['modelCatalogUrl', 'modelChatUrl']) {
+    const value = config[key];
+    if (/^https:\/\//.test(value)) continue;
+    if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
+    throw new Error(`${key}: нужен https или http на loopback`);
+  }
   if (!Number.isInteger(config.maxAttempts) || config.maxAttempts > 10 || config.pollMs < 250)
     throw new Error('maxAttempts: 1–10, pollMs: от 250');
   if (config.criticalAvailableMiB >= config.minAvailableMiB || config.minAvailableMiB > config.resumeAvailableMiB)
@@ -89,4 +107,19 @@ export function readEnvironment(file) {
     result[m[1]] = value;
   }
   return result;
+}
+
+/**
+ * Записать выбранную модель в конфиг worker: остальные поля сохраняются как есть, права — 0600.
+ * Настройку владельца (modelSource: manual) смена модели не трогает.
+ */
+export function saveModelChoice(config, { model, source }) {
+  const raw = JSON.parse(fs.readFileSync(config.file, 'utf8'));
+  raw.model = model;
+  if (source) raw.modelSource = source;
+  fs.writeFileSync(config.file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+  fs.chmodSync(config.file, 0o600);
+  config.model = raw.model;
+  if (raw.modelSource) config.modelSource = raw.modelSource;
+  return config.model;
 }

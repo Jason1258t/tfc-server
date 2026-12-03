@@ -5,8 +5,18 @@ import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, readResources } from './resources.mjs';
 import { retryDelay } from './retry.mjs';
 import { run } from './process.mjs';
-import { readEnvironment } from './config.mjs';
+import { readEnvironment, saveModelChoice } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
+import {
+  applyProxyEnv,
+  controlRequest,
+  ensureOpencodeModel,
+  fetchCatalog,
+  provider,
+  providerModel,
+  readProviderKey,
+  resolveModel,
+} from './model.mjs';
 
 export class Worker {
   constructor(config, executor = new Executor(config), sensor = () => readResources(config)) {
@@ -20,6 +30,15 @@ export class Worker {
     this.mutating = Promise.resolve();
     this.normalSince = 0;
     this.criticalSince = 0;
+    this.environmentCache = null;
+    this.model = {
+      checkedAt: 0,
+      failed: false,
+      catalogCount: 0,
+      candidates: [],
+      error: null,
+      replaced: null,
+    };
   }
   serial(operation) {
     const result = this.mutating.then(operation);
@@ -38,7 +57,32 @@ export class Worker {
       running: tasks.find((t) => t.status === 'running') ?? null,
       waiting: tasks.filter((t) => ['pending', 'blocked'].includes(t.status)).length,
       stopping: this.stopping,
+      model: this.modelState(),
     };
+  }
+  modelState() {
+    return {
+      model: this.config.model,
+      source: this.config.modelSource,
+      checkedAt: this.model.checkedAt || null,
+      catalogCount: this.model.catalogCount,
+      candidates: this.model.candidates.slice(0, 12),
+      error: this.model.error,
+      replaced: this.model.replaced,
+    };
+  }
+  /** Окружение worker из worker.env: прокси нужен и собственным запросам к каталогу NVIDIA. */
+  environment() {
+    if (this.environmentCache) return this.environmentCache;
+    let env = {};
+    try {
+      env = readEnvironment(this.config.environmentFile);
+    } catch {
+      env = {};
+    }
+    applyProxyEnv(env);
+    this.environmentCache = env;
+    return env;
   }
   logs(id, number) {
     const task = this.store.get(id);
@@ -112,12 +156,11 @@ export class Worker {
     });
   }
   async providerReady() {
-    if (!this.config.model) return false;
     if (Date.now() - (this.providerCheckedAt ?? 0) < 30000) return this.providerAvailable;
     this.providerCheckedAt = Date.now();
     try {
-      const extra = readEnvironment(this.config.environmentFile);
-      if (this.config.model.startsWith('nvidia/') && extra.NVIDIA_API_KEY) return (this.providerAvailable = true);
+      const extra = this.environment();
+      if (extra.NVIDIA_API_KEY) return (this.providerAvailable = true);
       const { stdout } = await run(this.config.opencode, ['auth', 'list', '--standalone', '--format', 'json'], {
         cwd: this.config.agentHome,
         timeout: 20000,
@@ -130,12 +173,112 @@ export class Worker {
       });
       const entries = JSON.parse(stdout);
       this.providerAvailable = entries.some(
-        (e) => e.id === this.config.model.split('/')[0] && e.connections?.some((c) => c.type === 'credential'),
+        (e) => e.id === provider && e.connections?.some((c) => c.type === 'credential'),
       );
     } catch {
       this.providerAvailable = false;
     }
     return this.providerAvailable;
+  }
+  /**
+   * Модель NVIDIA по актуальному каталогу провайдера: настроенная модель сохраняется, отсутствующая
+   * в каталоге заменяется доступной (auto) или требует решения владельца (manual). Каталог недоступен —
+   * настройка не трогается.
+   */
+  async ensureModel({ force = false } = {}) {
+    const now = Date.now();
+    const wait = this.model.failed ? 60000 : this.config.modelCheckMs;
+    if (!force && this.model.checkedAt && now - this.model.checkedAt < wait)
+      return this.model.failed ? { ok: false, error: this.model.error } : { ok: true, model: this.config.model };
+    const env = this.environment();
+    const key = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
+    let catalog;
+    try {
+      catalog = await fetchCatalog({
+        url: this.config.modelCatalogUrl,
+        key,
+        timeoutMs: this.config.modelCatalogTimeoutMs,
+      });
+    } catch (e) {
+      // Каталог недоступен: работающую настройку не меняем, ошибку показываем в состоянии.
+      const error = e.message;
+      this.model = { ...this.model, checkedAt: now, failed: true, catalogCount: 0, error };
+      if (this.config.model) return { ok: true, model: this.config.model, warning: error, unavailable: true };
+      return { ok: false, error: `${error}. Укажите model в config.json — выбрать модель без каталога нельзя.` };
+    }
+    const decision = resolveModel({
+      catalog,
+      model: this.config.model,
+      source: this.config.modelSource,
+    });
+    if (decision.action === 'keep') {
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        failed: false,
+        catalogCount: catalog.length,
+        candidates: decision.candidates,
+        error: null,
+      };
+      ensureOpencodeModel(this.config, this.config.model);
+      return { ok: true, model: this.config.model, changed: false };
+    }
+    if (decision.action === 'require') {
+      const list = decision.candidates.slice(0, 5).join(', ');
+      const error = `${decision.reason}. Доступные модели: ${list || 'нет'}. Укажите model в config.json.`;
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        failed: true,
+        catalogCount: catalog.length,
+        candidates: decision.candidates,
+        error,
+      };
+      return { ok: false, error };
+    }
+    // Модель выбирается или заменяется: сначала контрольный запрос, молчаливая замена не годится.
+    const failures = [];
+    let chosen = '';
+    for (const id of decision.candidates.slice(0, 3)) {
+      const control = await controlRequest({
+        url: this.config.modelChatUrl,
+        key,
+        model: id,
+        timeoutMs: this.config.modelControlTimeoutMs,
+      });
+      if (control.ok) {
+        chosen = id;
+        break;
+      }
+      failures.push(`${id}: ${control.detail}`);
+    }
+    if (!chosen) {
+      const error = `Ни одна доступная модель не ответила. ${failures.join('; ')}`;
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        failed: true,
+        catalogCount: catalog.length,
+        candidates: decision.candidates,
+        error,
+      };
+      return { ok: false, error };
+    }
+    const previous = this.config.model;
+    const model = providerModel(chosen);
+    saveModelChoice(this.config, { model, source: this.config.modelSource });
+    ensureOpencodeModel(this.config, model);
+    this.model = {
+      ...this.model,
+      checkedAt: now,
+      failed: false,
+      catalogCount: catalog.length,
+      candidates: decision.candidates,
+      error: null,
+      replaced: previous ? { from: previous, to: model, at: now, reason: decision.reason } : null,
+    };
+    console.log(`Модель worker: ${previous ? `${previous} → ` : ''}${model} (${decision.reason})`);
+    return { ok: true, model, changed: true };
   }
   async launch(task) {
     const project = this.config.projects[task.project];
@@ -271,6 +414,10 @@ export class Worker {
       if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
         reason = 'Ожидание свободных ресурсов';
       else if (!(await this.providerReady())) reason = 'Нужно настроить модель и ключ провайдера OpenCode';
+      else {
+        const model = await this.ensureModel();
+        if (!model.ok) reason = model.error;
+      }
       if (reason) {
         if (next.status !== 'blocked' || next.error !== reason)
           this.store.update(next.id, { status: 'blocked', error: reason });

@@ -16,6 +16,12 @@ install -d -m 755 "$worker_code"
 install -m 644 "$source_dir/"*.mjs "$worker_code/"
 install -m 644 "$source_dir/README.md" "$worker_code/README.md"
 install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
+# Метка установленного выпуска: коммит исходников, а без копии репозитория — версия.
+if git -C "$source_dir" rev-parse HEAD >/dev/null 2>&1; then
+  printf '%s\n' "$(git -C "$source_dir" rev-parse HEAD)" > "$worker_code/REVISION"
+else
+  /usr/bin/node -e "const p=require('$worker_code/package.json');process.stdout.write(p.version+'\n')" > "$worker_code/REVISION"
+fi
 install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_root/control" "$worker_root/projects" "$worker_home"
 install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_home/.config" "$worker_home/.local" \
   "$worker_home/.local/share" "$worker_home/.local/state" "$worker_home/.cache"
@@ -54,7 +60,7 @@ const [home,root]=process.argv.slice(2);
 const token=randomBytes(32).toString('hex');
 fs.writeFileSync(home+'/.config/ocw/config.json',JSON.stringify({token,stateDir:root+'/control',agentHome:home,
  environmentFile:home+'/.config/tfc/worker.env',opencode:'/opt/ocw-tools/bin/opencode',
- model:'nvidia/minimaxai/minimax-m3.1-flash',workflowRepo:root+'/projects/tfc-plans',
+ model:'',modelSource:'auto',workflowRepo:root+'/projects/tfc-plans',
  hostContext:'Minecraft Stand установлен на том же test1a под пользователем master. Не меняй его службы и очереди; доступ для живой приёмки отслеживается в #468.',projects:{'tfc-plans':{repo:root+'/projects/tfc-plans'}}},null,2),{mode:0o600});
 fs.writeFileSync(home+'/.config/ocw/client.json',JSON.stringify({url:'http://127.0.0.1:8790',token,project:'tfc-plans'},null,2),{mode:0o600});
 JS
@@ -71,7 +77,12 @@ if [[ ! -f "$worker_home/.config/opencode/opencode.json" ]]; then
       "env": ["NVIDIA_API_KEY"],
       "name": "NVIDIA",
       "settings": { "baseURL": "https://integrate.api.nvidia.com/v1" },
-      "models": { "minimaxai/minimax-m3.1-flash": { "name": "MiniMax M3.1 Flash" } }
+      "models": {
+        "minimaxai/minimax-m3.1-flash": { "name": "minimaxai/minimax-m3.1-flash" },
+        "moonshotai/kimi-k3.1-pro": { "name": "moonshotai/kimi-k3.1-pro" },
+        "nvidia/nemotron-3-ultra-550b-a55b": { "name": "nvidia/nemotron-3-ultra-550b-a55b" },
+        "mistralai/mistral-large-4-1t-a52b": { "name": "mistralai/mistral-large-4-1t-a52b" }
+      }
     }
   }
 }
@@ -109,3 +120,4 @@ as_worker systemctl --user enable --now ocw.service
 install -d -o master -g master -m 700 /home/master/.config/ocw
 install -o master -g master -m 600 "$worker_home/.config/ocw/client.json" /home/master/.config/ocw/client.json
 printf 'Установлено. Очередь: ocw status. Пользователь: %s (%s).\n' "$worker_user" "$worker_uid"
+printf 'Модель выбирается по каталогу NVIDIA после ввода ключа: ocw model — состояние, ocw model --check — обновить.\n'

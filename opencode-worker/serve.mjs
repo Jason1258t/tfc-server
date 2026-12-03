@@ -1,10 +1,17 @@
 #!/usr/bin/env node
-import { loadConfig } from './config.mjs';
+import { loadConfig, readEnvironment } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
+import { applyProxyEnv } from './model.mjs';
 
 process.umask(0o077);
 const config = loadConfig(process.argv[2]);
+// Прокси из worker.env нужен до первого запроса worker: каталог NVIDIA иначе недоступен.
+try {
+  applyProxyEnv(readEnvironment(config.environmentFile));
+} catch {
+  applyProxyEnv({});
+}
 const worker = new Worker(config);
 worker.store.lock();
 const server = createApi(worker);

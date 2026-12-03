@@ -8,6 +8,7 @@ const help = `Очередь OpenCode Worker
   ocw add --project tfc-plans --file prompt.txt  (или --file - для stdin)
   ocw list | current | history | status | resources
   ocw show ID | logs ID [--attempt N] | cancel ID | retry ID [--resume]
+  ocw model [--check] — модель NVIDIA и каталог провайдера; --check — обновить сейчас
   ocw pause | resume
   Общие флаги: --json, --url URL, --config PATH
   Ключ: OCW_TOKEN или token в ~/.config/ocw/client.json.
@@ -25,6 +26,7 @@ async function main() {
     }
     if (arg === '--json') flags.json = true;
     else if (arg === '--resume') flags.resume = true;
+    else if (arg === '--check') flags.check = true;
     else if (['--project', '--text', '--file', '--attempt', '--url', '--config'].includes(arg)) {
       if (process.argv[i + 1] === undefined) throw new Error(`Нет значения ${arg}`);
       flags[arg.slice(2)] = process.argv[++i];
@@ -63,6 +65,9 @@ async function main() {
   else if (['status', 'resources', 'pause', 'resume'].includes(command)) {
     route = '/' + command;
     if (['pause', 'resume'].includes(command)) method = 'POST';
+  } else if (command === 'model') {
+    route = flags.check ? '/model/check' : '/model';
+    if (flags.check) method = 'POST';
   } else if (['show', 'logs', 'cancel', 'retry'].includes(command)) {
     if (!id) throw new Error('Нужен ID задачи очереди');
     route = '/tasks/' + encodeURIComponent(id) + (command === 'show' ? '' : '/' + command);

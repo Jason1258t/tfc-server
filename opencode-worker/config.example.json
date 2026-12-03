@@ -6,7 +6,12 @@
   "agentHome": "/var/lib/ocworker/agent",
   "environmentFile": "/var/lib/ocworker/agent/.config/tfc/worker.env",
   "opencode": "/opt/ocw-tools/bin/opencode",
-  "model": "nvidia/minimaxai/minimax-m3.1-flash",
+  "model": "",
+  "modelSource": "auto",
+  "modelCatalogUrl": "https://integrate.api.nvidia.com/v1/models",
+  "modelCheckMs": 900000,
+  "modelCatalogTimeoutMs": 45000,
+  "modelControlTimeoutMs": 120000,
   "projects": {
     "tfc-plans": {
       "repo": "/var/lib/ocworker/projects/tfc-plans"
