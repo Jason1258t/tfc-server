@@ -46,6 +46,7 @@ create table if not exists tasks (
   created_at integer not null,
   updated_at integer not null,
   done_at integer,
+  queued_at integer,
   rev integer not null default 1,
   legacy text unique
 );
@@ -149,6 +150,7 @@ const taskOut = (r, list) =>
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     doneAt: r.done_at,
+    queuedAt: r.queued_at,
     rev: r.rev,
     ...(r.legacy && { legacy: r.legacy }),
     ...(r.notes !== undefined && { notes: r.notes, docs: r.docs, lastNoteAt: r.last_note }),
@@ -189,6 +191,14 @@ export function openDev(
   const db = new DatabaseSync(path.join(dataDir, 'dev.db'));
   db.exec(SCHEMA);
   db.exec(CHECKS_SCHEMA);
+  // Порядок очереди воркера — время постановки в queued; колонка добавляется старым базам
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'queued_at')
+  )
+    db.exec('alter table tasks add column queued_at integer');
 
   const q = {
     list: db.prepare(`
@@ -277,13 +287,16 @@ export function openDev(
     if (!legacy && typeof b.body === 'string' && b.body.length > 2400)
       throw bad('Описание — до 2400 символов (примерно один экран). Подробный план прикрепите документом к задаче.');
     const f = { kind: 'feature', status: 'todo', priority: 1, ...taskFields(b, true) };
-    if (f.status === 'queued') f.assignee = workerNick;
+    if (f.status === 'queued') {
+      f.assignee = workerNick;
+      f.queued_at ??= createdAt ?? now;
+    }
     const note = text(b.note, 'note', LIMITS.note);
     return tx(() => {
       const r = db
         .prepare(
           `insert into tasks (title, body, kind, area, status, priority, assignee, branch, checklist, author,
-            created_at, updated_at, done_at, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            created_at, updated_at, done_at, queued_at, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           f.title,
@@ -299,6 +312,7 @@ export function openDev(
           createdAt ?? now,
           updatedAt ?? now,
           CLOSED.has(f.status) ? (doneAt ?? now) : null,
+          f.queued_at ?? null,
           legacy,
         );
       const id = Number(r.lastInsertRowid);
@@ -310,7 +324,8 @@ export function openDev(
 
   /**
    * Очередь воркера: в queued задача принадлежит воркеру, поэтому чужой dev_start её не возьмёт. Выход из очереди
-   * без явного исполнителя задачу освобождает. Из работы, проверки и закрытой в очередь не попасть.
+   * без явного исполнителя задачу освобождает. Из работы, проверки и закрытой в очередь не попасть. Момент
+   * постановки (queued_at) — позиция в очереди: панель на сайте пересортировывает её, воркер забирает по порядку.
    */
   function queueFields(cur, f) {
     const status = f.status ?? cur.status;
@@ -323,7 +338,11 @@ export function openDev(
             : `Задачу #${cur.id} ведёт ${cur.assignee ?? 'другой агент'} (${cur.status}) — верните в «Надо» перед очередью`,
         );
       f.assignee = workerNick;
-    } else if (cur.status === 'queued' && f.assignee === undefined && isWorker(cur.assignee)) f.assignee = null;
+      if (cur.status !== 'queued') f.queued_at = Date.now();
+    } else if (cur.status === 'queued') {
+      if (f.assignee === undefined && isWorker(cur.assignee)) f.assignee = null;
+      f.queued_at = null;
+    }
   }
 
   function updateTask(id, b, by) {
@@ -553,6 +572,32 @@ export function openDev(
     const logged = logRoute(method, parts, params, body);
     if (logged) return logged;
 
+    /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
+    function reorderQueue() {
+      rejectUnknown(b, ['ids', 'by']);
+      const ids = b.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 200 || !ids.every(Number.isInteger))
+        throw bad('ids — номера задач по порядку очереди');
+      if (new Set(ids).size !== ids.length) throw bad('ids — без повторов');
+      const rows = ids.map(getTask);
+      const outside = rows.find((t) => t.status !== 'queued');
+      if (outside) throw new HttpError(409, `Задача #${outside.id} не в очереди (${outside.status})`);
+      const queuedCount = db.prepare(`select count(*) c from tasks where status = 'queued'`).get().c;
+      if (queuedCount !== ids.length)
+        throw new HttpError(409, `В очереди ${queuedCount} задач, а в списке ${ids.length} — нужен полный порядок`);
+      const now = Date.now();
+      tx(() => {
+        // Позиция — время постановки: чем раньше в списке, тем раньше штамп, новые в очереди встают в конец
+        ids.forEach((id, i) =>
+          db
+            .prepare('update tasks set queued_at = ?, updated_at = ?, rev = rev + 1 where id = ?')
+            .run(now - (ids.length - i), now, id),
+        );
+      });
+      return ids.map((id) => taskView(getTask(id)));
+    }
+    if (res === 'queue' && !id && method === 'POST') return [200, { tasks: reorderQueue() }];
+
     if (res === 'tasks') {
       if (!id && method === 'GET') {
         const want = (k) => params.get(k)?.split(',').filter(Boolean);
@@ -561,6 +606,7 @@ export function openDev(
         const area = want('area');
         const assignee = params.get('assignee')?.toLowerCase();
         const words = (params.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const byQueue = params.get('order') === 'queue';
         let list = q.list.all();
         if (status) list = list.filter((t) => status.includes(t.status));
         if (kind) list = list.filter((t) => kind.includes(t.kind));
@@ -572,6 +618,10 @@ export function openDev(
             const hay = `#${t.id} ${t.title} ${t.body} ${t.branch ?? ''}`.toLowerCase();
             return words.every((w) => hay.includes(w));
           });
+        if (byQueue)
+          list = list.sort(
+            (x, y) => (x.queued_at ?? Number.MAX_SAFE_INTEGER) - (y.queued_at ?? Number.MAX_SAFE_INTEGER),
+          );
         return [200, { tasks: list.map(taskView) }];
       }
       if (!id && method === 'POST') {

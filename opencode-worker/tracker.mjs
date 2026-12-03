@@ -29,9 +29,9 @@ export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_S
     url,
     siteUrl,
     request,
-    /** Задачи в статусе queued — то, что воркер должен забрать */
+    /** Задачи в статусе queued в порядке очереди (queued_at) — то, что воркер забирает */
     async queued() {
-      return (await request('GET', 'tasks?status=queued')).tasks;
+      return (await request('GET', 'tasks?status=queued&order=queue')).tasks;
     },
     /** Поставить задачу dev-трекера в очередь воркера; уже queued — без изменений */
     async queue(devId, note) {
