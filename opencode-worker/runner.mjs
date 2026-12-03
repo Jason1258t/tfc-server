@@ -23,6 +23,65 @@ let written = 0,
   lastText = '',
   errorEvent = null,
   retryAfterMs = 0;
+
+// --- progress.json: живой прогресс попытки по событиям OpenCode; воркер включает его в снимок для сайта
+const progressFile = path.join(attempt.dir, 'progress.json');
+const progress = {
+  state: 'starting',
+  sessionId: null,
+  startedAt: Date.now(),
+  updatedAt: Date.now(),
+  steps: 0,
+  tokens: null,
+  toolCalls: 0,
+  lastTools: [],
+  lastText: '',
+};
+let progressAt = 0;
+/** Пишем не чаще раза в секунду (событий может быть много) и всегда — при завершении */
+function saveProgress(force = false) {
+  progress.updatedAt = Date.now();
+  if (!force && Date.now() - progressAt < 1000) return;
+  progressAt = Date.now();
+  const out = { ...progress, lastText: progress.lastText.slice(-2000), lastTools: progress.lastTools.slice(-12) };
+  try {
+    fs.writeFileSync(progressFile + '.tmp', JSON.stringify(out), { mode: 0o600 });
+    fs.renameSync(progressFile + '.tmp', progressFile);
+  } catch {
+    /* Прогресс — наблюдение, а не результат: не мешаем работе агента. */
+  }
+}
+/** Токены шага (step-finish): суммы шага — последние значения и есть текущее потребление сессии */
+function stepTokens(event) {
+  const t = event.tokens ?? event.part?.tokens;
+  if (!t || typeof t !== 'object') return null;
+  const cache = t.cache && typeof t.cache === 'object' ? t.cache : {};
+  const num = (v) => (Number.isFinite(v) ? v : undefined);
+  const out = {
+    input: num(t.input),
+    output: num(t.output),
+    reasoning: num(t.reasoning),
+    cacheRead: num(cache.read ?? t.cacheRead),
+    cacheWrite: num(cache.write ?? t.cacheWrite),
+  };
+  return Object.values(out).some((v) => v !== undefined) ? out : null;
+}
+function toolEvent(event) {
+  const p = event.part ?? event;
+  const name = p.tool ?? p.toolName ?? event.tool;
+  if (!name) return null;
+  const title = p.state?.title ?? p.title;
+  return {
+    name: String(name).slice(0, 40),
+    ...(title && { title: String(title).slice(0, 120) }),
+    at: Date.now(),
+  };
+}
+function finishProgress(state, error = null) {
+  progress.state = state;
+  if (error) progress.error = String(error).slice(0, 500);
+  saveProgress(true);
+}
 function redact(text) {
   for (const secret of [...proxySecrets].sort((a, b) => b.length - a.length))
     if (secret) text = text.replaceAll(secret, '[скрыто]');
@@ -142,11 +201,11 @@ async function main() {
       throw new Error('Основной clone должен быть чистым и на main');
     await git(project.repo, 'merge', '--ff-only', 'origin/main');
   }
-  await dev(env, 'POST', `tasks/${task.devId}/start`, {
+  await dev('POST', `tasks/${task.devId}/start`, {
     branch: attempt.branch,
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   });
-  const detail = await dev(env, 'GET', `tasks/${task.devId}?notes=20`);
+  const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
   let base;
   if (attempt.recovery) {
     base = attempt.recovery.base;
@@ -197,6 +256,8 @@ ${JSON.stringify(detail, null, 2)}
   fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
   fs.writeFileSync(path.join(attempt.dir, 'agent-started'), String(Date.now()), { mode: 0o600 });
   agentStarted = true;
+  progress.state = 'running';
+  saveProgress(true);
   const child = spawn(
     config.opencode,
     [
@@ -229,6 +290,28 @@ ${JSON.stringify(detail, null, 2)}
         if (event.type === 'text' || event.part?.type === 'text')
           lastText += (event.part?.text ?? event.text ?? '') + '\n';
         lastText = lastText.slice(-60000);
+        // Прогресс попытки для снимка воркера
+        const p = event.part ?? event;
+        if (progress.sessionId !== sessionId) {
+          progress.sessionId = sessionId;
+          saveProgress();
+        }
+        if (p.type === 'step-finish') {
+          progress.steps++;
+          const tokens = stepTokens(event);
+          if (tokens) progress.tokens = tokens;
+          saveProgress();
+        }
+        const tool = p.type === 'tool' || event.type === 'tool-use' ? toolEvent(event) : null;
+        if (tool) {
+          progress.toolCalls++;
+          progress.lastTools.push(tool);
+          saveProgress();
+        }
+        if (event.type === 'text' || p.type === 'text') {
+          progress.lastText = lastText;
+          saveProgress();
+        }
         const retry = event.error?.retryAfter ?? event.retryAfter ?? event.error?.headers?.['retry-after'];
         if (retry !== undefined) retryAfterMs = retryAfter(retry);
       } catch {
@@ -257,6 +340,7 @@ ${JSON.stringify(detail, null, 2)}
       .split('\n')
       .filter(Boolean);
   save({ ok: true, commits, branch: attempt.branch });
+  finishProgress('done');
 }
 main().catch((e) => {
   const message = redact(e.message);
@@ -266,5 +350,6 @@ main().catch((e) => {
     (!agentStarted || (!!errorEvent && !toolUsed)) &&
     /(?:HTTP (?:429|5\d\d)|statusCode[^0-9]*(?:429|5\d\d)|ECONNRESET|ETIMEDOUT|fetch failed|network)/i.test(message);
   save({ ok: false, error: message, retryable: transient, retryAfterMs: e.retryAfterMs ?? retryAfterMs });
+  finishProgress('error', message);
   process.exitCode = 1;
 });

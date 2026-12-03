@@ -52,6 +52,10 @@ export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_S
     async start(devId, branch, note) {
       return request('POST', `tasks/${devId}/start`, { branch, note });
     },
+    /** Опубликовать живой снимок воркера: сайт читает его с сервера сборки, к воркеру напрямую не ходит */
+    publish(snapshot) {
+      return request('PUT', 'worker', snapshot);
+    },
   };
 }
 

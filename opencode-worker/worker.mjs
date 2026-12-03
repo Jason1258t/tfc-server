@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
@@ -8,6 +9,21 @@ import { run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
 import { taskText } from './tracker.mjs';
+
+/** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
+function readProgress(dir) {
+  const file = path.join(dir, 'progress.json');
+  try {
+    const p = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      ...p,
+      lastText: typeof p.lastText === 'string' ? p.lastText.slice(-1000) : undefined,
+      lastTools: Array.isArray(p.lastTools) ? p.lastTools.slice(-8) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export class Worker {
   constructor(config, executor = new Executor(config), sensor = () => readResources(config), tracker = null) {
@@ -22,6 +38,8 @@ export class Worker {
     this.mutating = Promise.resolve();
     this.normalSince = 0;
     this.criticalSince = 0;
+    this.snapshotFingerprint = null;
+    this.snapshotPublishedAt = 0;
   }
   serial(operation) {
     const result = this.mutating.then(operation);
@@ -41,6 +59,85 @@ export class Worker {
       waiting: tasks.filter((t) => ['pending', 'blocked'].includes(t.status)).length,
       stopping: this.stopping,
     };
+  }
+  /**
+   * Живой снимок для сайта (dev #491): текущая задача с прогрессом попытки, ждущие записи, недавние попытки,
+   * ресурсы и пауза. Публикует publishSnapshot; сайт читает с сервера сборки, к воркеру напрямую не ходит.
+   */
+  async snapshot() {
+    const tasks = this.store.list();
+    const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
+    const running = tasks.find((t) => t.status === 'running');
+    const attempt = running?.attempts.at(-1);
+    return {
+      host: os.hostname(),
+      model: this.config.model || null,
+      modelReady: (await this.providerReady()) || false,
+      paused: this.store.paused(),
+      error: this.error,
+      resources: {
+        mode: this.sample.mode,
+        availableMiB: this.sample.availableMiB,
+        swapFreeMiB: this.sample.swapFreeMiB,
+        memoryPsi: this.sample.memoryPsi,
+        minecraft: this.sample.minecraft,
+        checkedAt: this.sample.checkedAt,
+      },
+      current:
+        running && attempt
+          ? {
+              ...entry(running),
+              status: running.status,
+              startedAt: running.startedAt,
+              attempt: {
+                number: attempt.number,
+                startedAt: attempt.startedAt,
+                activeMs: Math.round(attempt.activeMs),
+                branch: attempt.branch,
+              },
+              progress: readProgress(attempt.dir),
+            }
+          : null,
+      waiting: tasks
+        .filter((t) => ['pending', 'blocked'].includes(t.status))
+        .map((t) => ({ ...entry(t), status: t.status, ...(t.status === 'blocked' && { reason: t.error ?? null }) })),
+      history: tasks
+        .flatMap((t) =>
+          t.attempts
+            .filter((a) => a.outcome)
+            .map((a) => ({
+              devId: t.devId,
+              queueId: t.id,
+              number: a.number,
+              startedAt: a.startedAt,
+              finishedAt: a.finishedAt ?? null,
+              outcome: a.outcome,
+              error: a.outcome === 'completed' ? null : (t.error ?? '').slice(0, 300) || null,
+            })),
+        )
+        .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+        .slice(0, 30),
+      updatedAt: Date.now(),
+    };
+  }
+  /**
+   * Публикация снимка: цикл serve.mjs зовёт раз в snapshotPollMs; при смене состояния уходит сразу,
+   * без изменения — раз в snapshotHeartbeatMs, чтобы сайт видел, что воркер жив.
+   */
+  async publishSnapshot() {
+    if (!this.tracker || this.stopping) return;
+    const snapshot = await this.snapshot();
+    // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
+    const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
+    const heartbeat = Date.now() - this.snapshotPublishedAt > this.config.snapshotHeartbeatMs;
+    if (!heartbeat && fingerprint === this.snapshotFingerprint) return;
+    try {
+      await this.tracker.publish(snapshot);
+      this.snapshotFingerprint = fingerprint;
+      this.snapshotPublishedAt = Date.now();
+    } catch (e) {
+      console.error(`Публикация снимка воркера: ${e.message}`);
+    }
   }
   logs(id, number) {
     const task = this.store.get(id);

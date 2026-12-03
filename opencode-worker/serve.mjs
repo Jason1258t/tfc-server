@@ -52,6 +52,17 @@ function trackerCycle() {
     });
 }
 trackerCycle();
+// Живой снимок воркера для сайта — своим циклом: он сетевой, тик ресурсов — быстрый и локальный
+let snapshotTimer;
+function snapshotCycle() {
+  worker
+    .publishSnapshot()
+    .catch((e) => console.error(`Ошибка публикации снимка: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) snapshotTimer = setTimeout(snapshotCycle, config.snapshotPollMs);
+    });
+}
+snapshotCycle();
 console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
 let closing = false;
 async function shutdown() {
@@ -60,6 +71,7 @@ async function shutdown() {
   worker.stopping = true;
   clearTimeout(timer);
   clearTimeout(trackerTimer);
+  clearTimeout(snapshotTimer);
   server.close();
   server.closeIdleConnections();
   await worker.shutdown();

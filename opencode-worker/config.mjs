@@ -36,6 +36,9 @@ export function loadConfig(file = defaultConfigPath()) {
     agentName: 'OpenCode',
     trackerPollMs: 15000,
     trackerSiteUrl: 'https://tfc-plans-fd2c.web.app/dev',
+    /** Живой снимок для сайта: цикл публикации и как часто повторять снимок без изменений */
+    snapshotPollMs: 5000,
+    snapshotHeartbeatMs: 30000,
     pullProject: '',
     ...raw,
   };
@@ -67,6 +70,8 @@ export function loadConfig(file = defaultConfigPath()) {
     'memoryPsiMax',
     'swapFreeMinMiB',
     'trackerPollMs',
+    'snapshotPollMs',
+    'snapshotHeartbeatMs',
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
   if (!Number.isInteger(config.maxAttempts) || config.maxAttempts > 10 || config.pollMs < 250)

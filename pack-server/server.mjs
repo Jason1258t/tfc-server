@@ -51,6 +51,8 @@
  *     GET|POST /dev/tasks, GET|PATCH|DELETE /dev/tasks/:id, POST /dev/tasks/:id/notes,
  *     POST /dev/tasks/:id/checks | start | finish (без baseRev),
  *     GET /dev/tasks?order=queue — порядок очереди воркера (queued_at), POST /dev/queue {ids} — пересортировать,
+ *     PUT /dev/worker — снимок состояния воркера (публикует сам воркер своим ключом),
+ *     GET /dev/worker — снимок для сайта (null, воркер ещё не публиковал),
  *     GET|POST /dev/docs, GET|PATCH|DELETE /dev/docs/:id, GET /dev/meta, POST /dev/import (admin),
  *     журнал и документы (lib/dev-log.mjs): GET /dev/tasks/:id/notes, GET /dev/find, GET /dev/docs/:id/read,
  *     POST /dev/docs/:id/edit, POST /dev/docs/:id/append,
@@ -482,7 +484,8 @@ async function handle(req, res) {
     }
     const who = await authorizeDev(req);
     if (await devFileRoute(req, res, parts.slice(1).map(decodeURIComponent), who)) return;
-    const body = req.method === 'POST' || req.method === 'PATCH' ? await readJsonBody(req) : null;
+    const body =
+      req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' ? await readJsonBody(req) : null;
     const [status, out] = dev.route(req.method, parts.slice(1).map(decodeURIComponent), url.searchParams, body, who);
     if (req.method !== 'GET' && status < 300 && out?.task)
       console.log(`✎ dev #${out.task.id} ${req.method} ${out.task.status} — ${body?.by ?? who.name} (${who.name})`);

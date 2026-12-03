@@ -14,6 +14,7 @@ import { devLogRoutes } from './dev-log.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
+import { openWorkerSnapshot } from './dev-worker.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
 const emit = process.emitWarning;
@@ -237,6 +238,8 @@ export function openDev(
   };
 
   const checks = openChecks(db, tx);
+  /** Живой снимок воркера: публикует сам воркер (PUT /dev/worker), сайт только читает — lib/dev-worker.mjs */
+  const workerSnapshot = openWorkerSnapshot(db);
   const files = openDevFiles(db, dataDir, {
     ...fileLimits,
     note: (taskId, by, text) => {
@@ -571,6 +574,16 @@ export function openDev(
 
     const logged = logRoute(method, parts, params, body);
     if (logged) return logged;
+
+    /** Снимок воркера: публикует он сам своим ключом (вход сайта писать не может), читают все /dev-читатели */
+    if (res === 'worker' && !id) {
+      if (method === 'PUT') {
+        if (who.via !== 'key')
+          throw new HttpError(403, 'Снимок публикует воркер ключом сервера сборки, не входом сайта');
+        return [200, { worker: workerSnapshot.put(b, who) }];
+      }
+      if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
+    }
 
     /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
     function reorderQueue() {
