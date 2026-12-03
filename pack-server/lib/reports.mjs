@@ -1,9 +1,9 @@
 /**
- * Отчёты игроков `tfc report` (логи и краш-репорты, пачка — zip) — на сервере сборки (dev #360). Раньше лежали в
- * Firestore (files/{id} с полем report, части — files/{id}/chunks), и вкладки «Краш-репорты»/«Логи» читали всю
- * коллекцию files. Метаданные — <DATA_DIR>/reports.db, содержимое — <DATA_DIR>/reports/<sha256> (одинаковые файлы
- * хранятся один раз). id — 20 символов, как у Firestore: перенесённые отчёты сохраняют id, ссылки
- * `tfc-report:<id>` и `…/dev?report=<id>` не ломаются.
+ * Отчёты игроков `tfc report` (логи и краш-репорты, пачка — zip) и отчёты стенда (dev #454) — на сервере сборки
+ * (dev #360). Раньше лежали в Firestore (files/{id} с полем report, части — files/{id}/chunks), и вкладки
+ * «Краш-репорты»/«Логи» читали всю коллекцию files. Метаданные — <DATA_DIR>/reports.db, содержимое —
+ * <DATA_DIR>/reports/<sha256> (одинаковые файлы хранятся один раз). id — 20 символов, как у Firestore:
+ * перенесённые отчёты сохраняют id, ссылки `tfc-report:<id>` и `…/dev?report=<id>` не ломаются.
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -17,13 +17,51 @@ process.emitWarning = (w, ...a) => (String(w).includes('SQLite') ? undefined : e
 const { DatabaseSync } = await import('node:sqlite');
 process.emitWarning = emit;
 
-export const REPORT_KINDS = ['crash', 'log'];
+export const REPORT_KINDS = ['crash', 'log', 'stand'];
 const TYPE_RE = /^[a-z][a-z0-9-]{0,39}$/;
 const NAME_RE = /^[^/\\\0]{1,200}$/;
 export const REPORT_ID_RE = /^[A-Za-z0-9]{20}$/;
 /** id задачи сайта (Firestore), к которой приложен отчёт */
 const TASK_ID_RE = /^[A-Za-z0-9]{1,64}$/;
 export const REPORT_MAX = 25 * 1024 * 1024;
+/** Отчёт стенда: кадры и снимки экрана — он крупнее отчёта игрока */
+export const STAND_REPORT_MAX = 257 * 1024 * 1024;
+const STAND_VERDICTS = ['passed', 'failed', 'unknown'];
+const SHA256_RE_LOCAL = /^[0-9a-f]{64}$/;
+
+/** Метаданные отчёта стенда: решение модели, итог приёмки и задание */
+export function checkStandMeta(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new HttpError(400, 'meta — объект');
+  const out = {};
+  if (meta.decision !== undefined) {
+    if (typeof meta.decision !== 'string') throw new HttpError(400, 'meta.decision — текст');
+    out.decision = meta.decision.slice(0, 8000);
+  }
+  if (meta.verdict !== undefined) {
+    if (!STAND_VERDICTS.includes(meta.verdict))
+      throw new HttpError(400, `meta.verdict — ${STAND_VERDICTS.join(' | ')}`);
+    out.verdict = meta.verdict;
+  }
+  if (meta.jobId !== undefined) {
+    if (typeof meta.jobId !== 'string' || meta.jobId.length > 80)
+      throw new HttpError(400, 'meta.jobId — id задания стенда');
+    out.jobId = meta.jobId;
+  }
+  if (meta.declaration !== undefined) {
+    if (typeof meta.declaration !== 'string' || !SHA256_RE_LOCAL.test(meta.declaration))
+      throw new HttpError(400, 'meta.declaration — SHA256 задания');
+    out.declaration = meta.declaration;
+  }
+  if (meta.steps !== undefined) {
+    if (!Array.isArray(meta.steps) || meta.steps.length > 100) throw new HttpError(400, 'meta.steps — список шагов');
+    out.steps = meta.steps.slice(0, 100).map((step) => ({
+      id: String(step?.id ?? '').slice(0, 80),
+      kind: String(step?.kind ?? '').slice(0, 20),
+      verdict: STAND_VERDICTS.includes(step?.verdict) ? step.verdict : 'unknown',
+    }));
+  }
+  return out;
+}
 
 const SCHEMA = `
 pragma journal_mode = wal;
@@ -50,24 +88,34 @@ const ID_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 const newId = () => [...randomBytes(20)].map((b) => ID_CHARS[b % 62]).join('');
 
 /** Ответ в том же виде, что был у Firestore (FileMeta с полем report): сайту и MCP меньше переделок */
-const out = (r) => ({
-  id: r.id,
-  name: r.name,
-  type: r.type,
-  size: r.size,
-  sha256: r.sha256,
-  author: r.author,
-  createdAt: r.created_at,
-  taskId: r.task_id,
-  report: {
-    kind: r.kind,
-    type: r.rtype,
-    label: r.label,
-    note: r.note,
-    files: JSON.parse(r.files),
-    source: 'tfc',
-  },
-});
+const out = (r) => {
+  let meta = null;
+  try {
+    const parsed = JSON.parse(r.meta ?? '{}');
+    if (parsed && Object.keys(parsed).length) meta = parsed;
+  } catch {
+    meta = null;
+  }
+  return {
+    id: r.id,
+    name: r.name,
+    type: r.type,
+    size: r.size,
+    sha256: r.sha256,
+    author: r.author,
+    createdAt: r.created_at,
+    taskId: r.task_id,
+    report: {
+      kind: r.kind,
+      type: r.rtype,
+      label: r.label,
+      note: r.note,
+      files: JSON.parse(r.files),
+      source: r.kind === 'stand' ? 'stand' : 'tfc',
+      ...(meta ? { meta } : {}),
+    },
+  };
+};
 
 const mimeOf = (name) =>
   name.endsWith('.zip') ? 'application/zip' : name.endsWith('.gz') ? 'application/gzip' : 'text/plain';
@@ -77,6 +125,14 @@ export function openReports(dataDir, { maxTotal, minFree }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'reports.db'));
   db.exec(SCHEMA);
+  // Отчёты стенда (dev #454) хранят решение модели и итог приёмки — отдельная колонка meta.
+  if (
+    !db
+      .prepare('pragma table_info(reports)')
+      .all()
+      .some((column) => column.name === 'meta')
+  )
+    db.exec("alter table reports add column meta text not null default '{}'");
   const dir = path.join(dataDir, 'reports');
   fs.mkdirSync(dir, { recursive: true });
 
@@ -89,8 +145,8 @@ export function openReports(dataDir, { maxTotal, minFree }) {
       'select coalesce(sum(size), 0) s from (select sha256, max(size) size from reports group by sha256)',
     ),
     add: db.prepare(
-      `insert into reports (id, name, type, size, sha256, author, created_at, task_id, kind, rtype, label, note, files)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `insert into reports (id, name, type, size, sha256, author, created_at, task_id, kind, rtype, label, note, files, meta)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     del: db.prepare('delete from reports where id = ?'),
     shas: db.prepare('select distinct sha256 from reports'),
@@ -108,9 +164,9 @@ export function openReports(dataDir, { maxTotal, minFree }) {
   }
 
   /**
-   * Новый отчёт. bytes — содержимое целиком (до 25 МБ), meta — { name, kind, type, label, note, files, taskId };
-   * админ (перенос из Firestore) может задать id, createdAt, author и sha256 (сверка). Повтор с тем же id и
-   * содержимым — «уже есть».
+   * Новый отчёт. bytes — содержимое целиком (до 25 МБ, для отчёта стенда — до 257 МБ), meta —
+   * { name, kind, type, label, note, files, taskId, meta }; админ (перенос из Firestore) может задать id,
+   * createdAt, author и sha256 (сверка). Повтор с тем же id и содержимым — «уже есть».
    */
   async function put(bytes, meta, by, { admin = false } = {}) {
     const m = meta && typeof meta === 'object' ? meta : {};
@@ -118,8 +174,10 @@ export function openReports(dataDir, { maxTotal, minFree }) {
     if (!TYPE_RE.test(m.type ?? '')) throw new HttpError(400, 'type — вид отчёта (латиница, -)');
     if (!NAME_RE.test(m.name ?? '')) throw new HttpError(400, 'name — имя файла без папок');
     if (!bytes.length) throw new HttpError(400, 'Пустой файл');
-    if (bytes.length > REPORT_MAX) throw new HttpError(413, `Файл больше ${REPORT_MAX / 1024 / 1024} МБ`);
+    const max = m.kind === 'stand' ? STAND_REPORT_MAX : REPORT_MAX;
+    if (bytes.length > max) throw new HttpError(413, `Файл больше ${max / 1024 / 1024} МБ`);
     if (m.taskId != null && !TASK_ID_RE.test(m.taskId)) throw new HttpError(400, 'taskId — id задачи сайта');
+    const extra = m.kind === 'stand' ? checkStandMeta(m.meta) : {};
     const sha = createHash('sha256').update(bytes).digest('hex');
     if (admin && m.sha256 != null && m.sha256 !== sha)
       throw new HttpError(409, 'Не совпала контрольная сумма — файл повредился при передаче');
@@ -160,6 +218,7 @@ export function openReports(dataDir, { maxTotal, minFree }) {
       String(m.label ?? '').slice(0, 80),
       String(m.note ?? '').slice(0, 500),
       JSON.stringify(files),
+      JSON.stringify(extra),
     );
     return { report: out(q.get.get(id)), existed: false };
   }
