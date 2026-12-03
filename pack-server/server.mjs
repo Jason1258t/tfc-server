@@ -93,6 +93,7 @@ const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dev = openDev(config.dataDir, {
+  workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
   files: {
     maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
     maxTotal: Number(env.DEV_FILES_MAX_BYTES ?? 5 * 1024 ** 3),

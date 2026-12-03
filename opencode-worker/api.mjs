@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
+import { parseTaskText } from './store.mjs';
 
 function authorised(header, token) {
   const actual = Buffer.from(header ?? '');
@@ -53,6 +54,15 @@ export function createApi(worker) {
         if (url.pathname === '/tasks') {
           const data = await body(req);
           if (!Object.hasOwn(config.projects, data.project ?? '')) throw new Error('Неизвестный project');
+          // Задача очереди живёт в dev-трекере (статус queued): сначала помечаем её там, потом запись локально
+          const devId = parseTaskText(data.text);
+          if (worker.tracker) {
+            try {
+              await worker.tracker.queue(devId, 'Постановка в очередь воркера');
+            } catch (e) {
+              throw Object.assign(new Error(`Трекер не принял задачу в очередь: ${e.message}`), { statusCode: 409 });
+            }
+          }
           return reply(201, store.add(data.project, data.text));
         }
         if (url.pathname === '/pause' || url.pathname === '/resume') {

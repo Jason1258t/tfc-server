@@ -3,6 +3,7 @@
  * Раньше жили в Firestore (группы «Разработка» и «Фиксы») и съедали бесплатный лимит чтений. План —
  * docs/plans/dev-tracker.md. Таблицы: tasks (задачи), notes (журнал по задаче, только дописывается), docs (планы).
  * Правка задачи и плана — с baseRev: изменилось после чтения — 409. Смена статуса сама пишет запись в журнал.
+ * Статус queued — задача в очереди OpenCode Worker: сервер только хранит его, очередь читает сам воркер.
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
@@ -22,8 +23,10 @@ process.emitWarning = emit;
 
 export const KINDS = ['feature', 'fix', 'refactor', 'docs', 'infra', 'idea'];
 export const AREAS = ['site', 'mcp', 'addon', 'server', 'pack', 'app', 'agents'];
-export const STATUSES = ['backlog', 'todo', 'doing', 'review', 'done', 'dropped'];
+export const STATUSES = ['backlog', 'todo', 'queued', 'doing', 'review', 'done', 'dropped'];
 const CLOSED = new Set(['done', 'dropped']);
+/** В очередь воркера задача уходит только из этих статусов */
+const QUEUEABLE = new Set(['backlog', 'todo', 'queued']);
 
 const SCHEMA = `
 pragma journal_mode = wal;
@@ -84,7 +87,7 @@ const TASK_WRITE = [
   'by',
 ];
 const CHECK_HINT = { checklist: 'Пункты правятся через POST /dev/tasks/:id/checks (MCP dev_check).' };
-const ACTIVE = new Set(['doing', 'review']);
+const ACTIVE = new Set(['queued', 'doing', 'review']);
 
 // ---------------------------------------------------------------- проверка полей
 
@@ -176,10 +179,13 @@ export function openDev(
   dataDir,
   {
     backupDays = 14,
+    /** Ник агента очереди OpenCode Worker: в queued задача принадлежит ему */
+    workerNick = 'OpenCode',
     files: fileLimits = { maxFile: 50 * 1024 ** 2, maxTotal: 5 * 1024 ** 3, minFree: 1024 ** 3 },
   } = {},
 ) {
   fs.mkdirSync(dataDir, { recursive: true });
+  const isWorker = (nick) => nick?.toLowerCase() === workerNick.toLowerCase();
   const db = new DatabaseSync(path.join(dataDir, 'dev.db'));
   db.exec(SCHEMA);
   db.exec(CHECKS_SCHEMA);
@@ -271,6 +277,7 @@ export function openDev(
     if (!legacy && typeof b.body === 'string' && b.body.length > 2400)
       throw bad('Описание — до 2400 символов (примерно один экран). Подробный план прикрепите документом к задаче.');
     const f = { kind: 'feature', status: 'todo', priority: 1, ...taskFields(b, true) };
+    if (f.status === 'queued') f.assignee = workerNick;
     const note = text(b.note, 'note', LIMITS.note);
     return tx(() => {
       const r = db
@@ -301,11 +308,30 @@ export function openDev(
     });
   }
 
+  /**
+   * Очередь воркера: в queued задача принадлежит воркеру, поэтому чужой dev_start её не возьмёт. Выход из очереди
+   * без явного исполнителя задачу освобождает. Из работы, проверки и закрытой в очередь не попасть.
+   */
+  function queueFields(cur, f) {
+    const status = f.status ?? cur.status;
+    if (status === 'queued') {
+      if (!QUEUEABLE.has(cur.status))
+        throw new HttpError(
+          409,
+          CLOSED.has(cur.status)
+            ? `Задача #${cur.id} закрыта (${cur.status}): сначала переоткройте`
+            : `Задачу #${cur.id} ведёт ${cur.assignee ?? 'другой агент'} (${cur.status}) — верните в «Надо» перед очередью`,
+        );
+      f.assignee = workerNick;
+    } else if (cur.status === 'queued' && f.assignee === undefined && isWorker(cur.assignee)) f.assignee = null;
+  }
+
   function updateTask(id, b, by) {
     const cur = getTask(id);
     const guarded = b.title !== undefined || b.body !== undefined || b.checklist !== undefined;
     if (guarded || b.baseRev !== undefined) checkRev(cur, b.baseRev, `Задача #${cur.id}`);
     const f = taskFields(b, false);
+    queueFields(cur, f);
     const note = text(b.note, 'note', LIMITS.note);
     const now = Date.now();
     const changed = Object.keys(f).filter((k) => f[k] !== cur[k]);

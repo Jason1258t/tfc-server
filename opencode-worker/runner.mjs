@@ -8,6 +8,7 @@ import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
 import { verifyRecovery, confirmSession } from './recovery.mjs';
+import { createTrackerClient } from './tracker.mjs';
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { task, attempt, project, config } = input;
@@ -47,21 +48,6 @@ function save(result) {
   };
   fs.writeFileSync(resultFile + '.tmp', JSON.stringify(out, null, 2), { mode: 0o600 });
   fs.renameSync(resultFile + '.tmp', resultFile);
-}
-async function dev(env, method, endpoint, body) {
-  if (!env.TFC_PACK_URL || !env.TFC_PACK_TOKEN) throw new Error('Не настроен dev tracker');
-  const response = await fetch(env.TFC_PACK_URL.replace(/\/$/, '') + '/dev/' + endpoint, {
-    method,
-    headers: { Authorization: `Bearer ${env.TFC_PACK_TOKEN}`, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify({ ...body, by: config.agentName }) : undefined,
-    signal: AbortSignal.timeout(20000),
-  });
-  const out = await response.json();
-  if (!response.ok)
-    throw Object.assign(new Error(`Dev tracker HTTP ${response.status}: ${out.error ?? 'ошибка'}`), {
-      retryAfterMs: retryAfter(response.headers.get('retry-after')),
-    });
-  return out;
 }
 async function main() {
   // В private user namespace системный root не отображается: OpenSSH отклоняет его конфиги по владельцу.
@@ -123,6 +109,16 @@ async function main() {
       /* Отсутствие ключа будет видно при обращении к провайдеру. */
     }
   }
+  // Тот же клиент трекера, что у очереди: запуск отмечает doing, отчёты и журнал идут туда же
+  const tracker = createTrackerClient({
+    url: env.TFC_PACK_URL,
+    token: env.TFC_PACK_TOKEN,
+    agentName: config.agentName,
+  });
+  const dev = (method, endpoint, body) => {
+    if (!tracker) throw new Error('Не настроен dev tracker');
+    return tracker.request(method, endpoint, body);
+  };
   // OpenCode 2 хранит ключи в собственной БД; получаем их через штатный CLI только для редактирования логов.
   const credentials = await run(config.opencode, ['auth', 'export', '--standalone'], {
     cwd: config.agentHome,
