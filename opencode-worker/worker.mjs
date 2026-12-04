@@ -23,6 +23,7 @@ import {
   resolveModel,
 } from './model.mjs';
 import { taskText } from './tracker.mjs';
+import { SessionChannel } from './session.mjs';
 
 /** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
 function readProgress(dir) {
@@ -77,6 +78,15 @@ export class Worker {
     };
     this.snapshotFingerprint = null;
     this.snapshotPublishedAt = 0;
+    /** Канал сессий для сайта (session.mjs) — держит соединение с сервером сборки, если трекер настроен */
+    this.sessions = tracker
+      ? new SessionChannel({
+          tracker,
+          store: this.store,
+          unsubscribeMs: config.sessionUnsubscribeMs,
+          readLog: (id, number) => this.logs(id, number),
+        })
+      : null;
   }
   serial(operation) {
     const result = this.mutating.then(operation);
@@ -382,6 +392,7 @@ export class Worker {
         result: task.result ?? null,
       });
       this.trackOutcome(updated, this.agentStarted(attempt));
+      if (attempt) this.sessions?.finished(id, attempt.number);
       return updated;
     } catch (e) {
       this.store.update(id, {
@@ -883,6 +894,8 @@ export class Worker {
       this.trackOutcome(final, this.agentStarted(attempt, result));
       await this.afterFailure(final, attempt);
     }
+    // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
+    this.sessions?.finished(task.id, attempt.number);
   }
   /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
   async afterFailure(task, attempt) {
@@ -1095,6 +1108,7 @@ export class Worker {
   }
   async shutdown() {
     this.stopping = true;
+    this.sessions?.stop();
     await this.mutating;
     // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
     this.store.close();

@@ -8,6 +8,8 @@ import { retryAfter } from './retry.mjs';
 import { networkFailure } from './net.mjs';
 
 export const TRACKER_SITE = 'https://tfc-plans-fd2c.web.app/dev';
+/** Сервер шлёт keepalive каждые 20 с; дольше тишины соединение считается мёртвым */
+const IDLE_MS = 90_000;
 
 /** null — трекер не настроен (нет TFC_PACK_URL/TFC_PACK_TOKEN): очередь работает локально без него */
 export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_SITE }) {
@@ -83,6 +85,48 @@ export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_S
     /** Опубликовать живой снимок воркера: сайт читает его с сервера сборки, к воркеру напрямую не ходит */
     publish(snapshot) {
       return request('PUT', 'worker', snapshot);
+    },
+    /**
+     * SSE-канал сервера (GET /dev/<endpoint>) с обычным заголовком Authorization — EventSource его не передаёт.
+     * onEvent(name, data) — каждое событие; обещание держится, пока сервер держит соединение, и разрешается, когда
+     * сервер его закрыл; обрыв сети, тишина дольше IDLE_MS и сигнал signal — ошибка. Соединение только исходящее.
+     */
+    async stream(endpoint, onEvent, signal) {
+      const base = url.replace(/\/$/, '') + '/dev/' + endpoint;
+      const ctrl = new AbortController();
+      const idle = setTimeout(() => ctrl.abort(new Error('канал молчит дольше 90 с')), IDLE_MS);
+      const stop = () => ctrl.abort(signal.reason);
+      signal?.addEventListener('abort', stop, { once: true });
+      try {
+        const response = await fetch(base, {
+          headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
+          signal: ctrl.signal,
+        });
+        if (!response.ok)
+          throw Object.assign(new Error(`Dev tracker HTTP ${response.status}`), { status: response.status });
+        const decoder = new TextDecoder();
+        let buf = '';
+        for await (const chunk of response.body) {
+          idle.refresh();
+          buf += decoder.decode(chunk, { stream: true }).replace(/\r/g, '');
+          let i;
+          while ((i = buf.indexOf('\n\n')) >= 0) {
+            const frame = buf.slice(0, i);
+            buf = buf.slice(i + 2);
+            let name = 'message';
+            let data = '';
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) name = line.slice(6).trim();
+              else if (line.startsWith('data:')) data += line.slice(5).trim();
+            }
+            // «: ping» — комментарий держания соединения, данных в нём нет
+            if (data) onEvent(name, JSON.parse(data));
+          }
+        }
+      } finally {
+        clearTimeout(idle);
+        signal?.removeEventListener('abort', stop);
+      }
     },
   };
 }

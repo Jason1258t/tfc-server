@@ -2,7 +2,7 @@
  * Живой снимок воркера (dev #491): воркер сам публикует своё состояние (PUT /dev/worker) — сайт ходит
  * на сервер сборки, к воркеру напрямую доступа нет. Хранение — одна строка в dev.db: историю попыток
  * и размер ждущих записей режет сам воркер, сервер всё равно не доверяет размерам и форме. Публикация —
- * только ключом сервера сборки (не входом сайта); читают как обычные /dev-данные.
+ * только ключом роли admin/worker (isWorkerKey); читают как обычные /dev-данные.
  */
 import { HttpError } from './util.mjs';
 
@@ -14,6 +14,8 @@ const SCHEMA = `create table if not exists worker_snapshot (
 );`;
 
 const bad = (msg) => new HttpError(400, msg);
+/** Воркер приходит на сервер сборки ключом: снимок и канал — роли admin и worker (вход сайта и игрок — нет) */
+export const isWorkerKey = (who) => who.via === 'key' && (who.role === 'admin' || who.role === 'worker');
 const MAX_STRING = 2000;
 const MAX_ARRAY = 100;
 const MAX_TOTAL = 256 * 1024;

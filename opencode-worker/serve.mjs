@@ -71,6 +71,8 @@ function snapshotCycle() {
     });
 }
 snapshotCycle();
+// Канал сессий для сайта: соединение с сервером сборки и хвосты транскриптов смотрящих задач (session.mjs)
+worker.sessions?.start();
 console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
 let closing = false;
 async function shutdown() {

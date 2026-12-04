@@ -95,7 +95,7 @@ function toolEvent(event) {
   const p = event.part ?? event;
   const name = p.tool ?? p.toolName ?? event.tool;
   if (!name) return null;
-  const title = p.state?.title ?? p.title;
+  const title = toolTitle(p) || (p.state?.title ?? p.title);
   return {
     name: String(name).slice(0, 40),
     ...(title && { title: String(title).slice(0, 120) }),
@@ -120,6 +120,46 @@ function log(text) {
     fs.appendFileSync(logFile, value, { mode: 0o600 });
     written += Buffer.byteLength(value);
   }
+}
+// --- session.jsonl: компактный транскрипт попытки — текст ассистента и вызовы инструментов, уже без секретов.
+// Демон воркера досылает хвост смотрящим на сайте и заливает итог на сервер сборки (session.mjs).
+const sessionFile = path.join(attempt.dir, 'session.jsonl');
+const SESSION_MAX = 4 * 1024 * 1024;
+let sessionBytes = 0;
+let sessionDropped = 0;
+function sessionLine(event) {
+  try {
+    const line = JSON.stringify(event);
+    sessionBytes += Buffer.byteLength(line) + 1;
+    fs.appendFileSync(sessionFile, line + '\n', { mode: 0o600 });
+    // Файл вырос больше лимита — остаётся вторая половина строк, маркер в начале считает потерянное
+    if (sessionBytes <= SESSION_MAX) return;
+    const lines = fs.readFileSync(sessionFile, 'utf8').split('\n').filter(Boolean);
+    const kept = lines.slice(Math.ceil(lines.length / 2));
+    sessionDropped += lines.length - kept.length - (lines[0].startsWith('{"k":"cut"') ? 1 : 0);
+    const marker = JSON.stringify({ k: 'cut', t: Date.now(), dropped: sessionDropped });
+    sessionBytes = kept.reduce((sum, l) => sum + Buffer.byteLength(l) + 1, Buffer.byteLength(marker) + 1);
+    fs.writeFileSync(sessionFile + '.tmp', [marker, ...kept].join('\n') + '\n', { mode: 0o600 });
+    fs.renameSync(sessionFile + '.tmp', sessionFile);
+  } catch {
+    /* Транскрипт — наблюдение, а не результат: не мешаем работе агента. */
+  }
+}
+/** Заголовок вызова: OpenCode даёт только имя инструмента — понятнее поле ввода (команда, путь, адрес) */
+function toolTitle(part) {
+  const input = part.state?.input ?? {};
+  const field = ['command', 'description', 'path', 'filePath', 'file_path', 'url', 'pattern', 'query'].find(
+    (k) => typeof input[k] === 'string',
+  );
+  const title = field
+    ? input[field]
+    : part.state?.title && part.state.title !== part.tool
+      ? part.state.title
+      : JSON.stringify(input);
+  return redact(String(title ?? ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
 }
 function save(result) {
   const out = {
@@ -352,6 +392,20 @@ ${JSON.stringify(detail, null, 2)}
         if (event.type === 'text' || event.part?.type === 'text')
           lastText += (event.part?.text ?? event.text ?? '') + '\n';
         lastText = lastText.slice(-60000);
+        // Транскрипт попытки для сайта: текст ассистента и вызовы инструментов (OpenCode присылает их готовыми)
+        const at = Number.isFinite(event.timestamp) ? event.timestamp : Date.now();
+        if (event.type === 'text' && typeof event.part?.text === 'string')
+          sessionLine({ k: 'text', t: at, text: redact(event.part.text).slice(0, 16384) });
+        else if (event.part?.type === 'tool' && event.part.tool)
+          sessionLine({
+            k: 'tool',
+            t: at,
+            name: String(event.part.tool).slice(0, 60),
+            title: toolTitle(event.part),
+            status: String(event.part.state?.status ?? '').slice(0, 20),
+          });
+        else if (event.type === 'error' || event.part?.type === 'error')
+          sessionLine({ k: 'error', t: at, text: redact(JSON.stringify(event.error ?? event)).slice(0, 4000) });
         // Прогресс попытки для снимка воркера
         const p = event.part ?? event;
         if (progress.sessionId !== sessionId) {
@@ -459,6 +513,7 @@ main().catch((e) => {
   const message = redact(e.message);
   const failure = e.network ?? errorInfo?.failure ?? null;
   log(`\nОшибка: ${message}\n`);
+  sessionLine({ k: 'error', t: Date.now(), text: message.slice(0, 4000) });
   // Повтор после запуска модели может повторить внешние действия. Такие ошибки оставляем человеку.
   const transient =
     (!agentStarted || (!!errorEvent && !toolUsed)) &&
