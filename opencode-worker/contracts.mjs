@@ -1,0 +1,431 @@
+#!/usr/bin/env node
+/**
+ * Проверки контрактов worker (dev #486): попытка, журнал, диагностика, восстановление.
+ * Проверки изолированные: своя очередь, свои каталоги, настоящий git в temp, настоящий systemd user unit
+ * для очистки дерева дочерних процессов. Ни сеть, ни живая очередь worker не затрагиваются.
+ *
+ *   node server/opencode-worker/contracts.mjs [--json]
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { loadConfig } from './config.mjs';
+import { Worker } from './worker.mjs';
+import { Executor, archiveAndRemove } from './executor.mjs';
+import { detectLoop } from './loop.mjs';
+import { safeEndpoint, networkFailure } from './net.mjs';
+import { restoreCancelledAttempt } from './artifacts.mjs';
+
+const argv = process.argv.slice(2);
+const asJson = argv.includes('--json');
+
+const results = [];
+async function step(group, name, fn) {
+  const started = Date.now();
+  try {
+    const detail = await fn();
+    results.push({ group, name, ok: true, ms: Date.now() - started, detail: detail ?? '' });
+  } catch (e) {
+    results.push({ group, name, ok: false, ms: Date.now() - started, detail: e?.message ?? String(e) });
+  }
+}
+
+const git = (repo, ...args) =>
+  execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+/** Настоящий репозиторий с веткой и worktree: проверки восстановления работают с живым git. */
+function makeRepo(root) {
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, 'init', '-b', 'main');
+  git(repo, 'config', 'user.email', 'contracts@example.com');
+  git(repo, 'config', 'user.name', 'Contracts');
+  git(repo, 'config', 'core.quotePath', 'false');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
+  git(repo, 'add', 'README.md');
+  git(repo, 'commit', '-m', 'base');
+  return repo;
+}
+
+/** Поддельный systemd: состояние unit задаётся тестом, запуск и остановка ничего не трогают. */
+class FakeExecutor {
+  constructor(state = {}) {
+    this.state = state;
+    this.started = [];
+    this.stopped = [];
+  }
+  async inspect(unit) {
+    return this.state[unit] ?? { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
+  }
+  async start(task, attempt) {
+    this.started.push(attempt.unit);
+    this.state[attempt.unit] = { LoadState: 'loaded', ActiveState: 'active', SubState: 'running', Result: 'success' };
+  }
+  async stop(unit) {
+    this.stopped.push(unit);
+    this.state[unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
+  }
+  async mode() {}
+}
+
+/** Поддельный opencode: печатает сохранённую сессию — продолжение можно проверить без провайдера. */
+function makeOpencode(root, session) {
+  const file = path.join(root, 'opencode.mjs');
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node\nconst args = process.argv.slice(2);\nif (args[0] === 'session') console.log(JSON.stringify(${JSON.stringify(session)}));\nelse console.log('[]');\n`,
+    { mode: 0o755 },
+  );
+  return file;
+}
+
+/** Изолированный worker: своя очередь, свой каталог, свой проект. */
+function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000 } = {}) {
+  const stateDir = path.join(temp, 'control');
+  const agentHome = path.join(temp, 'agent');
+  fs.mkdirSync(path.join(agentHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
+  const environmentFile = path.join(temp, 'worker.env');
+  fs.writeFileSync(environmentFile, 'NVIDIA_API_KEY=contract-key\n', { mode: 0o600 });
+  const file = path.join(temp, 'config.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify(
+      {
+        token: 'contract-token-0000000000000000000000000000',
+        stateDir,
+        agentHome,
+        environmentFile,
+        opencode,
+        model: 'nvidia/contract/model',
+        modelSource: 'manual',
+        projects: { 'tfc-plans': { repo } },
+        timeoutMs,
+        idleTimeoutMs: 3600000,
+        pollMs: 250,
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
+  const config = loadConfig(file);
+  const executor = new FakeExecutor();
+  return { worker: new Worker(config, executor), config, executor, stateDir };
+}
+
+const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contracts-')));
+try {
+  const repo = makeRepo(temp);
+  const { worker, config, executor } = makeWorker(temp, { repo });
+
+  await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
+    const task = worker.store.add('tfc-plans', 'Dev-задача #1 «Проверка» — dev_get id=1');
+    await worker.launch(worker.store.get(task.id));
+    const running = worker.store.get(task.id);
+    const attempt = running.attempts.at(-1);
+    attempt.activeMs = config.timeoutMs + 1000;
+    executor.state[attempt.unit] = {
+      LoadState: 'loaded',
+      ActiveState: 'active',
+      SubState: 'running',
+      Result: 'success',
+    };
+    await worker.reconcile(running);
+    const after = worker.store.get(task.id);
+    assert.equal(after.status, 'failed');
+    assert.equal(after.attempts.at(-1).outcome, 'failed');
+    assert.equal(after.attempts.at(-1).reason, 'timeout');
+    assert.equal(after.result.attempt, attempt.number, 'итог задачи должен ссылаться на актуальную попытку');
+    assert.equal(after.result.outcome, 'failed');
+    const stored = worker.store.attemptResult(task.id, attempt.number);
+    assert.equal(stored.outcome, 'failed');
+    assert.equal(stored.reason, 'timeout');
+    return `попытка ${attempt.number}: ${stored.outcome}/${stored.reason}`;
+  });
+
+  await step('Попытка', 'Результат попытки неизменяем', async () => {
+    const task = worker.store.list().at(-1);
+    const attempt = task.attempts.at(-1);
+    const before = worker.store.attemptResult(task.id, attempt.number);
+    worker.store.finalizeAttempt(task.id, attempt.number, {
+      outcome: 'completed',
+      reason: 'completed',
+      result: { ok: true },
+    });
+    const after = worker.store.attemptResult(task.id, attempt.number);
+    assert.equal(after.outcome, before.outcome, 'первая финализация должна побеждать');
+    assert.equal(after.reason, before.reason);
+    return 'повторная финализация не меняет результат';
+  });
+
+  await step('Попытка', 'Отмена показывает отменённую попытку, а не результат прошлой', async () => {
+    const task = worker.store.list().at(-1);
+    // Вторая попытка: worktree настоящий, чтобы отмена сняла его и сохранила архив
+    const worktree = path.join(repo, '.claude', 'worktrees', `ocw-${task.id.replaceAll('-', '')}-2`);
+    git(repo, 'worktree', 'add', '-b', `feat/ocw-1-contract-2`, worktree, 'main');
+    fs.writeFileSync(path.join(worktree, 'черновик.txt'), 'незакоммичено\n');
+    const attempt = {
+      number: 2,
+      unit: `ocw-${task.id.replaceAll('-', '')}-2.service`,
+      dir: path.join(config.stateDir, 'runs', task.id, '2'),
+      worktree,
+      branch: `feat/ocw-1-contract-2`,
+      startedAt: Date.now(),
+      activeMs: 1000,
+      resourceMode: null,
+    };
+    fs.mkdirSync(attempt.dir, { recursive: true, mode: 0o700 });
+    worker.store.update(task.id, {
+      status: 'running',
+      attempts: [...worker.store.get(task.id).attempts, attempt],
+      result: { attempt: 1, outcome: 'failed', reason: 'timeout', ok: false, error: 'старый результат' },
+    });
+    executor.state[attempt.unit] = {
+      LoadState: 'loaded',
+      ActiveState: 'active',
+      SubState: 'running',
+      Result: 'success',
+    };
+    const cancelled = await worker.cancel(task.id);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.result.attempt, 2, 'итог должен ссылаться на отменённую попытку');
+    assert.equal(cancelled.result.outcome, 'cancelled');
+    assert.notEqual(cancelled.result.error, 'старый результат');
+    const first = worker.store.attemptResult(task.id, 1);
+    assert.equal(first.outcome, 'failed', 'результат первой попытки остаётся своим');
+    assert.ok(fs.existsSync(path.join(attempt.dir, 'cancelled-worktree.tar.gz')), 'архив отмены должен остаться');
+    return 'итог: попытка 2, отмена; результат попытки 1 не изменился';
+  });
+
+  await step('Восстановление', 'Отменённый worktree восстанавливается из архива', async () => {
+    const task = worker.store.list().at(-1);
+    const attempt = task.attempts.at(-1);
+    const restored = await restoreCancelledAttempt(config.projects['tfc-plans'], attempt);
+    assert.equal(restored.restored, true);
+    assert.ok(fs.existsSync(path.join(restored.worktree, 'черновик.txt')), 'незакоммиченный файл должен вернуться');
+    const status = git(restored.worktree, 'status', '--porcelain');
+    assert.match(status, /черновик\.txt/);
+    return `worktree ${restored.worktree} восстановлен, изменений в нём: ${status.split('\n').length}`;
+  });
+
+  await step('Восстановление', 'Продолжение сохраняет историю попыток', async () => {
+    const task = worker.store.list().at(-1);
+    const attempt = task.attempts.at(-1);
+    // Сессия OpenCode в журнале — по ней продолжение понимает, что возобновлять
+    fs.writeFileSync(
+      path.join(attempt.dir, 'output.log'),
+      JSON.stringify({ sessionID: 'ses_contract123', type: 'text' }) + '\n',
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(path.join(attempt.dir, 'base.txt'), git(repo, 'rev-parse', 'HEAD'), { mode: 0o600 });
+    const opencode = makeOpencode(temp, [{ id: 'ses_contract123', directory: attempt.worktree }]);
+    worker.config.opencode = opencode;
+    const scheduled = await worker.retry(task.id, { resume: true });
+    assert.equal(scheduled.status, 'pending');
+    assert.equal(scheduled.attempts.length, task.attempts.length, 'история попыток не должна теряться');
+    assert.equal(scheduled.recovery.sessionId, 'ses_contract123');
+    assert.equal(scheduled.recovery.from, attempt.number);
+    return `продолжение из попытки ${attempt.number}, попыток в записи: ${scheduled.attempts.length}`;
+  });
+
+  await step('Журнал', 'Логи читаются целиком курсором, строки не рвутся', async () => {
+    const task = worker.store.list().at(-1);
+    const attempt = task.attempts.at(-1);
+    const lines = Array.from({ length: 40 }, (_, i) => JSON.stringify({ i, text: 'строка '.repeat(20) }));
+    const content = lines.join('\n') + '\n';
+    fs.writeFileSync(path.join(attempt.dir, 'output.log'), content, { mode: 0o600 });
+    let offset = 0;
+    let collected = '';
+    let guard = 0;
+    for (;;) {
+      const chunk = worker.logs(task.id, { attempt: attempt.number, offset, limit: 512 });
+      assert.ok(chunk.text.length > 0 || chunk.complete, 'пустой кусок при незавершённом чтении');
+      if (chunk.text && !chunk.complete)
+        assert.ok(chunk.text.endsWith('\n'), 'кусок должен обрываться на границе строки');
+      collected += chunk.text;
+      offset = chunk.next;
+      if (chunk.complete) break;
+      if ((guard += 1) > 200) throw new Error('чтение не завершилось');
+    }
+    assert.equal(collected, content, 'всё содержимое журнала должно читаться без потерь');
+    assert.equal(collected.split('\n').filter(Boolean).length, lines.length);
+    const filtered = worker.logs(task.id, { attempt: attempt.number, offset: 0, limit: 1 << 20, filter: '"i":7' });
+    assert.equal(filtered.text.split('\n').filter(Boolean).length, 1, 'фильтр должен оставлять одну строку');
+    return `прочитано ${collected.length} байт за ${guard + 1} курсоров`;
+  });
+
+  await step('Журнал', 'Стадии и вызовы инструментов пишутся отдельными потоками', async () => {
+    const task = worker.store.list().at(-1);
+    const attempt = task.attempts.at(-1);
+    const journal = path.join(attempt.dir, 'journal.jsonl');
+    fs.appendFileSync(
+      journal,
+      JSON.stringify({ at: Date.now(), stage: 'tool', event: 'call', status: 'ok', detail: 'shell: npm test' }) + '\n',
+      { mode: 0o600 },
+    );
+    const tools = path.join(attempt.dir, 'tools.jsonl');
+    fs.appendFileSync(tools, JSON.stringify({ at: Date.now(), name: 'bash', title: 'npm test', status: 'ok' }) + '\n', {
+      mode: 0o600,
+    });
+    const journalChunk = worker.logs(task.id, { attempt: attempt.number, stream: 'journal', limit: 1 << 20 });
+    assert.match(journalChunk.text, /"stage":"tool"/);
+    const toolsChunk = worker.logs(task.id, { attempt: attempt.number, stream: 'tools', limit: 1 << 20 });
+    assert.match(toolsChunk.text, /"name":"bash"/);
+    return 'журнал стадий и история инструментов читаются отдельно';
+  });
+
+  await step('Диагностика', 'Диагностика показывает попытки, артефакты и повтор шага', async () => {
+    const task = worker.store.list().at(-1);
+    const attempt = task.attempts.at(-1);
+    const failure = JSON.stringify({
+      at: Date.now(),
+      stage: 'tool',
+      event: 'call',
+      status: 'error',
+      detail: 'fetch https://example.com/api?section=stand',
+      error: {
+        message: 'fetch failed',
+        cause: { code: 'ECONNREFUSED', message: 'fetch failed' },
+        endpoint: 'https://example.com/api',
+      },
+    });
+    fs.appendFileSync(path.join(attempt.dir, 'journal.jsonl'), `${failure}\n`, { mode: 0o600 });
+    fs.appendFileSync(path.join(attempt.dir, 'journal.jsonl'), `${failure}\n`, { mode: 0o600 });
+    const diagnosis = await worker.diagnose(task.id);
+    assert.equal(diagnosis.task.id, task.id);
+    assert.ok(diagnosis.attempts.length >= 2, 'все попытки должны быть видны');
+    assert.ok(diagnosis.attempts.at(-1).artifacts.length > 0, 'артефакты должны быть перечислены');
+    assert.equal(diagnosis.loop.detected, true, 'повтор одного шага без прогресса должен распознаваться');
+    assert.match(diagnosis.loop.reason, /example\.com/);
+    return `попыток: ${diagnosis.attempts.length}, повтор: ${diagnosis.loop.repeats}`;
+  });
+
+  await step('Повтор шага', 'Повтор с прогрессом зацикливанием не считается', async () => {
+    const attempts = [
+      {
+        number: 1,
+        journal: [
+          { at: 1, stage: 'tool', event: 'call', status: 'error', detail: 'fetch https://example.com/api' },
+          { at: 2, stage: 'check', event: 'ok', status: 'ok', detail: 'тесты прошли' },
+          { at: 3, stage: 'tool', event: 'call', status: 'error', detail: 'fetch https://example.com/api' },
+        ],
+        commits: 1,
+      },
+    ];
+    const loop = detectLoop(attempts);
+    assert.equal(loop.detected, false, 'между повторами был прогресс — это не зацикливание');
+    const stalled = detectLoop([
+      {
+        number: 1,
+        journal: [
+          { at: 1, stage: 'tool', event: 'call', status: 'error', detail: 'fetch https://example.com/api' },
+          { at: 2, stage: 'tool', event: 'call', status: 'error', detail: 'fetch https://example.com/api' },
+        ],
+        commits: 0,
+      },
+    ]);
+    assert.equal(stalled.detected, true);
+    assert.equal(stalled.repeats, 2);
+    return 'прогресс отличает повтор от зацикливания';
+  });
+
+  await step('Сеть', 'Адрес безопасен, причина и статус сохраняются', async () => {
+    const endpoint = safeEndpoint('https://user:secret@example.com/api?token=abc#x');
+    assert.equal(endpoint, 'https://example.com/api');
+    const failure = networkFailure({
+      operation: 'model',
+      url: 'https://example.com/v1/chat?key=secret',
+      error: Object.assign(new Error('fetch failed'), {
+        cause: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' },
+      }),
+      status: 503,
+      durationMs: 1234,
+    });
+    assert.equal(failure.endpoint, 'https://example.com/v1/chat');
+    assert.equal(failure.status, 503);
+    assert.equal(failure.cause.code, 'ECONNREFUSED');
+    assert.equal(failure.durationMs, 1234);
+    return `${failure.operation} · ${failure.endpoint} · HTTP ${failure.status} · ${failure.cause.code}`;
+  });
+
+  await step('Очистка', 'Дерево дочерних процессов снимается вместе с unit', async () => {
+    const unit = `ocw-contract-${process.pid}-${Date.now()}.service`;
+    const script = path.join(temp, 'tree.sh');
+    fs.writeFileSync(script, '#!/bin/sh\nsleep 300 &\nsleep 300\n', { mode: 0o755 });
+    let child;
+    try {
+      child = execFileSync(
+        'systemd-run',
+        ['--user', `--unit=${unit}`, '--service-type=exec', '--quiet', '/bin/sh', script],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+    } catch (e) {
+      const text = `${e.stdout ?? ''}${e.stderr ?? ''}`;
+      // Внутри sandbox юнита агента шины systemd нет — проверку выполняет владелец на обычном терминале
+      if (/Failed to connect to bus|Connection refused|DBUS|Invalid argument/i.test(text)) {
+        results.push({
+          group: 'Очистка',
+          name: 'Дерево дочерних процессов снимается вместе с unit',
+          ok: true,
+          skipped: true,
+          ms: 0,
+          detail: 'пропущено: нет доступа к systemd user manager из текущего окружения',
+        });
+        return '';
+      }
+      throw new Error(text.trim() || e.message);
+    }
+    assert.ok(child !== undefined);
+    const executorReal = new Executor(config);
+    const state = await executorReal.inspect(unit);
+    const pid = Number(state.ExecMainPID ?? 0);
+    assert.ok(pid > 0, 'unit должен быть запущен');
+    // Дочерние процессы живут в cgroup unit: после остановки их быть не должно
+    await executorReal.stop(unit);
+    const cgroup = state.ControlGroup;
+    let left = 0;
+    if (cgroup && fs.existsSync('/sys/fs/cgroup' + cgroup + '/cgroup.procs')) {
+      left = fs
+        .readFileSync('/sys/fs/cgroup' + cgroup + '/cgroup.procs', 'utf8')
+        .split('\n')
+        .filter(Boolean).length;
+    }
+    assert.equal(left, 0, 'в cgroup не должно остаться дочерних процессов');
+    return `unit ${unit} остановлен, процессов в cgroup: ${left}`;
+  });
+
+  await step('Очистка', 'Каталог вне worktree не удаляется', async () => {
+    const fake = path.join(temp, 'not-a-worktree');
+    fs.mkdirSync(fake, { recursive: true });
+    const attempt = { worktree: fake, unit: 'ocw-contract-x.service', dir: path.join(temp, 'attempt-x') };
+    await assert.rejects(() => archiveAndRemove(config.projects['tfc-plans'], attempt), /worktree/);
+    return 'чужая папка не тронута';
+  });
+
+  worker.store.close();
+} catch (e) {
+  results.push({ group: 'Окружение', name: 'Проверка', ok: false, ms: 0, detail: e?.message ?? String(e) });
+} finally {
+  fs.rmSync(temp, { recursive: true, force: true });
+}
+
+const failed = results.filter((r) => !r.ok).length;
+const passed = results.filter((r) => r.ok).length;
+const skipped = results.filter((r) => r.skipped).length;
+if (asJson) console.log(JSON.stringify({ results, passed, failed, skipped }, null, 2));
+else {
+  for (const r of results)
+    console.log(
+      `${r.skipped ? 'ПРОПУСК' : r.ok ? 'OK  ' : 'ОШИБКА'} ${r.group} — ${r.name}${r.detail ? ` (${r.detail})` : ''}`,
+    );
+  console.log(
+    failed
+      ? `Проверки контрактов worker: ${passed} из ${results.length}, ошибок — ${failed}${
+          skipped ? `, пропущено — ${skipped}` : ''
+        }`
+      : `Проверки контрактов worker: OK${skipped ? ` (пропущено — ${skipped})` : ''}`,
+  );
+}
+process.exit(failed ? 1 : 0);

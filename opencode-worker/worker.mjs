@@ -8,6 +8,10 @@ import { retryDelay } from './retry.mjs';
 import { run } from './process.mjs';
 import { readEnvironment, saveModelChoice } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
+import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
+import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
+import { detectLoop } from './loop.mjs';
+import { failureText } from './net.mjs';
 import {
   applyProxyEnv,
   controlRequest,
@@ -34,6 +38,20 @@ function readProgress(dir) {
     return null;
   }
 }
+
+/** Файлы журналов попытки: поток — имя файла в каталоге попытки. */
+const STREAMS = { output: 'output.log', journal: 'journal.jsonl', tools: 'tools.jsonl', system: 'system.log' };
+
+/** Причины финализации — короткие коды, по ним видно, чем закончилась попытка. */
+export const REASONS = {
+  completed: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+  timeout: 'timeout',
+  idle: 'idle',
+  memory: 'memory',
+  start: 'start-failure',
+};
 
 export class Worker {
   constructor(config, executor = new Executor(config), sensor = () => readResources(config), tracker = null) {
@@ -113,6 +131,8 @@ export class Worker {
     const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
     const running = tasks.find((t) => t.status === 'running');
     const attempt = running?.attempts.at(-1);
+    const journal = attempt ? readJournal(attempt.dir, { limit: 60 }) : [];
+    const useful = lastUsefulStep(journal);
     return {
       host: os.hostname(),
       model: this.config.model || null,
@@ -139,6 +159,9 @@ export class Worker {
                 activeMs: Math.round(attempt.activeMs),
                 branch: attempt.branch,
               },
+              lastUsefulStep: useful
+                ? { at: useful.at, stage: useful.stage, event: useful.event, detail: useful.detail }
+                : null,
               progress: readProgress(attempt.dir),
             }
           : null,
@@ -155,8 +178,10 @@ export class Worker {
               number: a.number,
               startedAt: a.startedAt,
               finishedAt: a.finishedAt ?? null,
+              durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
               outcome: a.outcome,
-              error: a.outcome === 'completed' ? null : (t.error ?? '').slice(0, 300) || null,
+              reason: a.reason ?? null,
+              error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
             })),
         )
         .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
@@ -180,23 +205,102 @@ export class Worker {
       this.snapshotFingerprint = fingerprint;
       this.snapshotPublishedAt = Date.now();
     } catch (e) {
-      console.error(`Публикация снимка воркера: ${e.message}`);
+      // Ошибка сети видна по адресу, статусу и коду причины — иначе «fetch failed» ничего не говорит
+      const failure = e.network ?? {
+        operation: 'publish',
+        endpoint: '',
+        status: null,
+        cause: { code: null, message: e.message },
+      };
+      this.error = `Публикация снимка воркера: ${failureText(failure)}`;
+      console.error(this.error);
     }
   }
-  logs(id, number) {
+  /**
+   * Журнал потока с курсором: offset — байт, с которого читать, limit — сколько байт отдать.
+   * Строки не режутся: курсор всегда на границе строки, длинная строка добирается целиком.
+   */
+  logs(id, { attempt = null, offset = 0, limit = 262144, filter = null, stream = 'output' } = {}) {
     const task = this.store.get(id);
-    const index = number === null || number === undefined ? task.attempts.length - 1 : Number(number) - 1;
-    const attempt = task.attempts[index];
-    if (!attempt) return '';
-    const file = path.join(attempt.dir, 'output.log');
-    if (!fs.existsSync(file)) return '';
+    const index = attempt === null || attempt === undefined ? task.attempts.length - 1 : Number(attempt) - 1;
+    const current = task.attempts[index];
+    const name = STREAMS[stream] ?? STREAMS.output;
+    const empty = {
+      text: '',
+      offset: 0,
+      next: null,
+      size: 0,
+      complete: true,
+      stream,
+      attempt: current?.number ?? null,
+    };
+    if (!current) return empty;
+    const file = path.join(current.dir, name);
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return empty;
+    }
+    const size = stat.size;
+    let start = Math.max(0, Math.min(Number(offset) || 0, size));
+    if (start > 0 && start < size) {
+      // Курсор всегда на границе строки: начало с середины строки не читаем
+      const head = this.readBytes(file, start - 1, 1);
+      if (head !== '\n') {
+        const next = this.readBytes(file, start, 65536);
+        const nl = next.indexOf('\n');
+        start += nl >= 0 ? nl + 1 : next.length;
+        if (start >= size) return { ...empty, size, offset: Number(offset) || 0, next: size, complete: true };
+      }
+    }
+    const want = Math.max(1024, Math.min(Number(limit) || 262144, 8 * 1024 * 1024));
+    let chunk = this.readBytes(file, start, want);
+    let consumed = Buffer.byteLength(chunk, 'utf8');
+    let complete = start + consumed >= size;
+    if (!complete && !chunk.includes('\n')) {
+      // Строка длиннее лимита — дочитываем её целиком, чтобы не разрезать JSON пополам
+      const extra = this.readBytes(file, start + consumed, Math.min(4 * 1024 * 1024, size - start - consumed));
+      chunk += extra;
+      consumed = Buffer.byteLength(chunk, 'utf8');
+      complete = start + consumed >= size || chunk.includes('\n');
+    } else if (!complete) {
+      const cut = chunk.lastIndexOf('\n');
+      if (cut >= 0) {
+        chunk = chunk.slice(0, cut + 1);
+        consumed = Buffer.byteLength(chunk, 'utf8');
+      }
+    }
+    let text = chunk;
+    if (filter) {
+      const pattern =
+        filter.startsWith('/') && filter.endsWith('/') && filter.length > 2
+          ? new RegExp(filter.slice(1, -1), 'i')
+          : null;
+      text = text
+        .split('\n')
+        .filter((line) => (pattern ? pattern.test(line) : line.toLowerCase().includes(filter.toLowerCase())))
+        .join('\n');
+    }
+    return {
+      text,
+      offset: start,
+      next: start + consumed,
+      size,
+      complete,
+      stream,
+      attempt: current.number,
+      lines: text ? text.split('\n').filter(Boolean).length : 0,
+    };
+  }
+  /** Чтение куска файла как текст: границы многобайтовых символов не рвут строку. */
+  readBytes(file, position, length) {
+    if (length <= 0) return '';
     const fd = fs.openSync(file, 'r');
     try {
-      const size = fs.fstatSync(fd).size;
-      const bytes = Math.min(size, 262144);
-      const buf = Buffer.alloc(bytes);
-      fs.readSync(fd, buf, 0, bytes, size - bytes);
-      return (size > bytes ? '… последние 256 КиБ …\n' : '') + buf.toString('utf8');
+      const buf = Buffer.alloc(length);
+      const read = fs.readSync(fd, buf, 0, length, position);
+      return buf.subarray(0, read).toString('utf8');
     } finally {
       fs.closeSync(fd);
     }
@@ -209,6 +313,44 @@ export class Worker {
     if (result && result.agentStarted !== undefined) return result.agentStarted === true;
     const dir = attempt?.dir;
     return !!dir && fs.existsSync(path.join(dir, 'agent-started'));
+  }
+  /**
+   * Единая финализация попытки: результат каждой попытки хранится один раз и больше не меняется,
+   * итог задачи ссылается на актуальную попытку. Причина — timeout, OOM, отмена, сбой запуска.
+   */
+  finalizeAttempt(task, attempt, { outcome, reason, result = null, error = null }) {
+    const stored = this.store.finalizeAttempt(task.id, attempt.number, { outcome, reason, result });
+    const finalized = stored ?? {
+      outcome,
+      reason,
+      result,
+      finalizedAt: Date.now(),
+    };
+    attempt.outcome = finalized.outcome;
+    attempt.reason = finalized.reason ?? reason;
+    attempt.finishedAt = finalized.finalizedAt;
+    attempt.error = error ?? finalized.result?.error ?? null;
+    const summary = {
+      attempt: attempt.number,
+      outcome: finalized.outcome,
+      reason: finalized.reason ?? reason,
+      ok: finalized.outcome === 'completed',
+      error: attempt.error,
+      finishedAt: finalized.finalizedAt,
+      ...(finalized.result?.commits ? { commits: finalized.result.commits } : {}),
+      ...(finalized.result?.branch ? { branch: finalized.result.branch } : {}),
+    };
+    task.result = summary;
+    task.error = summary.ok ? null : (attempt.error ?? summary.reason ?? null);
+    appendJournal(attempt.dir, {
+      stage: 'worker',
+      event: 'finalize',
+      status: outcome === 'completed' ? 'ok' : 'error',
+      detail: `${reason}`,
+      attempt: attempt.number,
+      ...(attempt.error ? { error: { message: attempt.error } } : {}),
+    });
+    return summary;
   }
   async cancelTask(id) {
     let task = this.store.get(id);
@@ -224,13 +366,20 @@ export class Worker {
         stopped = true;
         const cleanup = await archiveAndRemove(this.config.projects[task.project], attempt);
         task.attempts[task.attempts.length - 1] = { ...attempt, cleanup, finishedAt: Date.now(), outcome: 'cancelled' };
+        // Итог задачи — отменённая попытка, а не результат прошлой
+        this.finalizeAttempt(task, task.attempts[task.attempts.length - 1], {
+          outcome: 'cancelled',
+          reason: REASONS.cancelled,
+          error: 'Отменено владельцем',
+        });
       }
       const updated = this.store.update(id, {
         status: 'cancelled',
         finishedAt: Date.now(),
         attempts: task.attempts,
         cleanupError: null,
-        error: null,
+        error: task.error ?? null,
+        result: task.result ?? null,
       });
       this.trackOutcome(updated, this.agentStarted(attempt));
       return updated;
@@ -243,14 +392,32 @@ export class Worker {
       throw e;
     }
   }
-  retry(id, { resume = false } = {}) {
+  retry(id, { resume = false, force = false } = {}) {
     return this.serial(async () => {
       const task = this.store.get(id);
       if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
         throw new Error('Повтор доступен после завершённой ошибки или отмены');
-      const recovery = resume
-        ? await recoverAttempt(this.config.projects[task.project], task.attempts.at(-1), this.config)
-        : null;
+      if (task.loop?.detected && !force)
+        throw new Error(
+          `Обнаружен повтор одного шага без прогресса (${task.loop.reason ?? task.loop.signature ?? 'подробности в ocw diagnose'}). ` +
+            'Повтор без --force запрещён: неизвестные побочные эффекты повторять нельзя.',
+        );
+      let recovery = null;
+      if (resume) {
+        const attempt = task.attempts.at(-1);
+        const project = this.config.projects[task.project];
+        // Отменённая попытка: worktree снят, но архив есть — восстанавливаем до продолжения
+        if (attempt && !fs.existsSync(attempt.worktree) && attempt.cleanup?.archive) {
+          const restored = await restoreCancelledAttempt(project, attempt);
+          appendJournal(attempt.dir, {
+            stage: 'resume',
+            event: 'restore',
+            status: 'ok',
+            detail: `worktree восстановлен из архива отмены: ${restored.worktree}`,
+          });
+        }
+        recovery = await recoverAttempt(project, attempt, this.config);
+      }
       if (this.tracker) {
         // Повтор возможен, только если задача снова в очереди трекера; чужую в работе он не отдаст
         try {
@@ -259,6 +426,14 @@ export class Worker {
           throw Object.assign(new Error(`Трекер не вернул задачу в очередь: ${e.message}`), { statusCode: 409 });
         }
       }
+      const previous = task.attempts.at(-1);
+      if (previous)
+        appendJournal(previous.dir, {
+          stage: 'retry',
+          event: 'schedule',
+          status: 'info',
+          detail: resume ? 'повтор с продолжением сессии' : 'повтор задачи',
+        });
       return this.store.update(id, {
         recovery,
         status: 'pending',
@@ -289,7 +464,11 @@ export class Worker {
     if (!this.tracker || task.status === 'completed') return;
     this.store.update(task.id, { trackerOutcome: started ? 'note' : 'release' });
   }
-  /** Доставить в трекер отложенные итоги (release/note); ошибка — повторим на следующем такте */
+  /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
+  notice(task, text) {
+    this.store.update(task.id, { notice: text });
+  }
+  /** Доставить в трекер отложенные итоги (release/note) и уведомления; ошибка — повторим на следующем такте */
   async flushTracker() {
     if (!this.tracker) return;
     for (const t of this.store.list().filter((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) {
@@ -303,6 +482,15 @@ export class Worker {
         this.store.update(t.id, { trackerOutcome: 'done' });
       } catch (e) {
         this.error = `Отчёт трекеру (#${t.devId}): ${e.message}`;
+        return;
+      }
+    }
+    for (const t of this.store.list().filter((x) => x.notice)) {
+      try {
+        await this.tracker.note(t.devId, t.notice);
+        this.store.update(t.id, { notice: null });
+      } catch (e) {
+        this.error = `Уведомление трекеру (#${t.devId}): ${e.message}`;
         return;
       }
     }
@@ -398,7 +586,8 @@ export class Worker {
       });
     } catch (e) {
       // Каталог недоступен: работающую настройку не меняем, ошибку показываем в состоянии.
-      const error = e.message;
+      // Сообщение сохраняет прежний вид и дополняется адресом, статусом и кодом причины.
+      const error = e.message || failureText(e.network ?? { operation: 'catalog', cause: { message: 'неизвестно' } });
       this.model = { ...this.model, checkedAt: now, failed: true, catalogCount: 0, error };
       if (this.config.model) return { ok: true, model: this.config.model, warning: error, unavailable: true };
       return { ok: false, error: `${error}. Укажите model в config.json — выбрать модель без каталога нельзя.` };
@@ -495,6 +684,13 @@ export class Worker {
       resourceMode: null,
     };
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    appendJournal(dir, {
+      stage: 'worker',
+      event: task.recovery ? 'resume' : 'launch',
+      status: 'info',
+      detail: `unit ${unit}, ветка ${attempt.branch}`,
+      attempt: n,
+    });
     task = this.store.update(task.id, {
       status: 'running',
       recovery: null,
@@ -502,20 +698,73 @@ export class Worker {
       error: null,
       attempts: [...task.attempts, attempt],
       notBefore: 0,
+      // Итог задачи во время работы — текущая попытка, а не результат прошлой
+      result: { attempt: n, outcome: 'running', reason: null, ok: false, error: null, finishedAt: null },
     });
     const config = { ...this.config, token: undefined, projects: undefined };
     fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
     try {
       await this.executor.start(task, attempt, project);
+      appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
     } catch (e) {
       // Неудачный ответ systemd-run не доказывает, что unit не запустился.
       const state = await this.executor.inspect(unit);
       if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) this.error = e.message;
       else {
-        const failed = this.store.update(task.id, { status: 'failed', error: e.message, finishedAt: Date.now() });
+        appendJournal(dir, {
+          stage: 'systemd',
+          event: 'start',
+          status: 'error',
+          detail: unit,
+          attempt: n,
+          error: { message: e.message },
+        });
+        const failed = this.store.update(task.id, {
+          status: 'failed',
+          error: e.message,
+          finishedAt: Date.now(),
+          attempts: task.attempts,
+        });
+        this.finalizeAttempt(failed, attempt, {
+          outcome: 'failed',
+          reason: REASONS.start,
+          error: `Запуск не состоялся: ${e.message}`,
+        });
+        this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
         this.trackOutcome(failed, false);
       }
     }
+  }
+  /**
+   * Повтор одного проваленного шага без прогресса: снимок сохраняется, владельцу уходит уведомление,
+   * автоматический повтор запрещён — неизвестные побочные эффекты повторять нельзя.
+   */
+  detectLoop(task) {
+    const attempts = task.attempts.map((attempt) => ({
+      number: attempt.number,
+      journal: readJournal(attempt.dir, { limit: 0 }),
+      commits:
+        attempt.result?.commits?.length ??
+        this.store.attemptResult(task.id, attempt.number)?.result?.commits?.length ??
+        0,
+    }));
+    return detectLoop(attempts, { threshold: this.config.loopThreshold ?? 2 });
+  }
+  saveLoopSnapshot(task, attempt, loop) {
+    const snapshot = {
+      detectedAt: Date.now(),
+      task: { id: task.id, devId: task.devId, project: task.project },
+      loop,
+      journal: readJournal(attempt.dir, { limit: 100 }),
+      tools: readTools(attempt.dir, { limit: 50 }),
+      artifacts: artifactList(attempt.dir),
+    };
+    try {
+      fs.writeFileSync(path.join(attempt.dir, 'loop.json'), JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+    } catch {
+      /* Снимок — наблюдение: его отсутствие не меняет исход попытки. */
+    }
+    return path.join(attempt.dir, 'loop.json');
   }
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
@@ -537,17 +786,31 @@ export class Worker {
       const exhausted = attempt.activeMs > this.config.timeoutMs;
       const critical = mode === 'critical' && now - this.criticalSince > this.config.criticalGraceMs;
       if (idle || exhausted || critical) {
+        const reason = critical ? REASONS.memory : idle ? REASONS.idle : REASONS.timeout;
+        const message = critical
+          ? 'Задача остановлена для защиты памяти'
+          : idle
+            ? 'Нет вывода дольше разрешённого времени'
+            : 'Превышено время выполнения';
         await this.executor.stop(attempt.unit);
+        appendJournal(attempt.dir, {
+          stage: 'systemd',
+          event: reason,
+          status: 'error',
+          detail: message,
+          attempt: attempt.number,
+          ...(state.Result ? { error: { message: `${message} (systemd: ${state.Result})` } } : {}),
+        });
         const failed = this.store.update(task.id, {
           status: 'failed',
           finishedAt: now,
-          error: critical
-            ? 'Задача остановлена для защиты памяти'
-            : idle
-              ? 'Нет вывода дольше разрешённого времени'
-              : 'Превышено время выполнения',
+          error: message,
+          attempts: task.attempts,
         });
+        this.finalizeAttempt(failed, attempt, { outcome: 'failed', reason, error: message });
+        this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
         this.trackOutcome(failed, this.agentStarted(attempt));
+        await this.afterFailure(failed, attempt);
       } else this.store.update(task.id, { attempts: task.attempts });
       return;
     }
@@ -558,27 +821,223 @@ export class Worker {
     } catch {
       result = {
         ok: false,
-        error: 'Попытка прервана без результата (перезапуск/OOM/ошибка запуска)',
+        error: `Попытка прервана без результата (systemd: ${state.Result ?? 'неизвестно'})`,
         retryable: false,
       };
     }
-    attempt.finishedAt = result.finishedAt ?? Date.now();
-    attempt.outcome = result.ok ? 'completed' : 'failed';
+    const unitResult = state.Result ?? '';
+    const outcome = result.ok ? 'completed' : 'failed';
+    const reason = result.ok
+      ? REASONS.completed
+      : unitResult === 'oom-kill'
+        ? REASONS.memory
+        : unitResult === 'timeout'
+          ? REASONS.timeout
+          : REASONS.failed;
+    appendJournal(attempt.dir, {
+      stage: 'systemd',
+      event: 'exit',
+      status: result.ok ? 'ok' : 'error',
+      detail: `unit ${attempt.unit}: ${state.Result ?? state.ActiveState ?? 'завершён'}`,
+      attempt: attempt.number,
+      ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
+    });
     const retries = task.retryCount ?? 0;
-    const retry = !result.ok && result.retryable && retries + 1 < this.config.maxAttempts;
-    const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
     const updated = this.store.update(task.id, {
-      status: result.ok ? 'completed' : retry ? 'pending' : 'failed',
-      recovery: retry ? (attempt.recovery ?? null) : null,
-      result,
+      status: result.ok ? 'completed' : 'pending',
+      recovery: attempt.recovery ?? null,
       attempts: task.attempts,
-      error: result.error ?? null,
+      finishedAt: null,
+      retryCount: retries,
+      notBefore: 0,
+    });
+    this.finalizeAttempt(updated, attempt, {
+      outcome,
+      reason,
+      result,
+      error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
+    });
+    // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
+    const loop = result.ok ? { detected: false } : this.detectLoop(updated);
+    const retry = !result.ok && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
+    const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
+    const final = this.store.update(task.id, {
+      status: result.ok ? 'completed' : retry ? 'pending' : 'failed',
+      attempts: updated.attempts,
+      result: updated.result,
+      error: result.ok ? null : (updated.error ?? 'Попытка завершилась ошибкой'),
       finishedAt: retry ? null : Date.now(),
       retryCount: retry ? retries + 1 : retries,
       notBefore: retry ? Date.now() + delay : 0,
+      loop: loop.detected ? loop : null,
     });
+    if (loop.detected) {
+      const file = this.saveLoopSnapshot(final, attempt, loop);
+      this.notice(
+        final,
+        `Очередь воркера: обнаружен повтор одного шага без прогресса — ${loop.reason}. Снимок: ${file}. Повтор требует явного --force.`,
+      );
+    }
     // Автоповтор остаётся в очереди; окончательный сбой уходит в трекер: агент работал — запись, нет — возврат в todo
-    if (!result.ok && !retry) this.trackOutcome(updated, this.agentStarted(attempt, result));
+    if (!result.ok && !retry) {
+      this.trackOutcome(final, this.agentStarted(attempt, result));
+      await this.afterFailure(final, attempt);
+    }
+  }
+  /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
+  async afterFailure(task, attempt) {
+    if (!task.loop?.detected) return;
+    appendJournal(attempt.dir, {
+      stage: 'worker',
+      event: 'loop',
+      status: 'error',
+      detail: task.loop.reason ?? task.loop.signature ?? 'повтор шага без прогресса',
+      attempt: attempt.number,
+      error: { message: task.loop.reason ?? 'повтор шага без прогресса' },
+    });
+  }
+  /** Состояние dev-задачи трекера: статус, исполнитель, ветка. */
+  async devState(devId) {
+    if (!this.tracker) return null;
+    try {
+      const { task } = await this.tracker.request('GET', `tasks/${devId}`);
+      return {
+        id: task?.id ?? devId,
+        status: task?.status ?? null,
+        assignee: task?.assignee ?? null,
+        branch: task?.branch ?? null,
+        title: task?.title ?? null,
+        updatedAt: task?.updatedAt ?? null,
+        url: `${this.tracker.siteUrl}?task=${devId}`,
+      };
+    } catch (e) {
+      return { id: devId, error: e.message };
+    }
+  }
+  /**
+   * Диагностика задачи: все попытки с причинами, последний полезный шаг, активная команда, длительность,
+   * проверяемые артефакты, состояние dev-задачи, повтор шага без прогресса и связанные worktree.
+   */
+  async diagnose(id) {
+    const task = this.store.get(id);
+    const stored = this.store.attemptResults(id);
+    const attempts = [];
+    for (const attempt of task.attempts) {
+      const journal = readJournal(attempt.dir, { limit: 0 });
+      const tools = readTools(attempt.dir, { limit: 50 });
+      const record = stored.find((r) => r.number === attempt.number) ?? null;
+      const progress = readProgress(attempt.dir);
+      const network = journal.filter((e) => e.stage === 'network' || e.error?.endpoint).at(-1) ?? null;
+      attempts.push({
+        number: attempt.number,
+        unit: attempt.unit,
+        branch: attempt.branch,
+        worktree: attempt.worktree,
+        startedAt: attempt.startedAt ?? null,
+        finishedAt: attempt.finishedAt ?? null,
+        durationMs: attempt.startedAt && attempt.finishedAt ? attempt.finishedAt - attempt.startedAt : null,
+        activeMs: Math.round(attempt.activeMs ?? 0),
+        outcome: attempt.outcome ?? record?.outcome ?? null,
+        reason: attempt.reason ?? record?.reason ?? null,
+        error: attempt.error ?? record?.result?.error ?? null,
+        result: record?.result ?? null,
+        steps: progress?.steps ?? null,
+        toolCalls: progress?.toolCalls ?? null,
+        sessionId: progress?.sessionId ?? record?.result?.sessionId ?? null,
+        lastUsefulStep: lastUsefulStep(journal),
+        lastTool: tools.at(-1) ?? null,
+        network: network?.error ?? record?.result?.network ?? null,
+        artifacts: artifactList(attempt.dir),
+        recovery: attempt.recovery ?? null,
+        cleanup: attempt.cleanup ?? null,
+        journal: journal.slice(-40),
+      });
+    }
+    const loop = this.detectLoop(task);
+    const running = attempts.find((a) => a.outcome === 'running' || a.outcome === null);
+    let command = null;
+    if (running) {
+      command = await this.activeCommand(running.unit);
+    }
+    const worktrees = await relatedWorktrees(this.config.projects);
+    return {
+      task: {
+        id: task.id,
+        devId: task.devId,
+        project: task.project,
+        status: task.status,
+        error: task.error ?? null,
+        result: task.result ?? null,
+        loop: task.loop ?? null,
+        createdAt: task.createdAt ?? null,
+        startedAt: task.startedAt ?? null,
+        finishedAt: task.finishedAt ?? null,
+        cleanupError: task.cleanupError ?? null,
+      },
+      dev: await this.devState(task.devId),
+      attempts,
+      current: running ? { ...running, command } : null,
+      loop,
+      worktrees,
+    };
+  }
+  /** Активная команда запущенной попытки: pid и командная строка из /proc. */
+  async activeCommand(unit) {
+    try {
+      const state = await this.executor.inspect(unit);
+      const pid = Number(state.ExecMainPID ?? 0);
+      if (!pid) return null;
+      let cmd = '';
+      try {
+        cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').trim();
+      } catch {
+        cmd = '';
+      }
+      return { unit, pid, command: cmd, state: state.ActiveState ?? null, subState: state.SubState ?? null };
+    } catch {
+      return null;
+    }
+  }
+  /** Изменения попытки и связанные worktree: работа могла вестись в другом репозитории. */
+  async diff(id, number = null) {
+    const task = this.store.get(id);
+    const attempt = number ? task.attempts[Number(number) - 1] : task.attempts.at(-1);
+    const project = this.config.projects[task.project];
+    const own = attempt?.worktree && fs.existsSync(attempt.worktree) ? await diffSummary(attempt.worktree) : null;
+    return {
+      task: { id: task.id, devId: task.devId, status: task.status },
+      attempt: attempt ? { number: attempt.number, branch: attempt.branch, worktree: attempt.worktree } : null,
+      project: project?.repo ?? null,
+      summary: own,
+      worktrees: await relatedWorktrees(this.config.projects),
+    };
+  }
+  /** Экспорт артефактов попытки: файл отдаётся пользователю, закрытый каталог трогать не нужно. */
+  async export(id, number = null, { out = null, includeArchive = false } = {}) {
+    const task = this.store.get(id);
+    const attempt = number ? task.attempts[Number(number) - 1] : task.attempts.at(-1);
+    if (!attempt) throw new Error('Нет такой попытки');
+    const target = out ?? path.join(attempt.dir, `export-${attempt.number}.tar.gz`);
+    const file = await exportAttempt(attempt.dir, target, { includeArchive });
+    return { attempt: attempt.number, ...file };
+  }
+  /** Восстановление worktree отменённой попытки из её архива — тем же кодом, что и отмена. */
+  async restore(id, number = null) {
+    const task = this.store.get(id);
+    const index = number ? Number(number) - 1 : task.attempts.length - 1;
+    const attempt = task.attempts[index];
+    if (!attempt) throw new Error('Нет такой попытки');
+    const project = this.config.projects[task.project];
+    const restored = await restoreCancelledAttempt(project, attempt);
+    task.attempts[index] = { ...attempt, restored: { ...restored, at: Date.now() } };
+    this.store.update(id, { attempts: task.attempts });
+    appendJournal(attempt.dir, {
+      stage: 'resume',
+      event: 'restore',
+      status: 'ok',
+      detail: `worktree восстановлен из архива отмены: ${restored.worktree}`,
+    });
+    return { attempt: attempt.number, ...restored };
   }
   tick() {
     return this.serial(async () => {

@@ -48,8 +48,25 @@ export function createApi(worker) {
           );
         }
         if (parts[0] === 'tasks' && parts.length === 2) return reply(200, store.get(parts[1]));
-        if (parts[0] === 'tasks' && parts.length === 3 && parts[2] === 'logs')
-          return reply(200, { text: worker.logs(parts[1], url.searchParams.get('attempt')) });
+        if (parts[0] === 'tasks' && parts.length === 3 && parts[2] === 'logs') {
+          const attempt = url.searchParams.get('attempt');
+          return reply(
+            200,
+            worker.logs(parts[1], {
+              attempt: attempt === null ? null : Number(attempt),
+              offset: Number(url.searchParams.get('offset') ?? 0),
+              limit: Number(url.searchParams.get('limit') ?? 262144),
+              filter: url.searchParams.get('filter'),
+              stream: url.searchParams.get('stream') ?? 'output',
+            }),
+          );
+        }
+        if (parts[0] === 'tasks' && parts.length === 3 && parts[2] === 'diagnose')
+          return reply(200, await worker.diagnose(parts[1]));
+        if (parts[0] === 'tasks' && parts.length === 3 && parts[2] === 'diff') {
+          const attempt = url.searchParams.get('attempt');
+          return reply(200, await worker.diff(parts[1], attempt === null ? null : Number(attempt)));
+        }
       }
       if (req.method === 'POST') {
         if (url.pathname === '/tasks') {
@@ -80,7 +97,25 @@ export function createApi(worker) {
             const data = await body(req);
             if (!data || typeof data !== 'object' || (data.resume !== undefined && typeof data.resume !== 'boolean'))
               throw new Error('resume должен быть boolean');
-            return reply(200, await worker.retry(parts[1], { resume: data.resume === true }));
+            if (data.force !== undefined && typeof data.force !== 'boolean')
+              throw new Error('force должен быть boolean');
+            return reply(
+              200,
+              await worker.retry(parts[1], { resume: data.resume === true, force: data.force === true }),
+            );
+          }
+          if (parts[2] === 'export') {
+            const data = await body(req);
+            const number = Number(data?.attempt ?? 0) || null;
+            return reply(
+              200,
+              await worker.export(parts[1], number, { out: data?.out, includeArchive: data?.includeArchive === true }),
+            );
+          }
+          if (parts[2] === 'restore') {
+            const data = await body(req);
+            const number = Number(data?.attempt ?? 0) || null;
+            return reply(200, await worker.restore(parts[1], number));
           }
         }
       }

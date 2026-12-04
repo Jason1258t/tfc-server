@@ -5,6 +5,7 @@
  * и запуск попытки (runner.mjs). Задачи в трекере показываются на сайте /dev.
  */
 import { retryAfter } from './retry.mjs';
+import { networkFailure } from './net.mjs';
 
 export const TRACKER_SITE = 'https://tfc-plans-fd2c.web.app/dev';
 
@@ -12,16 +13,43 @@ export const TRACKER_SITE = 'https://tfc-plans-fd2c.web.app/dev';
 export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_SITE }) {
   if (!url || !token) return null;
   async function request(method, endpoint, body) {
-    const response = await fetch(url.replace(/\/$/, '') + '/dev/' + endpoint, {
-      method,
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: body ? JSON.stringify({ ...body, by: agentName }) : undefined,
-      signal: AbortSignal.timeout(20000),
-    });
+    const target = url.replace(/\/$/, '') + '/dev/' + endpoint;
+    const started = Date.now();
+    let response;
+    try {
+      response = await fetch(target, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify({ ...body, by: agentName }) : undefined,
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (e) {
+      // Сеть без адреса, статуса и кода причины — «fetch failed» ничего не объясняет
+      const failure = networkFailure({
+        operation: `tracker ${method}`,
+        url: target,
+        error: e,
+        durationMs: Date.now() - started,
+      });
+      throw Object.assign(
+        new Error(
+          `Dev tracker недоступен: ${failure.operation} · ${failure.endpoint} · ${failure.cause.code ?? failure.cause.message}`,
+        ),
+        {
+          network: failure,
+        },
+      );
+    }
     const out = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(`Dev tracker HTTP ${response.status}: ${out.error ?? 'ошибка'}`), {
         retryAfterMs: retryAfter(response.headers.get('retry-after')),
+        network: networkFailure({
+          operation: `tracker ${method}`,
+          url: target,
+          status: response.status,
+          durationMs: Date.now() - started,
+        }),
       });
     return out;
   }

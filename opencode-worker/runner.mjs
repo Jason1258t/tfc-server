@@ -9,6 +9,8 @@ import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
 import { verifyRecovery, confirmSession } from './recovery.mjs';
 import { createTrackerClient } from './tracker.mjs';
+import { appendJournal, appendTool } from './journal.mjs';
+import { errorStatus, isNetworkFailure, networkFailure } from './net.mjs';
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { task, attempt, project, config } = input;
@@ -22,7 +24,30 @@ let written = 0,
   sessionId = null,
   lastText = '',
   errorEvent = null,
+  errorInfo = null,
   retryAfterMs = 0;
+
+/** Адрес из текста ошибки: в журнал попадает только безопасная часть без query и учётных данных. */
+function findUrl(text) {
+  const match = /https?:\/\/[^\s"'<>)]+/.exec(String(text ?? ''));
+  return match ? match[0] : '';
+}
+
+/**
+ * Описание сбоя модели: операция, безопасный адрес, HTTP-статус, код причины и длительность.
+ * Раньше в журнал попадало только «fetch failed» — по такому тексту сбой не отличить от ошибки агента.
+ */
+function describeFailure(event) {
+  const source = event?.error ?? event?.part?.error ?? event?.data?.error ?? event ?? {};
+  const message = redact(String(source?.message ?? source?.name ?? 'ошибка модели'));
+  const failure = networkFailure({
+    operation: 'model',
+    url: findUrl(message),
+    error: source,
+    status: errorStatus(source),
+  });
+  return { message, failure };
+}
 
 // --- progress.json: живой прогресс попытки по событиям OpenCode; воркер включает его в снимок для сайта
 const progressFile = path.join(attempt.dir, 'progress.json');
@@ -190,37 +215,58 @@ async function main() {
   }
   collectCredentials(JSON.parse(credentials.stdout));
   if (attempt.recovery) {
+    appendJournal(attempt.dir, { stage: 'resume', event: 'verify', status: 'info', detail: attempt.recovery.from });
     await verifyRecovery(project, attempt.recovery);
     await confirmSession(config, attempt.recovery, env);
+    appendJournal(attempt.dir, {
+      stage: 'resume',
+      event: 'verify',
+      status: 'ok',
+      detail: `сессия ${attempt.recovery.sessionId}, worktree ${attempt.recovery.worktree}`,
+    });
   } else {
+    appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
     await git(project.repo, 'fetch', 'origin', 'main');
+    appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
     if (
       (await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main' ||
       (await git(project.repo, 'status', '--porcelain')).stdout.trim()
     )
       throw new Error('Основной clone должен быть чистым и на main');
     await git(project.repo, 'merge', '--ff-only', 'origin/main');
+    appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
   }
+  appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   await dev('POST', `tasks/${task.devId}/start`, {
     branch: attempt.branch,
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   });
+  appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });
   const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
   let base;
   if (attempt.recovery) {
     base = attempt.recovery.base;
     fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
   } else {
+    appendJournal(attempt.dir, { stage: 'git', event: 'worktree', status: 'info', detail: attempt.branch });
     await git(project.repo, 'worktree', 'add', '-b', attempt.branch, attempt.worktree, 'main');
     base = (await git(attempt.worktree, 'rev-parse', 'HEAD')).stdout.trim();
     fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'worktree',
+      status: 'ok',
+      detail: `${attempt.branch} @ ${base.slice(0, 12)}`,
+    });
     if (fs.existsSync(path.join(project.repo, '.env.local')))
       fs.copyFileSync(path.join(project.repo, '.env.local'), path.join(attempt.worktree, '.env.local'));
     if (
       fs.existsSync(path.join(attempt.worktree, '.gitmodules')) &&
       fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
-    )
+    ) {
       await git(attempt.worktree, 'submodule', 'update', '--init', 'tools');
+      appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools' });
+    }
   }
   const workflowRepo = config.workflowRepo ?? project.repo;
   const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
@@ -258,6 +304,12 @@ ${JSON.stringify(detail, null, 2)}
   agentStarted = true;
   progress.state = 'running';
   saveProgress(true);
+  appendJournal(attempt.dir, {
+    stage: 'model',
+    event: 'spawn',
+    status: 'info',
+    detail: `${config.model}${attempt.recovery ? `, продолжение ${attempt.recovery.sessionId}` : ''}`,
+  });
   const child = spawn(
     config.opencode,
     [
@@ -286,7 +338,17 @@ ${JSON.stringify(detail, null, 2)}
         const event = JSON.parse(line);
         sessionId = event.sessionID ?? event.sessionId ?? event.session?.id ?? sessionId;
         if (event.type?.includes('tool') || event.part?.type === 'tool') toolUsed = true;
-        if (event.type === 'error' || event.part?.type === 'error') errorEvent = redact(JSON.stringify(event));
+        if (event.type === 'error' || event.part?.type === 'error') {
+          errorEvent = redact(JSON.stringify(event));
+          errorInfo = describeFailure(event);
+          appendJournal(attempt.dir, {
+            stage: 'model',
+            event: 'error',
+            status: 'error',
+            detail: errorInfo.message.slice(0, 300),
+            error: { message: errorInfo.message, ...errorInfo.failure },
+          });
+        }
         if (event.type === 'text' || event.part?.type === 'text')
           lastText += (event.part?.text ?? event.text ?? '') + '\n';
         lastText = lastText.slice(-60000);
@@ -307,6 +369,24 @@ ${JSON.stringify(detail, null, 2)}
           progress.toolCalls++;
           progress.lastTools.push(tool);
           saveProgress();
+          // История инструментов отдельным потоком: по ней видно ход работы без разбора журнала OpenCode
+          const toolState = p.state?.status ?? event.state?.status ?? null;
+          const failed = toolState === 'error';
+          appendTool(attempt.dir, {
+            name: tool.name,
+            title: tool.title ?? null,
+            status: failed ? 'error' : toolState === 'completed' ? 'ok' : 'info',
+            ...(failed
+              ? { error: redact(String(p.state?.error ?? p.error ?? 'ошибка инструмента')).slice(0, 300) }
+              : {}),
+          });
+          appendJournal(attempt.dir, {
+            stage: 'tool',
+            event: 'call',
+            status: failed ? 'error' : toolState === 'completed' ? 'ok' : 'info',
+            detail: `${tool.name}${tool.title ? `: ${tool.title}` : ''}`.slice(0, 300),
+            tool: tool.name,
+          });
         }
         if (event.type === 'text' || p.type === 'text') {
           progress.lastText = lastText;
@@ -326,8 +406,25 @@ ${JSON.stringify(detail, null, 2)}
     child.on('close', (code, signal) => resolve({ code, signal }));
   });
   await Promise.all(outputs);
-  if (exit.code !== 0 || errorEvent)
-    throw Object.assign(new Error(errorEvent ?? `OpenCode завершился: ${exit.signal ?? exit.code}`), { retryAfterMs });
+  if (exit.code !== 0 || errorEvent) {
+    const failure = errorInfo?.failure ?? {
+      operation: 'model',
+      endpoint: '',
+      status: null,
+      cause: { code: null, message: message0(errorEvent) },
+    };
+    appendJournal(attempt.dir, {
+      stage: 'model',
+      event: 'exit',
+      status: 'error',
+      detail: `код ${exit.code ?? '—'}${exit.signal ? `, сигнал ${exit.signal}` : ''}`,
+      error: { message: errorInfo?.message ?? failure.cause.message, ...failure },
+    });
+    throw Object.assign(new Error(errorEvent ?? `OpenCode завершился: ${exit.signal ?? exit.code}`), {
+      retryAfterMs,
+      network: failure,
+    });
+  }
   let commits = [];
   if (fs.existsSync(attempt.worktree))
     commits = (await git(attempt.worktree, 'log', '--format=%H', `${base}..HEAD`)).stdout
@@ -339,17 +436,48 @@ ${JSON.stringify(detail, null, 2)}
       .trim()
       .split('\n')
       .filter(Boolean);
+  appendJournal(attempt.dir, {
+    stage: 'git',
+    event: 'commits',
+    status: 'ok',
+    detail: `коммитов: ${commits.length}`,
+  });
   save({ ok: true, commits, branch: attempt.branch });
   finishProgress('done');
 }
+/** Текст ошибки из события OpenCode: событие может быть строкой JSON. */
+function message0(value) {
+  if (!value) return 'ошибка модели';
+  try {
+    const parsed = JSON.parse(value);
+    return String(parsed?.error?.message ?? parsed?.message ?? value).slice(0, 300);
+  } catch {
+    return String(value).slice(0, 300);
+  }
+}
 main().catch((e) => {
   const message = redact(e.message);
+  const failure = e.network ?? errorInfo?.failure ?? null;
   log(`\nОшибка: ${message}\n`);
   // Повтор после запуска модели может повторить внешние действия. Такие ошибки оставляем человеку.
   const transient =
     (!agentStarted || (!!errorEvent && !toolUsed)) &&
-    /(?:HTTP (?:429|5\d\d)|statusCode[^0-9]*(?:429|5\d\d)|ECONNRESET|ETIMEDOUT|fetch failed|network)/i.test(message);
-  save({ ok: false, error: message, retryable: transient, retryAfterMs: e.retryAfterMs ?? retryAfterMs });
+    (isNetworkFailure(failure) ||
+      /(?:HTTP (?:429|5\d\d)|statusCode[^0-9]*(?:429|5\d\d)|ECONNRESET|ETIMEDOUT|fetch failed|network)/i.test(message));
+  appendJournal(attempt.dir, {
+    stage: 'worker',
+    event: 'error',
+    status: 'error',
+    detail: message.slice(0, 300),
+    ...(failure ? { error: { message, ...failure } } : { error: { message } }),
+  });
+  save({
+    ok: false,
+    error: message,
+    retryable: transient,
+    retryAfterMs: e.retryAfterMs ?? retryAfterMs,
+    ...(failure ? { network: failure } : {}),
+  });
   finishProgress('error', message);
   process.exitCode = 1;
 });

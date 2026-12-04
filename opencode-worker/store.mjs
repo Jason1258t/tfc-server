@@ -24,7 +24,10 @@ export class Store {
         status TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS active_dev ON tasks(project,dev_id)
         WHERE status IN ('pending','blocked','running');
-      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS attempt_results (task_id TEXT NOT NULL, number INTEGER NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT, result TEXT NOT NULL, finalized_at INTEGER NOT NULL,
+        PRIMARY KEY (task_id, number));`);
     this.file = file;
   }
   lock() {
@@ -75,5 +78,58 @@ export class Store {
     this.db
       .prepare("INSERT INTO settings VALUES ('paused',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .run(String(value));
+  }
+  /**
+   * Результат попытки хранится один раз и больше не меняется: первая финализация побеждает.
+   * Итог задачи ссылается на попытку, а не хранит чужой результат рядом.
+   */
+  finalizeAttempt(taskId, number, { outcome, reason = null, result = null }) {
+    const finalizedAt = Date.now();
+    const payload = JSON.stringify(result ?? { ok: outcome === 'completed', error: reason });
+    this.db
+      .prepare(
+        'INSERT INTO attempt_results (task_id,number,outcome,reason,result,finalized_at) VALUES (?,?,?,?,?,?) ' +
+          'ON CONFLICT(task_id,number) DO NOTHING',
+      )
+      .run(taskId, number, outcome, reason, payload, finalizedAt);
+    return this.attemptResult(taskId, number);
+  }
+  attemptResult(taskId, number) {
+    const row = this.db
+      .prepare('SELECT outcome,reason,result,finalized_at FROM attempt_results WHERE task_id=? AND number=?')
+      .get(taskId, number);
+    if (!row) return null;
+    let result = null;
+    try {
+      result = JSON.parse(row.result);
+    } catch {
+      result = null;
+    }
+    return {
+      outcome: row.outcome,
+      reason: row.reason,
+      result,
+      finalizedAt: row.finalized_at,
+    };
+  }
+  attemptResults(taskId) {
+    return this.db
+      .prepare('SELECT number,outcome,reason,result,finalized_at FROM attempt_results WHERE task_id=? ORDER BY number')
+      .all(taskId)
+      .map((row) => {
+        let result = null;
+        try {
+          result = JSON.parse(row.result);
+        } catch {
+          result = null;
+        }
+        return {
+          number: row.number,
+          outcome: row.outcome,
+          reason: row.reason,
+          result,
+          finalizedAt: row.finalized_at,
+        };
+      });
   }
 }

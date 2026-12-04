@@ -11,6 +11,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import https from 'node:https';
 import { run } from './process.mjs';
+import { failureText, networkFailure } from './net.mjs';
 
 export const provider = 'nvidia';
 export const catalogUrl = 'https://integrate.api.nvidia.com/v1/models';
@@ -136,17 +137,29 @@ export function resolveModel({ catalog, model, source = 'auto', preferred = pref
 export async function fetchCatalog({ url = catalogUrl, key, timeoutMs = 20000 } = {}) {
   const headers = {};
   if (key) headers.Authorization = `Bearer ${key}`;
+  const started = Date.now();
   let response;
   try {
     response = await providerFetch(url, { headers, timeoutMs });
   } catch (e) {
-    throw Object.assign(new Error(`Каталог NVIDIA недоступен: ${e.message}`), { code: 'unavailable' });
+    const failure = networkFailure({ operation: 'catalog', url, error: e, durationMs: Date.now() - started });
+    throw Object.assign(new Error(`Каталог NVIDIA недоступен: ${failureText(failure)}`), {
+      code: 'unavailable',
+      network: failure,
+    });
   }
   if (response.status !== 200) {
     const text = response.body ?? '';
     const code = response.status === 401 || response.status === 403 ? 'unauthorized' : 'http';
+    const failure = networkFailure({
+      operation: 'catalog',
+      url,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
     throw Object.assign(new Error(`Каталог NVIDIA: HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`), {
       code,
+      network: failure,
     });
   }
   const data = JSON.parse(response.body || '{}');
@@ -158,6 +171,7 @@ export async function fetchCatalog({ url = catalogUrl, key, timeoutMs = 20000 } 
 /** Контрольный запрос: модель должна ответить. Молчаливая замена модели без проверки не нужна. */
 export async function controlRequest({ url = chatUrl, key, model, timeoutMs = 120000 } = {}) {
   if (!key) return { ok: false, detail: 'нет ключа провайдера' };
+  const started = Date.now();
   let response;
   try {
     response = await providerFetch(url, {
@@ -173,11 +187,18 @@ export async function controlRequest({ url = chatUrl, key, model, timeoutMs = 12
       timeoutMs,
     });
   } catch (e) {
-    return { ok: false, detail: `ответ не получен: ${e.message}` };
+    const failure = networkFailure({ operation: 'control', url, error: e, durationMs: Date.now() - started });
+    return { ok: false, detail: `ответ не получен: ${failureText(failure)}`, network: failure };
   }
   if (response.status !== 200) {
     const text = response.body ?? '';
-    return { ok: false, detail: `HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}` };
+    const failure = networkFailure({
+      operation: 'control',
+      url,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
+    return { ok: false, detail: `HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`, network: failure };
   }
   const data = JSON.parse(response.body || '{}');
   const message = data?.choices?.[0]?.message;

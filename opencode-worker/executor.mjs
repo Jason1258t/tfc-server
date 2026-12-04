@@ -15,7 +15,7 @@ export class Executor {
         '--user',
         'show',
         unit,
-        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ControlGroup,FreezerState',
+        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainPID,ExecMainCode,ControlGroup,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
       ],
       { allowFailure: true, timeout: 10000 },
     );
@@ -29,6 +29,23 @@ export class Executor {
           return [l.slice(0, i), l.slice(i + 1)];
         }),
     );
+  }
+  /** Системный журнал unit: причина завершения видна по записи systemd, а не по догадкам. */
+  async journal(unit, { lines = 2000 } = {}) {
+    const { stdout } = await run(
+      'journalctl',
+      ['--user', '-u', unit, '--output=short-iso', '--no-pager', '-n', String(lines)],
+      { allowFailure: true, timeout: 20000 },
+    );
+    return stdout;
+  }
+  /** Сохранить системный журнал unit в каталог попытки: артефакт для разбора после сбоя. */
+  async captureJournal(unit, dir) {
+    const text = await this.journal(unit);
+    if (!text.trim()) return null;
+    const file = path.join(dir, 'system.log');
+    fs.writeFileSync(file, text, { mode: 0o600 });
+    return file;
   }
   async start(task, attempt, project) {
     const c = this.config;
@@ -92,9 +109,19 @@ export class Executor {
     const state = await this.inspect(unit);
     if (['active', 'activating', 'deactivating'].includes(state.ActiveState))
       throw new Error('Процессы задачи ещё работают');
+    // Дерево дочерних инструментов: systemd останавливает всю cgroup, но если процесс пережил stop —
+    // добиваем его явно, иначе следующая попытка стартует поверх старой.
     if (state.ControlGroup && fs.existsSync('/sys/fs/cgroup' + state.ControlGroup + '/cgroup.events')) {
       const events = fs.readFileSync('/sys/fs/cgroup' + state.ControlGroup + '/cgroup.events', 'utf8');
-      if (/populated 1/.test(events)) throw new Error('В cgroup остались дочерние процессы');
+      if (/populated 1/.test(events)) {
+        await run('systemctl', ['--user', 'kill', '--kill-whom=all', '--signal=SIGKILL', unit], {
+          allowFailure: true,
+          timeout: 15000,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const after = fs.readFileSync('/sys/fs/cgroup' + state.ControlGroup + '/cgroup.events', 'utf8');
+        if (/populated 1/.test(after)) throw new Error('В cgroup остались дочерние процессы');
+      }
     }
   }
   async mode(unit, mode) {
