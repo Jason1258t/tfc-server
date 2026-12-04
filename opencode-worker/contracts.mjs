@@ -363,8 +363,9 @@ try {
       );
     } catch (e) {
       const text = `${e.stdout ?? ''}${e.stderr ?? ''}`;
-      // Внутри sandbox юнита агента шины systemd нет — проверку выполняет владелец на обычном терминале
-      if (/Failed to connect to bus|Connection refused|DBUS|Invalid argument/i.test(text)) {
+      // Внутри sandbox юнита агента шины systemd нет, а на macOS нет и systemd-run — проверку выполняет владелец
+      // на обычном терминале Linux
+      if (e.code === 'ENOENT' || /Failed to connect to bus|Connection refused|DBUS|Invalid argument/i.test(text)) {
         results.push({
           group: 'Очистка',
           name: 'Дерево дочерних процессов снимается вместе с unit',
