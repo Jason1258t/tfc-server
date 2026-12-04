@@ -431,10 +431,23 @@ export class Worker {
       }
       if (this.tracker) {
         // Повтор возможен, только если задача снова в очереди трекера; чужую в работе он не отдаст
+        const note = resume ? 'Повтор с продолжением сессии' : 'Повтор задачи';
         try {
-          await this.tracker.queue(task.devId, resume ? 'Повтор с продолжением сессии' : 'Повтор задачи');
+          await this.tracker.queue(task.devId, note);
         } catch (e) {
-          throw Object.assign(new Error(`Трекер не вернул задачу в очередь: ${e.message}`), { statusCode: 409 });
+          // Трекер ставит в очередь только todo/queued; своя задача в doing — вернуть её в todo и повторить.
+          // Чужую (другого исполнителя) и закрытую не трогаем.
+          const dev = await this.devState(task.devId).catch(() => null);
+          const own =
+            dev?.status === 'doing' &&
+            String(dev.assignee ?? '').toLowerCase() === String(this.config.agentName).toLowerCase();
+          if (!own)
+            throw Object.assign(new Error(`Трекер не вернул задачу в очередь: ${e.message}`), { statusCode: 409 });
+          await this.tracker.request('PATCH', `tasks/${task.devId}`, {
+            status: 'todo',
+            note: 'Возврат в «Надо» для повтора очереди воркера',
+          });
+          await this.tracker.queue(task.devId, note);
         }
       }
       const previous = task.attempts.at(-1);
@@ -870,18 +883,52 @@ export class Worker {
     });
     // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
     const loop = result.ok ? { detected: false } : this.detectLoop(updated);
-    const retry = !result.ok && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
+    // Сетевой сбой после старта агента — не повтор попытки, а продолжение той же сессии (как retry --resume):
+    // агент сверит уже сделанное и закончит оставшееся. Заграждения те же: maxAttempts и зацикливание.
+    let recovery = null;
+    if (
+      !result.ok &&
+      !loop.detected &&
+      result.resumeable === true &&
+      result.sessionId &&
+      retries + 1 < this.config.maxAttempts
+    ) {
+      try {
+        recovery = await recoverAttempt(this.config.projects[task.project], attempt, this.config);
+      } catch (e) {
+        appendJournal(attempt.dir, {
+          stage: 'resume',
+          event: 'schedule',
+          status: 'error',
+          detail: `продолжение невозможно — обычный повтор или финальный сбой: ${e.message}`,
+          attempt: attempt.number,
+          error: { message: e.message },
+        });
+      }
+    }
+    const resume = !!recovery;
+    const retry = !result.ok && !resume && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
     const final = this.store.update(task.id, {
-      status: result.ok ? 'completed' : retry ? 'pending' : 'failed',
+      status: result.ok ? 'completed' : resume || retry ? 'pending' : 'failed',
       attempts: updated.attempts,
       result: updated.result,
+      ...(resume && { recovery }),
       error: result.ok ? null : (updated.error ?? 'Попытка завершилась ошибкой'),
-      finishedAt: retry ? null : Date.now(),
-      retryCount: retry ? retries + 1 : retries,
-      notBefore: retry ? Date.now() + delay : 0,
+      finishedAt: resume || retry ? null : Date.now(),
+      retryCount: resume || retry ? retries + 1 : retries,
+      notBefore: resume || retry ? Date.now() + delay : 0,
       loop: loop.detected ? loop : null,
     });
+    if (resume) {
+      appendJournal(attempt.dir, {
+        stage: 'resume',
+        event: 'schedule',
+        status: 'info',
+        detail: `сетевой сбой — продолжение сессии ${recovery.sessionId} в попытке ${attempt.number + 1}`,
+        attempt: attempt.number,
+      });
+    }
     if (loop.detected) {
       const file = this.saveLoopSnapshot(final, attempt, loop);
       this.notice(
@@ -889,8 +936,9 @@ export class Worker {
         `Очередь воркера: обнаружен повтор одного шага без прогресса — ${loop.reason}. Снимок: ${file}. Повтор требует явного --force.`,
       );
     }
-    // Автоповтор остаётся в очереди; окончательный сбой уходит в трекер: агент работал — запись, нет — возврат в todo
-    if (!result.ok && !retry) {
+    // Автоповтор и автопродолжение остаются в очереди; окончательный сбой уходит в трекер:
+    // агент работал — запись, нет — возврат в todo
+    if (!result.ok && !resume && !retry) {
       this.trackOutcome(final, this.agentStarted(attempt, result));
       await this.afterFailure(final, attempt);
     }

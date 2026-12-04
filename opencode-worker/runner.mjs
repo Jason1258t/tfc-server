@@ -328,6 +328,10 @@ Git-инструменты этого MCP относятся только к TFC
 Если для нужного деплоя нет инструмента, доступа или среды, создай dev-задачу (dev_create) с описанием:
 что задеплоить; исходный репозиторий, ветка, полный SHA/артефакт; целевой сервер/сервис/путь;
 точные команды и порядок; чего не хватает; как проверить. Свяжи её с исходной задачей и укажи ссылку в итоговом отчёте.
+Ошибку или ограничение, которое не устранить в рамках задачи (среда, доступ, установка, чужой сервис), не оставляй
+только в логах: вынеси её в отдельную dev-задачу фикса — dev_create: что ломается, на что влияет, 2–3 пути решения,
+как проверить; свяжи её с исходной (dev_link) и перечисли созданные задачи в итоговом отчёте.
+Ошибка без задачи фикса считается потерянной.
 Не выдавай отложенный деплой за выполненный. Не меняй настройки очереди, systemd и чужих служб. Не выводи секреты.
 После выполнения сохрани итоговый отчёт, результаты проверок и сведения о выпуске в dev tracker согласно навыкам.
 Если требуется ответ человека — зафиксируй блокировку в tracker и завершись с пояснением; не жди ввода бесконечно.
@@ -514,22 +518,28 @@ main().catch((e) => {
   const failure = e.network ?? errorInfo?.failure ?? null;
   log(`\nОшибка: ${message}\n`);
   sessionLine({ k: 'error', t: Date.now(), text: message.slice(0, 4000) });
-  // Повтор после запуска модели может повторить внешние действия. Такие ошибки оставляем человеку.
-  const transient =
-    (!agentStarted || (!!errorEvent && !toolUsed)) &&
-    (isNetworkFailure(failure) ||
-      /(?:HTTP (?:429|5\d\d)|statusCode[^0-9]*(?:429|5\d\d)|ECONNRESET|ETIMEDOUT|fetch failed|network)/i.test(message));
+  // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
+  // («Could not resolve hostname…», «ENETUNREACH: …» без поля code).
+  const networkLike = isNetworkFailure(failure) || isNetworkFailure({ cause: { message } });
+  // До старта агента внешних действий ещё нет — сетевой сбой повторяется новой попыткой.
+  // После старта новую попытку не запускают (инструменты уже действовали вовне): сбой помечается
+  // продолжаемым, и следующая попытка продолжит ту же сессию — агент сверит сделанное.
+  const retryable = (!agentStarted || (!!errorEvent && !toolUsed)) && networkLike;
+  const resumeable = agentStarted && networkLike;
   appendJournal(attempt.dir, {
     stage: 'worker',
     event: 'error',
     status: 'error',
     detail: message.slice(0, 300),
     ...(failure ? { error: { message, ...failure } } : { error: { message } }),
+    // Сбой до старта агента: внешних действий не было, повтор не зацикливание (loop.mjs пропускает pre)
+    ...(agentStarted ? {} : { pre: true }),
   });
   save({
     ok: false,
     error: message,
-    retryable: transient,
+    retryable,
+    resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
     ...(failure ? { network: failure } : {}),
   });

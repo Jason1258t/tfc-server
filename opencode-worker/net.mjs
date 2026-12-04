@@ -30,6 +30,18 @@ export function causeCode(error) {
   return null;
 }
 
+/**
+ * Код из текста сообщения: провайдер шлёт «ENETUNREACH: …» без поля code. Список конечный, чтобы слово
+ * «error» в произвольном тексте не сдало логическую ошибку за сетевую.
+ */
+const CODE_IN_TEXT =
+  /\b(E(?:NETUNREACH|HOSTUNREACH|NETDOWN|CONNREFUSED|CONNRESET|CONNABORTED|NOTFOUND|TIMEDOUT|PROTO)|EAI_AGAIN)\b/;
+
+export function codeFromText(message) {
+  const match = CODE_IN_TEXT.exec(String(message ?? ''));
+  return match ? match[1] : null;
+}
+
 /** Текст причины: у fetch это «fetch failed», у тела — сообщение провайдера. */
 export function causeMessage(error) {
   const parts = [];
@@ -69,7 +81,7 @@ export function networkFailure({
     operation: String(operation ?? 'network'),
     endpoint: safeEndpoint(url),
     status: Number.isFinite(Number(status)) ? Number(status) : errorStatus(error),
-    cause: { code: causeCode(error), message: causeMessage(error) },
+    cause: { code: causeCode(error) ?? codeFromText(causeMessage(error)), message: causeMessage(error) },
     durationMs: Number.isFinite(Number(durationMs)) ? Math.round(Number(durationMs)) : null,
     at,
   };
@@ -91,9 +103,9 @@ export function isNetworkFailure(failure) {
   if (!failure) return false;
   if (failure.status && failure.status >= 500) return true;
   if (failure.status === 429) return true;
-  const code = failure.cause?.code ?? '';
+  const code = failure.cause?.code ?? codeFromText(failure.cause?.message) ?? '';
   if (/^(E[A-Z]+|CERT_|UNABLE_TO_VERIFY)/.test(code)) return true;
-  return /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|socket hang up|network/i.test(
+  return /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|socket hang up|network|could not resolve|name resolution/i.test(
     failure.cause?.message ?? '',
   );
 }

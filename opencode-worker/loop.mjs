@@ -24,6 +24,11 @@ export function collectFailures(attempts) {
   for (const attempt of attempts ?? []) {
     for (const entry of attempt.journal ?? []) {
       if (entry?.status === 'error') {
+        // Итог попытки (finalize) — сводка, а не шаг; сбой до старта агента (pre) — внешних действий не было;
+        // гибель unit (systemd) — исход попытки, у разных сбоёв он одинаковый. Их повтор без прогресса — не
+        // зацикливание агента: повтор до запуска модели безопасен и ограничен maxAttempts, а итог виден
+        // по другим записям.
+        if (entry.event === 'finalize' || entry.pre || entry.stage === 'systemd') continue;
         failures.push({
           attempt: attempt.number,
           at: entry.at ?? null,

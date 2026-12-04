@@ -15,7 +15,7 @@ import { loadConfig } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { detectLoop } from './loop.mjs';
-import { safeEndpoint, networkFailure } from './net.mjs';
+import { safeEndpoint, networkFailure, isNetworkFailure } from './net.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
 
 const argv = process.argv.slice(2);
@@ -113,6 +113,59 @@ function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000 } = {}
   const config = loadConfig(file);
   const executor = new FakeExecutor();
   return { worker: new Worker(config, executor), config, executor, stateDir };
+}
+
+/**
+ * Погасшая попытка с сетевым сбоем провайдера после старта агента — как в бою: настоящий worktree,
+ * сессия в журнале, result.json с resumeable и погасший unit. Для второй попытки worktree уже есть.
+ */
+function crashAttempt(worker, executor, repo, temp, taskId, { resumeable = true } = {}) {
+  const running = worker.store.get(taskId);
+  const attempt = running.attempts.at(-1);
+  if (!fs.existsSync(attempt.worktree)) git(repo, 'worktree', 'add', '-b', attempt.branch, attempt.worktree, 'main');
+  fs.writeFileSync(
+    path.join(attempt.dir, 'output.log'),
+    JSON.stringify({ sessionID: 'ses_net1', type: 'text' }) + '\n',
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(path.join(attempt.dir, 'base.txt'), git(repo, 'rev-parse', 'HEAD'), { mode: 0o600 });
+  worker.config.opencode = makeOpencode(temp, [{ id: 'ses_net1', directory: attempt.worktree }]);
+  const failure = {
+    operation: 'model',
+    endpoint: '',
+    status: null,
+    cause: { code: 'ENETUNREACH', message: 'ENETUNREACH' },
+  };
+  fs.appendFileSync(
+    path.join(attempt.dir, 'journal.jsonl'),
+    JSON.stringify({
+      at: Date.now(),
+      stage: 'model',
+      event: 'error',
+      status: 'error',
+      detail: 'ENETUNREACH: was there a typo in the url or port?',
+      error: { message: 'ENETUNREACH: Was there a typo in the url or port?', ...failure },
+    }) + '\n',
+    { mode: 0o600 },
+  );
+  executor.state[attempt.unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'failed' };
+  fs.writeFileSync(
+    path.join(attempt.dir, 'result.json'),
+    JSON.stringify({
+      ok: false,
+      error: 'ENETUNREACH: Was there a typo in the url or port?',
+      retryable: false,
+      resumeable,
+      sessionId: 'ses_net1',
+      agentStarted: true,
+      toolUsed: true,
+      network: failure,
+      finishedAt: Date.now(),
+      result: '',
+    }),
+    { mode: 0o600 },
+  );
+  return attempt;
 }
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contracts-')));
@@ -331,6 +384,55 @@ try {
     return 'прогресс отличает повтор от зацикливания';
   });
 
+  await step('Сбой сети', 'Сетевой сбой после старта агента назначает продолжение сессии', async () => {
+    const task = worker.store.add('tfc-plans', 'Dev-задача #2 «Сбой сети» — dev_get id=2');
+    await worker.launch(worker.store.get(task.id));
+    const attempt = crashAttempt(worker, executor, repo, temp, task.id);
+    await worker.reconcile(worker.store.get(task.id));
+    const after = worker.store.get(task.id);
+    assert.equal(after.status, 'pending', 'сбой сети не снимает задачу с очереди');
+    assert.equal(after.recovery?.sessionId, 'ses_net1', 'назначено продолжение сессии');
+    assert.equal(after.recovery?.from, attempt.number);
+    assert.equal(after.retryCount, 1, 'продолжение расходует попытку');
+    assert.ok(after.notBefore > Date.now() - 2000, 'запуск продолжения — с задержкой');
+    await worker.launch(after);
+    const launched = worker.store.get(task.id);
+    assert.equal(launched.attempts.length, 2);
+    assert.equal(launched.attempts[1].recovery?.sessionId, 'ses_net1');
+    assert.equal(launched.attempts[1].branch, attempt.branch, 'ветка продолжения — прежняя');
+    assert.equal(launched.attempts[1].worktree, attempt.worktree, 'worktree продолжения — прежний');
+    assert.ok(executor.started.includes(launched.attempts[1].unit), 'unit продолжения запущен');
+    return `попытка 2 продолжает сессию попытки 1 в ${attempt.branch}`;
+  });
+
+  await step('Сбой сети', 'Предел попыток останавливает автопродолжение', async () => {
+    const task = worker.store.add('tfc-plans', 'Dev-задача #3 «Сбой сети» — dev_get id=3');
+    await worker.launch(worker.store.get(task.id));
+    await crashAttempt(worker, executor, repo, temp, task.id);
+    worker.store.update(task.id, { retryCount: config.maxAttempts - 1 });
+    await worker.reconcile(worker.store.get(task.id));
+    const after = worker.store.get(task.id);
+    assert.equal(after.status, 'failed', 'после предела попыток — финальный сбой');
+    assert.equal(after.recovery ?? null, null, 'продолжение не назначается');
+    assert.equal(after.result.attempt, 1, 'итог ссылается на погасшую попытку');
+    return `попыток ${after.attempts.length}, статус ${after.status}`;
+  });
+
+  await step('Сбой сети', 'Повтор одного сбоя без прогресса останавливает автопродолжение', async () => {
+    const task = worker.store.add('tfc-plans', 'Dev-задача #4 «Сбой сети» — dev_get id=4');
+    await worker.launch(worker.store.get(task.id));
+    await crashAttempt(worker, executor, repo, temp, task.id);
+    await worker.reconcile(worker.store.get(task.id));
+    assert.equal(worker.store.get(task.id).status, 'pending');
+    await worker.launch(worker.store.get(task.id));
+    await crashAttempt(worker, executor, repo, temp, task.id);
+    await worker.reconcile(worker.store.get(task.id));
+    const after = worker.store.get(task.id);
+    assert.equal(after.status, 'failed', 'зацикливание останавливает автопродолжение');
+    assert.equal(after.loop?.detected, true, 'повтор подписи без прогресса распознан');
+    return after.loop?.reason ?? 'зацикливание распознано';
+  });
+
   await step('Сеть', 'Адрес безопасен, причина и статус сохраняются', async () => {
     const endpoint = safeEndpoint('https://user:secret@example.com/api?token=abc#x');
     assert.equal(endpoint, 'https://example.com/api');
@@ -347,6 +449,21 @@ try {
     assert.equal(failure.status, 503);
     assert.equal(failure.cause.code, 'ECONNREFUSED');
     assert.equal(failure.durationMs, 1234);
+    // Провайдер шлёт код в тексте без поля code, ssh — словами: оба распознаются как сеть
+    const unreachable = networkFailure({
+      operation: 'model',
+      error: { message: 'ENETUNREACH: Was there a typo in the url or port?' },
+    });
+    assert.equal(unreachable.cause.code, 'ENETUNREACH', 'код провайдера извлекается из текста');
+    assert.equal(isNetworkFailure(unreachable), true);
+    assert.equal(
+      isNetworkFailure({
+        cause: { message: 'ssh: Could not resolve hostname github.com: Temporary failure in name resolution' },
+      }),
+      true,
+      'DNS-сбой ssh распознаётся по тексту',
+    );
+    assert.equal(isNetworkFailure({ status: 451, cause: { message: 'Unavailable For Legal Reasons' } }), false);
     return `${failure.operation} · ${failure.endpoint} · HTTP ${failure.status} · ${failure.cause.code}`;
   });
 
