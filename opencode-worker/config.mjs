@@ -46,6 +46,8 @@ export function loadConfig(file = defaultConfigPath()) {
     /** Живой снимок для сайта: цикл публикации и как часто повторять снимок без изменений */
     snapshotPollMs: 5000,
     snapshotHeartbeatMs: 30000,
+    /** Сообщения сессии: сколько держать хвост попытки после того, как задачу перестали смотреть */
+    sessionUnsubscribeMs: 30000,
     pullProject: '',
     ...raw,
   };
@@ -82,6 +84,7 @@ export function loadConfig(file = defaultConfigPath()) {
     'trackerPollMs',
     'snapshotPollMs',
     'snapshotHeartbeatMs',
+    'sessionUnsubscribeMs',
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
   if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');

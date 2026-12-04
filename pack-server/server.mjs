@@ -51,8 +51,14 @@
  *     GET|POST /dev/tasks, GET|PATCH|DELETE /dev/tasks/:id, POST /dev/tasks/:id/notes,
  *     POST /dev/tasks/:id/checks | start | finish (без baseRev),
  *     GET /dev/tasks?order=queue — порядок очереди воркера (queued_at), POST /dev/queue {ids} — пересортировать,
- *     PUT /dev/worker — снимок состояния воркера (публикует сам воркер своим ключом),
+ *     PUT /dev/worker — снимок состояния воркера (публикует сам воркер ключом admin/worker),
  *     GET /dev/worker — снимок для сайта (null, воркер ещё не публиковал),
+ *     сообщения сессии воркера (lib/dev-session.mjs) — канал по запросу:
+ *     GET /dev/worker/stream — SSE воркеру: кто смотрит задачу, запросы «отдай лог» (ключ admin/worker),
+ *     POST /dev/worker/session — от воркера: пачки транскрипта {devId, attempt, reset, events}, итог попытки
+ *     {final, devId, number, queueId, outcome, events}, ответ на запрос {id, text|error},
+ *     GET /dev/session?task= — SSE сайту: живой транскрипт попытки (кольцо последних событий), ответы,
+ *     POST /dev/session/log {task} — журнал попытки спрашивает у воркера; GET /dev/sessions/:id[/:попытка] — итоги,
  *     GET|POST /dev/docs, GET|PATCH|DELETE /dev/docs/:id, GET /dev/meta, POST /dev/import (admin),
  *     журнал и документы (lib/dev-log.mjs): GET /dev/tasks/:id/notes, GET /dev/find, GET /dev/docs/:id/read,
  *     POST /dev/docs/:id/edit, POST /dev/docs/:id/append,
@@ -167,10 +173,11 @@ async function authorize(req, role) {
     throw new HttpError(403, 'Нужен ключ исполнителя проверки печати или администратора');
   // Ключ исполнителя вне очереди проверки — только чтение (и пачка мелких файлов снимка для pack:fetch)
   if (who.role === 'worker' && role !== 'worker' && req.method !== 'GET' && !WORKER_POST.has(req.url?.split('?')[0]))
-    throw new HttpError(403, 'Ключ исполнителя проверки печати: только чтение сборки и очередь проверки');
+    throw new HttpError(403, 'Ключ исполнителя: только чтение сборки, очередь проверки и канал воркера');
   return who;
 }
-const WORKER_POST = new Set(['/blobs/pack']);
+/** Где ключ исполнителя пишет помимо очереди проверки: пачка файлов снимка и канал OpenCode Worker (роль в нём проверяет lib/dev-session.mjs) */
+const WORKER_POST = new Set(['/blobs/pack', '/dev/worker', '/dev/worker/session']);
 
 /** Вход сайта: ID-токен Firebase (+ App Check) → его поля; token — сам JWT */
 async function siteClaims(req, token) {
@@ -484,6 +491,13 @@ async function handle(req, res) {
     }
     const who = await authorizeDev(req);
     if (await devFileRoute(req, res, parts.slice(1).map(decodeURIComponent), who)) return;
+    // Канал сессий воркера держит ответ открытым (SSE) — тело читает сам и только для своих POST
+    if (
+      await dev.sessions.route(req, res, parts.slice(1).map(decodeURIComponent), url.searchParams, who, () =>
+        readJsonBody(req),
+      )
+    )
+      return;
     const body =
       req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' ? await readJsonBody(req) : null;
     const [status, out] = dev.route(req.method, parts.slice(1).map(decodeURIComponent), url.searchParams, body, who);
@@ -901,6 +915,7 @@ for (const sig of ['SIGINT', 'SIGTERM'])
     console.log('Остановка: ожидаю завершения очереди заданий', jobs.busy());
     const drained = jobs.drain();
     media.close();
+    dev.sessions.close();
     const closed = new Promise((resolve) => server.close(resolve));
     await drained;
     console.log('Все задания завершены; останавливаю сервер');

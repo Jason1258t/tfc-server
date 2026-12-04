@@ -14,7 +14,8 @@ import { devLogRoutes } from './dev-log.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
-import { openWorkerSnapshot } from './dev-worker.mjs';
+import { isWorkerKey, openWorkerSnapshot } from './dev-worker.mjs';
+import { openSessionChannel } from './dev-session.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
 const emit = process.emitWarning;
@@ -262,6 +263,8 @@ export function openDev(
     if (!d) throw new HttpError(404, `Нет плана ${id}`);
     return d;
   };
+  /** Сообщения сессии воркера: канал «воркер — сервер — сайт» и итоги попыток — lib/dev-session.mjs */
+  const sessions = openSessionChannel(db, { getTask });
   const checkRev = (row, baseRev, what) => {
     if (!Number.isInteger(baseRev)) throw bad('baseRev — rev из последнего чтения');
     if (row.rev !== baseRev)
@@ -575,11 +578,11 @@ export function openDev(
     const logged = logRoute(method, parts, params, body);
     if (logged) return logged;
 
-    /** Снимок воркера: публикует он сам своим ключом (вход сайта писать не может), читают все /dev-читатели */
+    /** Снимок воркера: публикует он сам ключом admin/worker (вход сайта и ключ игрока писать не могут), читают все */
     if (res === 'worker' && !id) {
       if (method === 'PUT') {
-        if (who.via !== 'key')
-          throw new HttpError(403, 'Снимок публикует воркер ключом сервера сборки, не входом сайта');
+        if (!isWorkerKey(who))
+          throw new HttpError(403, 'Снимок публикует воркер ключом администратора или исполнителя (admin/worker)');
         return [200, { worker: workerSnapshot.put(b, who) }];
       }
       if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
@@ -720,5 +723,5 @@ export function openDev(
     throw new HttpError(404, 'Нет такого адреса');
   }
 
-  return { route, files, getTask, close: () => db.close() };
+  return { route, files, sessions, getTask, close: () => db.close() };
 }
