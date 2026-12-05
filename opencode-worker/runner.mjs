@@ -8,6 +8,9 @@ import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
+import { startOpenCodeSession } from './opencode-session.mjs';
+import { compactEvents } from './opencode-events.mjs';
+let nativeSession;
 import { verifyRecovery, confirmSession } from './recovery.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
@@ -69,7 +72,13 @@ function saveProgress(force = false) {
   progress.updatedAt = Date.now();
   if (!force && Date.now() - progressAt < 1000) return;
   progressAt = Date.now();
-  const out = { ...progress, lastText: progress.lastText.slice(-2000), lastTools: progress.lastTools.slice(-12) };
+  const out = {
+    ...progress,
+    lastText: redact(progress.lastText).slice(-2000),
+    lastTools: progress.lastTools
+      .slice(-12)
+      .map((tool) => ({ ...tool, name: redact(tool.name), ...(tool.title ? { title: redact(tool.title) } : {}) })),
+  };
   try {
     fs.writeFileSync(progressFile + '.tmp', JSON.stringify(out), { mode: 0o600 });
     fs.renameSync(progressFile + '.tmp', progressFile);
@@ -110,8 +119,17 @@ function finishProgress(state, error = null) {
 }
 function redact(text) {
   for (const secret of [...proxySecrets].sort((a, b) => b.length - a.length))
-    if (secret) text = text.replaceAll(secret, '[скрыто]');
-  for (const secret of secrets) if (secret.length >= 8) text = text.replaceAll(secret, '[скрыто]');
+    if (secret) {
+      if (secret.length >= 4) text = text.replaceAll(secret, '[скрыто]');
+      else {
+        const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        text = text.replace(new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'g'), '[скрыто]');
+      }
+    }
+  for (const secret of secrets)
+    if (secret.length >= 8) {
+      text = text.replaceAll(secret, '[скрыто]').replaceAll(JSON.stringify(secret).slice(1, -1), '[скрыто]');
+    }
   return text.replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+/g, '[скрыто]');
 }
 function log(text) {
@@ -128,18 +146,36 @@ const sessionFile = path.join(attempt.dir, 'session.jsonl');
 const SESSION_MAX = 4 * 1024 * 1024;
 let sessionBytes = 0;
 let sessionDropped = 0;
+let sessionHeartbeatAt = 0;
 function sessionLine(event) {
   try {
+    if (Date.now() - sessionHeartbeatAt >= 1000) {
+      sessionHeartbeatAt = Date.now();
+      fs.writeFileSync(path.join(attempt.dir, 'heartbeat'), String(sessionHeartbeatAt), { mode: 0o600 });
+    }
     const line = JSON.stringify(event);
     sessionBytes += Buffer.byteLength(line) + 1;
     fs.appendFileSync(sessionFile, line + '\n', { mode: 0o600 });
     // Файл вырос больше лимита — остаётся вторая половина строк, маркер в начале считает потерянное
     if (sessionBytes <= SESSION_MAX) return;
-    const lines = fs.readFileSync(sessionFile, 'utf8').split('\n').filter(Boolean);
-    const kept = lines.slice(Math.ceil(lines.length / 2));
-    sessionDropped += lines.length - kept.length - (lines[0].startsWith('{"k":"cut"') ? 1 : 0);
+    const previous = fs
+      .readFileSync(sessionFile, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const events = compactEvents(previous.filter((event) => event.k !== 'cut'));
+    const kept = [];
+    let bytes = 0;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const value = JSON.stringify(events[i]);
+      const size = Buffer.byteLength(value) + 1;
+      if (bytes + size > SESSION_MAX / 2) break;
+      kept.unshift(value);
+      bytes += size;
+    }
+    sessionDropped += events.length - kept.length;
     const marker = JSON.stringify({ k: 'cut', t: Date.now(), dropped: sessionDropped });
-    sessionBytes = kept.reduce((sum, l) => sum + Buffer.byteLength(l) + 1, Buffer.byteLength(marker) + 1);
+    sessionBytes = bytes + Buffer.byteLength(marker) + 1;
     fs.writeFileSync(sessionFile + '.tmp', [marker, ...kept].join('\n') + '\n', { mode: 0o600 });
     fs.renameSync(sessionFile + '.tmp', sessionFile);
   } catch {
@@ -356,6 +392,37 @@ ${JSON.stringify(detail, null, 2)}
 `;
   const promptFile = path.join(attempt.dir, 'prompt.txt');
   fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
+  nativeSession = await startOpenCodeSession({
+    command: config.opencode,
+    cwd: attempt.worktree,
+    env,
+    title: `Dev #${task.devId} / ${task.id}`,
+    sessionId: attempt.recovery?.sessionId,
+    identity: {
+      agent: config.modelTier ? 'ocw-advisor' : undefined,
+      model: config.model,
+      tierNotice: config.modelDelegation?.[config.modelTier]?.detail,
+    },
+    delegation: config.modelDelegation ?? {},
+    emit: (event) => {
+      if (event.k === 'tool' && ['running', 'completed', 'error'].includes(event.status)) toolUsed = true;
+      if (event.k === 'text') {
+        progress.lastText = event.text ?? '';
+        saveProgress();
+      }
+      sessionLine(event);
+    },
+    redact,
+    secrets: () => [...proxySecrets, ...secrets],
+    diagnostic: (message) => log(`${message}\n`),
+  });
+  sessionId = nativeSession.sessionId;
+  progress.sessionId = sessionId;
+  saveProgress(true);
+  secrets.push(
+    nativeSession.env.OPENCODE_PASSWORD,
+    Buffer.from(`opencode:${nativeSession.env.OPENCODE_PASSWORD}`).toString('base64'),
+  );
   fs.writeFileSync(path.join(attempt.dir, 'agent-started'), String(Date.now()), { mode: 0o600 });
   agentStarted = true;
   progress.state = 'running';
@@ -370,11 +437,13 @@ ${JSON.stringify(detail, null, 2)}
     config.opencode,
     [
       'run',
-      '--standalone',
+      '--server',
+      nativeSession.url,
       '--auto',
       '--format',
       'json',
-      ...(attempt.recovery ? ['--session', attempt.recovery.sessionId] : []),
+      '--session',
+      sessionId,
       '--model',
       config.model,
       ...(config.modelTier ? ['--agent', 'ocw-advisor'] : []),
@@ -384,12 +453,12 @@ ${JSON.stringify(detail, null, 2)}
       promptFile,
       'Выполни задачу и инструкции из приложенного файла.',
     ],
-    { cwd: attempt.worktree, env, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd: attempt.worktree, env: nativeSession.env, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   const consume = (stream, structured) => {
     const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
     lines.on('line', (line) => {
-      log(line.slice(0, 1048576) + '\n');
+      log(redact(line).slice(0, 1048576) + '\n');
       if (!structured) return;
       try {
         const event = JSON.parse(line);
@@ -409,20 +478,7 @@ ${JSON.stringify(detail, null, 2)}
         if (event.type === 'text' || event.part?.type === 'text')
           lastText += (event.part?.text ?? event.text ?? '') + '\n';
         lastText = lastText.slice(-60000);
-        // Транскрипт попытки для сайта: текст ассистента и вызовы инструментов (OpenCode присылает их готовыми)
-        const at = Number.isFinite(event.timestamp) ? event.timestamp : Date.now();
-        if (event.type === 'text' && typeof event.part?.text === 'string')
-          sessionLine({ k: 'text', t: at, text: redact(event.part.text).slice(0, 16384) });
-        else if (event.part?.type === 'tool' && event.part.tool)
-          sessionLine({
-            k: 'tool',
-            t: at,
-            name: String(event.part.tool).slice(0, 60),
-            title: toolTitle(event.part),
-            status: String(event.part.state?.status ?? '').slice(0, 20),
-          });
-        else if (event.type === 'error' || event.part?.type === 'error')
-          sessionLine({ k: 'error', t: at, text: redact(JSON.stringify(event.error ?? event)).slice(0, 4000) });
+        // stdout CLI нужен прогрессу/retry; снимки транскрипта идут из нативного канала без дублей.
         // Прогресс попытки для снимка воркера
         const p = event.part ?? event;
         if (progress.sessionId !== sessionId) {
@@ -490,6 +546,16 @@ ${JSON.stringify(detail, null, 2)}
     child.on('close', (code, signal) => resolve({ code, signal }));
   });
   await Promise.all(outputs);
+  try {
+    await nativeSession.finish();
+  } catch {
+    sessionLine({
+      k: 'error',
+      t: Date.now(),
+      text: 'Не удалось дочитать поток OpenCode; доступен сырой журнал попытки.',
+    });
+  }
+  await nativeSession.stop();
   if (exit.code !== 0 || errorEvent) {
     const failure = errorInfo?.failure ?? {
       operation: 'model',
@@ -539,7 +605,8 @@ function message0(value) {
     return String(value).slice(0, 300);
   }
 }
-main().catch((e) => {
+main().catch(async (e) => {
+  await nativeSession?.stop();
   const message = redact(e.message);
   const failure = e.network ?? errorInfo?.failure ?? null;
   log(`\nОшибка: ${message}\n`);

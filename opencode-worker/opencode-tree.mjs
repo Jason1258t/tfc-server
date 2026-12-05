@@ -1,0 +1,109 @@
+/** Только подтверждённое дерево ведущей сессии: у каждого исполнителя свой durable cursor. */
+import { SessionProjection } from './opencode-events.mjs';
+
+export class OpenCodeTree {
+  constructor({ sessionId, request, readLog, ...options }) {
+    this.root = sessionId;
+    this.request = request;
+    this.readLog = readLog;
+    this.projection = new SessionProjection({ sessionId, ...options });
+    this.cursors = new Map([[sessionId, 0]]);
+    this.pending = new Map();
+    this.ctrl = new AbortController();
+    this.closed = false;
+    this.boundary = 0;
+    this.seedable = new Set();
+  }
+
+  register(info) {
+    if (!this.projection.registerSession(info)) return false;
+    if (!this.cursors.has(info.id)) this.cursors.set(info.id, 0);
+    return true;
+  }
+
+  /** Ссылка из subagent metadata — подсказка; право на дочернюю сессию подтверждает API parentID. */
+  ensureOwned(id, depth = 0) {
+    if (this.closed || typeof id !== 'string' || !id.startsWith('ses') || depth > 8) return Promise.resolve(false);
+    if (this.projection.sessions.has(id)) return Promise.resolve(true);
+    if (this.pending.has(id)) return this.pending.get(id);
+    const result = (async () => {
+      try {
+        const { data } = await this.request(`/api/session/${encodeURIComponent(id)}`, { signal: this.ctrl.signal });
+        if (data?.id !== id || !data.parentID || data.parentID === id) return false;
+        if (!(await this.ensureOwned(data.parentID, depth + 1))) return false;
+        return this.register(data);
+      } catch {
+        return false;
+      } finally {
+        this.pending.delete(id);
+      }
+    })();
+    this.pending.set(id, result);
+    return result;
+  }
+
+  accept(event) {
+    if (this.closed) return;
+    const d = event?.data;
+    if (!d) return;
+    if (event.type === 'session.created' && this.register({ ...d, id: d.sessionID })) this.seedable.add(d.sessionID);
+    if (!this.projection.sessions.has(d.sessionID)) return;
+    const seq = event?.durable?.seq;
+    // До первого обрыва видим самое начало новой работы: этот настоящий seq безопасно пропускает старый журнал.
+    if (this.boundary && this.seedable.has(d.sessionID) && Number.isInteger(seq)) {
+      this.cursors.set(d.sessionID, seq);
+      this.seedable.delete(d.sessionID);
+    }
+    this.projection.accept(event);
+    const child = d.metadata?.sessionID;
+    if (typeof child === 'string' && !this.projection.sessions.has(child)) void this.ensureOwned(child);
+  }
+
+  async discover(signal) {
+    // BFS включает возобновлённых потомков без нового session.created и не доверяет одному имени агента.
+    const visited = new Set();
+    for (const parent of this.cursors.keys()) {
+      if (visited.has(parent)) continue;
+      visited.add(parent);
+      let cursor;
+      do {
+        const params = new URLSearchParams({ parentID: parent, limit: '100' });
+        if (cursor) params.set('cursor', cursor);
+        const page = await this.request(`/api/session?${params}`, { signal });
+        for (const info of page?.data ?? []) if (info.parentID === parent) this.register(info);
+        cursor = page?.cursor?.next;
+      } while (cursor && this.cursors.size < 256);
+    }
+  }
+
+  async replay(apply, signal) {
+    await this.discover(signal);
+    for (const [id, cursor] of this.cursors) {
+      await this.readLog(id, cursor, signal, (event) => {
+        if (event?.data?.sessionID !== id) return;
+        if (apply && (!this.boundary || event.created >= this.boundary)) {
+          if (event.type === 'session.created') this.register({ ...event.data, id });
+          this.projection.accept(event, { replay: true });
+        }
+        const seq = event?.durable?.seq;
+        if (Number.isInteger(seq)) this.cursors.set(id, Math.max(this.cursors.get(id) ?? 0, seq));
+      });
+    }
+    this.flush();
+  }
+
+  liveLost() {
+    this.seedable.clear();
+  }
+
+  activity(status) {
+    this.projection.activity(status);
+  }
+  flush() {
+    this.projection.flush();
+  }
+  close() {
+    this.closed = true;
+    this.ctrl.abort();
+  }
+}

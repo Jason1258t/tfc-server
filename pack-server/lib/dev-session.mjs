@@ -26,16 +26,16 @@ const SCHEMA = `create table if not exists worker_sessions (
 
 const LIMITS = {
   /** тело POST воркера: пачка живого транскрипта, итог или ответ с журналом (экранирование JSON удваивает) */
-  body: 1024 * 1024,
+  body: 2 * 1024 * 1024,
   /** итоговый транскрипт (воркер режет сам, сервер — на всякий случай) */
-  final: 200 * 1024,
+  final: 1024 * 1024,
   /** ответ «отдай лог»: текст — как API воркера (256 КиБ) */
   log: 256 * 1024,
-  eventText: 16 * 1024,
+  eventText: 64 * 1024,
   eventTitle: 300,
   /** живой хвост на задачу: кольцо последних событий */
   tailEvents: 400,
-  tailBytes: 128 * 1024,
+  tailBytes: 512 * 1024,
   watchersPerTask: 8,
   siteStreams: 64,
   /** медленный клиент: столько можно накопить в его сокете, дальше он отключается и переподключается сам */
@@ -46,7 +46,7 @@ const LIMITS = {
   graceMs: 90_000,
   sessionsPerTask: 50,
 };
-const OUTCOMES = new Set(['completed', 'failed', 'cancelled']);
+const OUTCOMES = new Set(['completed', 'failed', 'cancelled', 'timeout', 'idle', 'memory', 'start-failure']);
 const HEADERS = {
   'Content-Type': 'text/event-stream; charset=utf-8',
   'Cache-Control': 'no-store',
@@ -63,27 +63,89 @@ const mask = (text) => text.replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+/g, '[с
 function cleanEvent(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out = { k: raw.k, t: Number.isFinite(raw.t) ? Math.round(raw.t) : null };
-  if (raw.k === 'text' || raw.k === 'error') {
-    const text = str(raw.text, LIMITS.eventText);
-    if (text === undefined) return null;
-    out.text = mask(text);
+  const text = (value, limit) => {
+    if (typeof value !== 'string') return undefined;
+    const masked = mask(value);
+    if (Buffer.byteLength(masked) <= limit) return masked;
+    out.truncated = true;
+    return Buffer.from(masked)
+      .subarray(0, limit)
+      .toString('utf8')
+      .replace(/\uFFFD$/, '');
+  };
+  if (raw.v === 2 && typeof raw.id === 'string') {
+    out.v = 2;
+    out.id = str(raw.id, 240);
+    out.status = str(raw.status, 24);
+    if (raw.truncated) out.truncated = true;
+  }
+  if (raw.v === 2)
+    for (const [field, limit] of [
+      ['sessionID', 128],
+      ['parentID', 128],
+      ['agent', 120],
+      ['model', 240],
+      ['tierNotice', 1200],
+    ]) {
+      const value = text(raw[field], limit);
+      if (value !== undefined) out[field] = value;
+    }
+  if (['text', 'reasoning', 'error'].includes(raw.k)) {
+    out.text = text(raw.text, LIMITS.eventText);
+    if (out.text === undefined) return null;
   } else if (raw.k === 'tool') {
-    out.name = str(raw.name, 60) ?? '?';
-    out.title = mask(str(raw.title, LIMITS.eventTitle) ?? '');
-    out.status = str(raw.status, 20) ?? '';
+    out.name = mask(str(raw.name, 60) ?? '?');
+    out.title = text(raw.title, LIMITS.eventTitle) ?? '';
+    out.status = str(raw.status, 24) ?? '';
+    for (const [field, limit] of [
+      ['input', 32768],
+      ['output', 98304],
+      ['error', 8192],
+    ]) {
+      const value = text(raw[field], limit);
+      if (value !== undefined) out[field] = value;
+    }
+  } else if (raw.k === 'activity') {
+    if (
+      raw.v !== 2 ||
+      !['starting', 'generating', 'reasoning', 'tool', 'idle', 'reconnecting', 'error'].includes(raw.status)
+    )
+      return null;
+  } else if (raw.k === 'session') {
+    if (raw.v !== 2) return null;
+    out.title = text(raw.title, 300) ?? 'Сессия OpenCode';
+  } else if (raw.k === 'step') {
+    out.title = text(raw.title, 300) ?? '';
+    if (Number.isFinite(raw.tokens) && raw.tokens >= 0) out.tokens = raw.tokens;
   } else if (raw.k === 'end') out.outcome = str(raw.outcome, 20) ?? '';
   else return null;
   return out;
 }
-const size = (e) => JSON.stringify(e).length + 1;
+const size = (e) => Buffer.byteLength(JSON.stringify(e)) + 1;
+
+/** v2 передаёт полные снимки блока; старые события без id остаются отдельными строками. */
+function compact(events) {
+  const result = [];
+  const positions = new Map();
+  for (const event of events) {
+    const key = event.v === 2 ? event.id : undefined;
+    if (key && positions.has(key)) result[positions.get(key)] = event;
+    else {
+      if (key) positions.set(key, result.length);
+      result.push(event);
+    }
+  }
+  return result.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
+}
 
 /** Хвост транскрипта в пределах размера: первые строки уходят, сколько их было — в truncated */
 function tail(lines, maxBytes) {
   let bytes = 0;
   let start = lines.length;
   for (let i = lines.length - 1; i >= 0; i--) {
-    bytes += Buffer.byteLength(lines[i]) + 1;
-    if (bytes > maxBytes && i < lines.length - 1) break;
+    const next = Buffer.byteLength(lines[i]) + 1;
+    if (bytes + next > maxBytes) break;
+    bytes += next;
     start = i;
   }
   return { lines: lines.slice(start), bytes, truncated: start };
@@ -91,6 +153,44 @@ function tail(lines, maxBytes) {
 
 const view = (r) => ({ id: r.id, kind: r.kind, devId: r.devId, expiresAt: r.expiresAt });
 const liveView = (e) => ({ attempt: e.attempt, gen: e.gen, cut: e.cut, events: e.events });
+/** Уже открытая старая вкладка получает обычные строки и полный snapshot вместо дельт v2. */
+function legacyEvents(events) {
+  return events.flatMap((e) => {
+    if (e.k === 'activity' || e.k === 'step') return [];
+    if (e.k === 'session')
+      return [
+        {
+          k: 'text',
+          t: e.t,
+          text: [e.parentID ? 'Исполнитель' : 'Ведущий', e.agent, e.model, e.title, e.tierNotice]
+            .filter(Boolean)
+            .join(' · '),
+        },
+      ];
+    if (e.k === 'reasoning') return [{ k: 'text', t: e.t, text: `Рассуждения: ${e.text ?? ''}` }];
+    if (e.k === 'tool')
+      return [
+        { k: 'tool', t: e.t, name: e.name, title: e.title, status: e.status },
+        ...[
+          ['input', 'Вход'],
+          ['output', 'Вывод'],
+          ['error', 'Ошибка'],
+        ].flatMap(([field, label]) =>
+          e[field]
+            ? [{ k: field === 'error' ? 'error' : 'text', t: e.t, text: `${label} ${e.name}:\n${e[field]}` }]
+            : [],
+        ),
+      ];
+    return [
+      {
+        k: e.k,
+        t: e.t,
+        ...(e.text !== undefined ? { text: e.text } : {}),
+        ...(e.outcome !== undefined ? { outcome: e.outcome } : {}),
+      },
+    ];
+  });
+}
 const sessionView = (r) => ({
   attempt: r.attempt,
   number: r.number,
@@ -125,6 +225,7 @@ export function openSessionChannel(db, { getTask }) {
   /** Соединения воркера (обычно одно) и зрителей сайта: задача → ответы SSE */
   const workers = new Set();
   const watchers = new Map();
+  const formats = new WeakMap();
   /** Задачи, на которые воркеру сказано «смотрят» */
   const watched = new Set();
   /** Живой хвост: задача → { attempt, gen, events, bytes, cut, until }; gen растёт, когда хвост начат заново */
@@ -143,7 +244,17 @@ export function openSessionChannel(db, { getTask }) {
     for (const res of workers) send(res, event, data);
   };
   const tellWatchers = (devId, event, data) => {
-    for (const res of watchers.get(devId) ?? []) send(res, event, data);
+    for (const res of watchers.get(devId) ?? []) {
+      if (['live', 'connection'].includes(event) && !formats.get(res)) {
+        const entry = live.get(devId);
+        send(res, 'snapshot', {
+          devId,
+          online: workers.size > 0,
+          live: entry?.attempt ? { ...liveView(entry), events: legacyEvents(entry.events) } : null,
+          request: byTask.has(devId) ? view(byTask.get(devId)) : null,
+        });
+      } else send(res, event, data);
+    }
   };
 
   /** Подписку задачи приводим к тому, смотрят ли её, и говорим воркеру */
@@ -178,8 +289,13 @@ export function openSessionChannel(db, { getTask }) {
   function workerStream(res) {
     res.writeHead(200, HEADERS);
     send(res, 'hello', { watch: [...watched], requests: [...requests.values()].map(view) });
+    const wasOnline = workers.size > 0;
     workers.add(res);
-    res.on('close', () => workers.delete(res));
+    if (!wasOnline) for (const devId of watchers.keys()) tellWatchers(devId, 'connection', { online: true });
+    res.on('close', () => {
+      workers.delete(res);
+      if (workers.size === 0) for (const devId of watchers.keys()) tellWatchers(devId, 'connection', { online: false });
+    });
   }
 
   /** Итог попытки от воркера: транскрипт (хвост) — завершённые сессии читаются без воркера */
@@ -191,7 +307,7 @@ export function openSessionChannel(db, { getTask }) {
     if (!OUTCOMES.has(b.outcome)) throw bad(`outcome — одно из: ${[...OUTCOMES].join(', ')}`);
     getTask(devId);
     const finishedAt = Number.isFinite(b.finishedAt) ? Math.round(b.finishedAt) : Date.now();
-    const events = (Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean);
+    const events = compact((Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean));
     const cut = tail(
       events.map((e) => JSON.stringify(e)),
       LIMITS.final,
@@ -220,24 +336,30 @@ export function openSessionChannel(db, { getTask }) {
     if (!devId || !attempt) throw bad('Нужны devId и attempt — задача и номер попытки');
     const entry = live.get(devId);
     if (!entry) return { ok: true };
-    const events = (Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean);
+    const events = compact((Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean));
     const reset = b.reset === true || entry.attempt !== attempt;
     if (reset) {
       entry.events = [];
       entry.gen++;
       entry.attempt = attempt;
       entry.bytes = 0;
-      entry.cut = 0;
+      entry.cut = Number.isSafeInteger(b.dropped) && b.dropped >= 0 ? b.dropped : 0;
     }
     for (const e of events) {
-      entry.events.push(e);
+      const at = e.v === 2 && e.id ? entry.events.findIndex((old) => old.v === 2 && old.id === e.id) : -1;
+      if (at >= 0) {
+        entry.bytes -= size(entry.events[at]);
+        entry.events[at] = e;
+      } else entry.events.push(e);
       entry.bytes += size(e);
+      entry.events.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
       // Кольцо: старейшие уходят, зритель узнаёт, сколько их было до него
       while (entry.events.length > LIMITS.tailEvents || entry.bytes > LIMITS.tailBytes) {
         entry.bytes -= size(entry.events.shift());
         entry.cut++;
       }
     }
+    entry.events.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
     if (events.length) tellWatchers(devId, 'live', { devId, attempt, gen: entry.gen, reset, cut: entry.cut, events });
     return { ok: true };
   }
@@ -286,7 +408,8 @@ export function openSessionChannel(db, { getTask }) {
   }
 
   /** GET /dev/session?task=… — трансляция задачи сайту */
-  function siteStream(res, devId) {
+  function siteStream(res, devId, v2) {
+    formats.set(res, v2);
     getTask(devId);
     if ([...watchers.values()].reduce((sum, set) => sum + set.size, 0) >= LIMITS.siteStreams)
       throw new HttpError(429, 'Слишком много открытых трансляций — закройте лишние карточки и попробуйте снова');
@@ -298,7 +421,7 @@ export function openSessionChannel(db, { getTask }) {
     send(res, 'snapshot', {
       devId,
       online: workers.size > 0,
-      live: entry?.attempt ? liveView(entry) : null,
+      live: entry?.attempt ? { ...liveView(entry), events: v2 ? entry.events : legacyEvents(entry.events) } : null,
       request: byTask.has(devId) ? view(byTask.get(devId)) : null,
     });
     set.add(res);
@@ -337,7 +460,7 @@ export function openSessionChannel(db, { getTask }) {
     if (name === 'session' && !id && req.method === 'GET') {
       const task = int(Number(params.get('task')));
       if (!task) throw bad('Нужен task — номер задачи');
-      return (siteStream(res, task), true);
+      return (siteStream(res, task, params.get('v') === '2'), true);
     }
     if (name === 'sessions' && id && req.method === 'GET') {
       getTask(Number(id));
@@ -345,7 +468,15 @@ export function openSessionChannel(db, { getTask }) {
       const r = q.get.get(Number(id), sub);
       if (!r) throw new HttpError(404, 'Нет такой сессии');
       return (
-        json(res, { session: { ...sessionView(r), events: r.data.split('\n').map((l) => JSON.parse(l)) } }),
+        json(res, {
+          session: {
+            ...sessionView(r),
+            events:
+              params.get('v') === '2'
+                ? r.data.split('\n').map((l) => JSON.parse(l))
+                : legacyEvents(r.data.split('\n').map((l) => JSON.parse(l))),
+          },
+        }),
         true
       );
     }

@@ -45,6 +45,13 @@ export async function confirmSession(config, recovery, env = process.env) {
 export async function recoverAttempt(project, attempt, config) {
   if (!attempt) throw new Error('Нет предыдущей попытки для продолжения');
   let sessionId = attempt.recovery?.sessionId;
+  try {
+    const progress = JSON.parse(fs.readFileSync(path.join(attempt.dir, 'progress.json'), 'utf8'));
+    if (typeof progress.sessionId === 'string' && /^ses_[A-Za-z0-9]+$/.test(progress.sessionId))
+      sessionId = progress.sessionId;
+  } catch {
+    /* Старые попытки могли не сохранить progress.json. */
+  }
   if (fs.existsSync(path.join(attempt.dir, 'output.log'))) {
     const lines = readline.createInterface({
       input: fs.createReadStream(path.join(attempt.dir, 'output.log')),

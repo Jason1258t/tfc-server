@@ -6,17 +6,18 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { compactEvents } from './opencode-events.mjs';
 
 /** Новый зритель получает столько последних событий попытки (в последних 512 КиБ файла) */
 const TAIL_EVENTS = 300;
 const BATCH_EVENTS = 200;
 /** …и до стольких байт: сервер ограничивает тело запроса */
-const BATCH_BYTES = 128 * 1024;
+const BATCH_BYTES = 256 * 1024;
 /** Итоговый транскрипт попытки на сервере сборки: завершённые сессии читаются без воркера */
-const FINAL_BYTES = 200 * 1024;
+const FINAL_BYTES = 1024 * 1024;
 const TICK_MS = 1000;
 const CHUNK = 256 * 1024;
-const EVENT_KINDS = new Set(['text', 'tool', 'error']);
+const EVENT_KINDS = new Set(['text', 'reasoning', 'tool', 'activity', 'session', 'step', 'error']);
 const key = (queueId, number) => `${queueId}#${number}`;
 /** Секреты убирает runner (redact по списку) — здесь только явные виды ключей: подстраховка от старого runner */
 const mask = (text) => String(text).replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+/g, '[скрыто]');
@@ -25,7 +26,8 @@ const mask = (text) => String(text).replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+
 function clean(event) {
   const out = { ...event };
   if (typeof out.text === 'string') out.text = mask(out.text);
-  if (typeof out.title === 'string') out.title = mask(out.title);
+  for (const field of ['title', 'name', 'input', 'output', 'error', 'agent', 'model', 'tierNotice'])
+    if (typeof out[field] === 'string') out[field] = mask(out[field]);
   return out;
 }
 
@@ -48,24 +50,35 @@ function tailOf(file) {
   try {
     fd = fs.openSync(file, 'r');
   } catch {
-    return { lines: [], pos: 0, carry: '' };
+    return { lines: [], pos: 0, carry: '', dropped: 0 };
   }
   try {
-    const size = fs.fstatSync(fd).size;
-    const from = Math.max(0, size - 2 * CHUNK);
+    const stat = fs.fstatSync(fd);
+    const size = stat.size;
+    const from = Math.max(0, size - 4 * 1024 * 1024);
     const buf = Buffer.alloc(size - from);
     fs.readSync(fd, buf, 0, buf.length, from);
     const lines = linesOf(buf, from);
     const whole = lines.slice(0, -1);
     const last = whole.at(-1);
+    let dropped = 0;
+    const values = [];
+    for (const { line } of whole.slice(from > 0 ? 1 : 0)) {
+      try {
+        const event = JSON.parse(line);
+        if (event.k === 'cut') dropped += Number(event.dropped) || 0;
+        else values.push(event);
+      } catch {
+        /* Незаконченная строка после аварии. */
+      }
+    }
+    const compact = compactEvents(values);
     return {
-      // Первая строка обрезана, если читать начали с середины файла
-      lines: whole
-        .slice(from > 0 ? 1 : 0)
-        .slice(-TAIL_EVENTS)
-        .map((l) => l.line),
+      lines: compact.slice(-TAIL_EVENTS).map((event) => JSON.stringify(event)),
+      dropped: dropped + Math.max(0, compact.length - TAIL_EVENTS),
       pos: last ? last.offset + Buffer.byteLength(last.line) + 1 : from,
-      carry: lines.at(-1).line,
+      carry: '',
+      identity: `${stat.dev}:${stat.ino}`,
     };
   } finally {
     fs.closeSync(fd);
@@ -205,7 +218,12 @@ export class SessionChannel {
       return; // недописанная строка после сбоя
     }
     if (event.k === 'cut') tail.dropped += Number(event.dropped) || 0;
-    else if (EVENT_KINDS.has(event.k)) tail.queue.push(clean(event));
+    else if (EVENT_KINDS.has(event.k)) {
+      const value = clean(event);
+      const at = value.v === 2 && value.id ? tail.queue.findIndex((e) => e.v === 2 && e.id === value.id) : -1;
+      if (at >= 0) tail.queue[at] = value;
+      else tail.queue.push(value);
+    }
     // Сервер давно не принимает: чтобы не копить, оставляем столько, сколько держит сам сервер
     if (tail.queue.length > 2 * TAIL_EVENTS) {
       tail.queue.splice(0, tail.queue.length - TAIL_EVENTS);
@@ -218,10 +236,11 @@ export class SessionChannel {
     const back = tailOf(tail.file);
     Object.assign(tail, {
       queue: [],
-      dropped: 0,
+      dropped: back.dropped,
       reset: true,
       carry: back.carry,
       pos: back.pos,
+      identity: back.identity,
       decoder: new TextDecoder(),
     });
     for (const line of back.lines) this.push(tail, line);
@@ -236,7 +255,9 @@ export class SessionChannel {
       return true;
     }
     try {
-      const size = fs.fstatSync(fd).size;
+      const stat = fs.fstatSync(fd);
+      if (tail.identity !== `${stat.dev}:${stat.ino}`) return false;
+      const size = stat.size;
       if (size < tail.pos) return false;
       const buf = Buffer.alloc(Math.min(size - tail.pos, CHUNK));
       if (!buf.length) return true;
@@ -244,7 +265,7 @@ export class SessionChannel {
       const lines = (tail.carry + tail.decoder.decode(buf.subarray(0, n), { stream: true })).split('\n');
       tail.carry = lines.pop();
       // Недописанная строка остаётся в carry: её дочитаем, когда она закроется
-      tail.pos += n - Buffer.byteLength(tail.carry);
+      tail.pos += n;
       for (const line of lines) this.push(tail, line);
       return true;
     } finally {
@@ -271,6 +292,14 @@ export class SessionChannel {
       this.tails.set(devId, tail);
       this.restart(tail);
     } else if (!this.collect(tail)) this.restart(tail);
+    // Перед концом дочитываем все накопленные чанки: большой последний вывод не теряется между тактами.
+    if (attempt.outcome) {
+      while (fs.existsSync(tail.file) && fs.statSync(tail.file).size > tail.pos) {
+        const before = tail.pos;
+        if (!this.collect(tail)) this.restart(tail);
+        if (tail.pos === before) break;
+      }
+    }
     // Попытка закончилась (любой исход): зрителям уходит конец транскрипта
     if (attempt.outcome && !tail.endSent) {
       tail.queue.push({ k: 'end', t: attempt.finishedAt ?? Date.now(), outcome: attempt.outcome });
@@ -289,6 +318,7 @@ export class SessionChannel {
         devId,
         attempt: tail.number,
         reset: tail.reset,
+        dropped: tail.dropped,
         events,
       });
       tail.queue.splice(0, events.length);
@@ -330,21 +360,32 @@ export class SessionChannel {
       }
       const file = attempt.dir && path.join(attempt.dir, 'session.jsonl');
       if (!file || !fs.existsSync(file)) {
-        this.mark(task, item.number, 'none');
+        await this.tracker.request('POST', 'worker/session', {
+          final: true,
+          devId: task.devId,
+          number: item.number,
+          queueId: task.id,
+          startedAt: attempt.startedAt,
+          finishedAt: attempt.finishedAt,
+          outcome: attempt.outcome,
+          events: [{ k: 'end', t: attempt.finishedAt ?? Date.now(), outcome: attempt.outcome }],
+        });
+        this.mark(task, item.number, 'done');
         this.finals.delete(k);
         continue;
       }
       let dropped = 0;
-      const events = [];
+      const updates = [];
       for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
         try {
           const event = JSON.parse(line);
           if (event.k === 'cut') dropped += Number(event.dropped) || 0;
-          else if (EVENT_KINDS.has(event.k)) events.push(clean(event));
+          else if (EVENT_KINDS.has(event.k)) updates.push(clean(event));
         } catch {
           /* пустая или недописанная строка */
         }
       }
+      const events = compactEvents(updates);
       events.push({ k: 'end', t: attempt.finishedAt ?? Date.now(), outcome: attempt.outcome });
       const sizes = events.map((e) => Buffer.byteLength(JSON.stringify(e)) + 1);
       let start = events.length - 1;
