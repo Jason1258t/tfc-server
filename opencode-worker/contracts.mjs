@@ -648,12 +648,14 @@ try {
     const tracker = makeFakeTracker();
     const cl = makeWorker(path.join(temp, 'closure'), { repo, tracker });
     tracker.seed(10, 'todo', 'OpenCode');
+    tracker.tasks.get(10).checklist = [{ done: false }, { done: false }, { done: true }];
     const task = cl.worker.store.add('tfc-plans', 'Dev-задача #10 «Не закрыта» — dev_get id=10');
     await cl.worker.launch(cl.worker.store.get(task.id));
     const attempt = await finishAttempt(cl.worker, task.id, { ok: true, commits: [], result: 'готово' });
     const done = cl.worker.store.get(task.id);
     assert.equal(done.status, 'completed');
     assert.match(done.notice ?? '', /не закрыта агентом/, 'владельцу уходит заметка о незакрытой задаче');
+    assert.match(done.notice ?? '', /чек-листа: 1 из 3/, 'в заметке виден счётчик пунктов чек-листа');
     tracker.calls.length = 0;
     await cl.worker.flushTracker();
     assert.ok(
