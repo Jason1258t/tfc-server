@@ -377,6 +377,7 @@ ${JSON.stringify(detail, null, 2)}
       ...(attempt.recovery ? ['--session', attempt.recovery.sessionId] : []),
       '--model',
       config.model,
+      ...(config.modelTier ? ['--agent', 'ocw-advisor'] : []),
       '--title',
       `Dev #${task.devId} / ${task.id}`,
       '--file',
@@ -436,6 +437,19 @@ ${JSON.stringify(detail, null, 2)}
         }
         const tool = p.type === 'tool' || event.type === 'tool-use' ? toolEvent(event) : null;
         if (tool) {
+          if (config.modelTier && tool.name === 'subagent') {
+            const agent = p.state?.input?.agent;
+            const tier = /^ocw-tier-([sabc])$/.exec(agent ?? '')?.[1]?.toUpperCase();
+            const selection = config.modelDelegation?.[tier];
+            appendJournal(attempt.dir, {
+              stage: 'model',
+              event: 'delegation',
+              status: p.state?.status === 'error' ? 'error' : 'info',
+              detail: `${agent ?? 'неизвестный исполнитель'}: ${selection?.detail ?? 'нет назначения'}`,
+              requestedTier: tier ?? null,
+              model: selection?.id ?? null,
+            });
+          }
           progress.toolCalls++;
           progress.lastTools.push(tool);
           saveProgress();

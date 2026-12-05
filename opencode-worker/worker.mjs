@@ -1,3 +1,5 @@
+import { ensureAdvisorAgents } from './advisor.mjs';
+import { selectTierModel } from './model-tiers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -102,7 +104,7 @@ export class Worker {
   status() {
     const tasks = this.store.list();
     return {
-      paused: this.store.paused(),
+      paused: this.store.paused() || Boolean(this.model.waiting),
       resources: this.sample,
       error: this.error,
       running: tasks.find((t) => t.status === 'running') ?? null,
@@ -113,6 +115,10 @@ export class Worker {
   }
   modelState() {
     return {
+      requestedTier: this.config.modelTier || null,
+      selection: this.model.selection ?? null,
+      delegation: this.model.delegation ?? null,
+      waiting: Boolean(this.model.waiting),
       model: this.config.model,
       source: this.config.modelSource,
       checkedAt: this.model.checkedAt || null,
@@ -150,7 +156,7 @@ export class Worker {
       host: os.hostname(),
       model: this.config.model || null,
       modelReady: (await this.providerReady()) || false,
-      paused: this.store.paused(),
+      paused: this.store.paused() || Boolean(this.model.waiting),
       error: this.error,
       resources: {
         mode: this.sample.mode,
@@ -642,8 +648,54 @@ export class Worker {
       // Сообщение сохраняет прежний вид и дополняется адресом, статусом и кодом причины.
       const error = e.message || failureText(e.network ?? { operation: 'catalog', cause: { message: 'неизвестно' } });
       this.model = { ...this.model, checkedAt: now, failed: true, catalogCount: 0, error };
+      if (this.config.modelTier) {
+        this.model.waiting = true;
+        this.model.selection = null;
+        this.model.delegation = null;
+        return { ok: false, error };
+      }
       if (this.config.model) return { ok: true, model: this.config.model, warning: error, unavailable: true };
       return { ok: false, error: `${error}. Укажите model в config.json — выбрать модель без каталога нельзя.` };
+    }
+    if (this.config.modelTier) {
+      const checks = new Map();
+      const check = (model) => {
+        if (!checks.has(model))
+          checks.set(
+            model,
+            controlRequest({
+              url: this.config.modelChatUrl,
+              key,
+              model,
+              timeoutMs: this.config.modelControlTimeoutMs,
+            }),
+          );
+        return checks.get(model);
+      };
+      const delegation = {};
+      for (const requested of ['S', 'A', 'B', 'C']) {
+        delegation[requested] = await selectTierModel({ requested, catalog, check });
+      }
+      const selection = delegation[this.config.modelTier];
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        failed: !selection.id,
+        waiting: !selection.id,
+        catalogCount: catalog.length,
+        candidates: selection.id ? [selection.id] : [],
+        selection,
+        delegation,
+        error: selection.id ? null : `${selection.detail}. ${selection.failures.join('; ')}`,
+      };
+      if (!selection.id) return { ok: false, error: this.model.error };
+      const previous = this.config.model;
+      const model = providerModel(selection.id);
+      ensureOpencodeModel(this.config, model);
+      if (previous !== model) saveModelChoice(this.config, { model });
+      this.model.replaced =
+        previous !== model ? { from: previous, to: model, at: now, reason: selection.detail } : null;
+      return { ok: true, model, changed: previous !== model };
     }
     const decision = resolveModel({
       catalog,
@@ -720,6 +772,12 @@ export class Worker {
     return { ok: true, model, changed: true };
   }
   async launch(task) {
+    if (this.config.modelTier) {
+      for (const selection of Object.values(this.model.delegation)) {
+        if (selection.id) ensureOpencodeModel(this.config, providerModel(selection.id));
+      }
+      ensureAdvisorAgents(this.config, this.model.delegation);
+    }
     const project = this.config.projects[task.project];
     const n = task.attempts.length + 1;
     const short = task.id.replaceAll('-', '');
@@ -755,7 +813,17 @@ export class Worker {
       // Итог задачи во время работы — текущая попытка, а не результат прошлой
       result: { attempt: n, outcome: 'running', reason: null, ok: false, error: null, finishedAt: null },
     });
-    const config = { ...this.config, token: undefined, projects: undefined };
+    if (this.config.modelTier)
+      appendJournal(dir, {
+        stage: 'model',
+        event: 'tier-selection',
+        status: 'info',
+        detail: this.model.selection?.detail ?? this.config.model,
+        selection: this.model.selection,
+        delegation: this.model.delegation,
+        attempt: n,
+      });
+    const config = { ...this.config, modelDelegation: this.model.delegation, token: undefined, projects: undefined };
     fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
     try {
       await this.executor.start(task, attempt, project);
@@ -1233,9 +1301,40 @@ export class Worker {
         if (!model.ok) reason = model.error;
       }
       if (reason) {
+        if (this.config.modelTier && this.model.waiting && this.tracker && next.devId) {
+          const detail = `Пауза выбора моделей тира ${this.config.modelTier}: ${this.model.selection?.detail ?? 'каталог недоступен'}`;
+          if (next.modelNotice !== detail) {
+            try {
+              await this.tracker.note(next.devId, detail);
+              this.store.update(next.id, { modelNotice: detail });
+            } catch (e) {
+              this.error = `Уведомление о паузе не доставлено: ${e.message}`;
+            }
+          }
+        }
         if (next.status !== 'blocked' || next.error !== reason)
           this.store.update(next.id, { status: 'blocked', error: reason });
         return;
+      }
+      if (this.config.modelTier && this.tracker && next.devId) {
+        const detail = [
+          `Ведущий: ${this.model.selection?.detail ?? this.model.error}`,
+          ...Object.entries(this.model.delegation ?? {}).map(
+            ([tier, selection]) => `Исполнитель ${tier}: ${selection.detail}`,
+          ),
+        ].join('; ');
+        if (next.modelNotice !== detail) {
+          try {
+            await this.tracker.note(next.devId, `Выбор модели worker: ${detail}`);
+          } catch (e) {
+            this.store.update(next.id, {
+              status: 'blocked',
+              error: `Уведомление о модели не доставлено: ${e.message}`,
+            });
+            return;
+          }
+          this.store.update(next.id, { modelNotice: detail });
+        }
       }
       await this.launch(next);
     });

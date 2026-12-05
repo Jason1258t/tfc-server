@@ -36,6 +36,7 @@ export function loadConfig(file = defaultConfigPath()) {
     opencode: 'opencode',
     model: '',
     modelSource: 'auto',
+    modelTier: '',
     modelCatalogUrl: catalogUrl,
     modelChatUrl: chatUrl,
     modelCheckMs: 900000,
@@ -96,6 +97,7 @@ export function loadConfig(file = defaultConfigPath()) {
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
   if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');
+  if (config.modelTier && !['S', 'A', 'B', 'C'].includes(config.modelTier)) throw new Error('modelTier: S, A, B или C');
   if (typeof config.model !== 'string') throw new Error('Нужна строка model');
   for (const key of ['modelCatalogUrl', 'modelChatUrl']) {
     const value = config[key];

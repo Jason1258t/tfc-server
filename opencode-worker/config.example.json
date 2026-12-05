@@ -39,5 +39,6 @@
   "pullProject": "tfc-plans",
   "hostContext": "Minecraft Stand уже установлен на этом же test1a под пользователем master. Не меняй его очередь и службы; доступ для живой приёмки отслеживается в #468.",
   "timeoutMs": 43200000,
-  "idleTimeoutMs": 3600000
+  "idleTimeoutMs": 3600000,
+  "modelTier": "S"
 }
