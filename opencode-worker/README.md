@@ -50,6 +50,50 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
 `/home/master/.config/ocw/client.json`; удалённый клиент — свой файл с url/token (0600) или `OCW_URL`/`OCW_TOKEN`.
 Для доступа с компьютера по умолчанию нужен SSH tunnel `ssh -L 8790:127.0.0.1:8790 master@test1a`.
 
+## Обновление
+
+На `test1a` обновление выполняется тем же установщиком из временного клона, закреплённого на нужном коммите.
+Подключиться: `ssh master@test1a`. Нужны sudo и доступ к GitHub/npm. В команде ниже заменить
+`<полный SHA коммита>` на SHA выпуска, уже влитого в `main`:
+
+```bash
+(
+  set -euo pipefail
+  worker_revision='<полный SHA коммита>'
+  worker_source=$(mktemp -d /tmp/ocw-update.XXXXXX)
+  git clone https://github.com/Jason1258t/tfc-plans.git "$worker_source"
+  git -C "$worker_source" checkout --detach "$worker_revision"
+  worker_revision=$(git -C "$worker_source" rev-parse HEAD)
+  sudo bash "$worker_source/server/opencode-worker/install.sh"
+
+  worker_uid=$(id -u ocworker)
+  worker_systemctl() {
+    sudo -u ocworker env XDG_RUNTIME_DIR=/run/user/$worker_uid \
+      DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$worker_uid/bus systemctl --user "$@"
+  }
+  worker_systemctl restart ocw
+  worker_systemctl --no-pager status ocw
+  cat /opt/opencode-worker/REVISION
+  test "$(cat /opt/opencode-worker/REVISION)" = "$worker_revision"
+  ocw status
+  ocw model
+  sudo -u ocworker env XDG_RUNTIME_DIR=/run/user/$worker_uid \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$worker_uid/bus \
+    journalctl --user -u ocw -n 50 --no-pager
+  rm -rf -- "$worker_source"
+)
+```
+
+Повторная установка сохраняет существующие `worker.env` (включая прокси), `config.json`, глобальный конфиг
+OpenCode и ключ NVIDIA в его базе учётных данных. Очередь, логи, рабочие клоны и сетевые drop-in/обёртки
+не удаляются. Установщик перезаписывает код и основной `ocw.service`, перечитывает units, но `enable --now`
+не перезапускает уже работающую службу — поэтому после установки нужен явный `restart ocw` от `ocworker`.
+Исполнение агента находится в отдельном unit: рестарт API не останавливает текущую попытку.
+
+Успешное обновление: `ocw` активен, `/opt/opencode-worker/REVISION` совпадает с выбранным полным SHA,
+`ocw status` и `ocw model` отвечают, в свежем журнале нет ошибок запуска. Если команда завершилась с ошибкой,
+временный клон остаётся в `/tmp/ocw-update.*` для разбора; удалить его после устранения причины.
+
 ## Команды
 
 ```bash
