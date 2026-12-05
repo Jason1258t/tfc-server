@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
+import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
@@ -275,6 +276,8 @@ async function main() {
       throw new Error('Основной clone должен быть чистым и на main');
     await git(project.repo, 'merge', '--ff-only', 'origin/main');
     appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
+    await prepareMain(project.repo, env);
+    appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
   }
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   await dev('POST', `tasks/${task.devId}/start`, {
@@ -308,6 +311,8 @@ async function main() {
       appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools' });
     }
   }
+  const links = await prepareWorkspaces(project.repo, attempt.worktree);
+  if (links) appendJournal(attempt.dir, { stage: 'git', event: 'workspaces', status: 'ok', detail: links });
   const workflowRepo = config.workflowRepo ?? project.repo;
   const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}

@@ -12,6 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
+import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
+import { fileURLToPath } from 'node:url';
 import { Worker } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { detectLoop } from './loop.mjs';
@@ -172,6 +174,77 @@ const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contract
 try {
   const repo = makeRepo(temp);
   const { worker, config, executor } = makeWorker(temp, { repo });
+
+  await step('Зависимости', 'Worktree загружает пакеты своей ветки и восстанавливает ссылки', async () => {
+    const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/worktree-workspaces.mjs');
+    const fixture = path.join(temp, 'workspace-fixture');
+    fs.mkdirSync(path.join(fixture, 'scripts'), { recursive: true });
+    fs.copyFileSync(source, path.join(fixture, 'scripts/worktree-workspaces.mjs'));
+    const wt = path.join(fixture, 'branch');
+    const packages = { core: 'packages/core', scripts: 'scripts', cli: 'cli', 'pack-server': 'server/pack-server' };
+    for (const [name, dir] of Object.entries(packages)) {
+      fs.mkdirSync(path.join(wt, dir), { recursive: true });
+      fs.writeFileSync(
+        path.join(wt, dir, 'package.json'),
+        JSON.stringify({ name: `@tfc/${name}`, exports: './index.mjs' }),
+      );
+      fs.writeFileSync(path.join(wt, dir, 'index.mjs'), `export default ${JSON.stringify(dir)};`);
+    }
+    fs.writeFileSync(
+      path.join(wt, 'check.mjs'),
+      Object.entries(packages)
+        .map(
+          ([name, dir], i) =>
+            `import value${i} from '@tfc/${name}'; if(value${i} !== ${JSON.stringify(dir)}) process.exit(1);`,
+        )
+        .join('\n'),
+    );
+    await prepareWorkspaces(fixture, wt);
+    for (const [name, dir] of Object.entries(packages))
+      assert.equal(fs.realpathSync(path.join(wt, 'node_modules/@tfc', name)), path.join(wt, dir));
+    execFileSync(process.execPath, [path.join(wt, 'check.mjs')]);
+    fs.unlinkSync(path.join(wt, 'node_modules/@tfc/core'));
+    fs.symlinkSync(repo, path.join(wt, 'node_modules/@tfc/core'), 'dir');
+    await prepareWorkspaces(fixture, wt);
+    execFileSync(process.execPath, [path.join(wt, 'check.mjs')]);
+    return 'все четыре пакета загружаются из ветки, устаревшая ссылка исправляется';
+  });
+
+  await step('Зависимости', 'После merge новый пакет установлен, lock и дерево чистые', async () => {
+    const root = path.join(temp, 'dependency-fixture');
+    fs.mkdirSync(root);
+    const main = makeRepo(root);
+    fs.writeFileSync(path.join(main, '.gitignore'), 'node_modules/\n');
+    fs.writeFileSync(
+      path.join(main, 'package.json'),
+      JSON.stringify({ name: 'fixture', private: true, workspaces: ['packages/*'] }),
+    );
+    const npm = (...args) => execFileSync('npm', args, { cwd: main, stdio: 'pipe' });
+    npm('install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund');
+    git(main, 'add', '.');
+    git(main, 'commit', '-m', 'Исходные зависимости');
+    git(main, 'checkout', '-b', 'new-dependency');
+    fs.mkdirSync(path.join(main, 'packages/new'), { recursive: true });
+    fs.writeFileSync(
+      path.join(main, 'packages/new/package.json'),
+      JSON.stringify({ name: 'new-dependency', version: '1.0.0', main: 'index.js' }),
+    );
+    fs.writeFileSync(path.join(main, 'packages/new/index.js'), 'module.exports = 515;');
+    npm('install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund');
+    git(main, 'add', '.');
+    git(main, 'commit', '-m', 'Новый пакет');
+    git(main, 'checkout', 'main');
+    git(main, 'merge', '--no-ff', 'new-dependency', '-m', 'Слияние');
+    assert.equal(fs.existsSync(path.join(main, 'node_modules/new-dependency')), false);
+    const lock = fs.readFileSync(path.join(main, 'package-lock.json'), 'utf8');
+    await prepareMain(main, process.env);
+    assert.equal(fs.readFileSync(path.join(main, 'package-lock.json'), 'utf8'), lock);
+    assert.equal(git(main, 'status', '--porcelain'), '');
+    execFileSync(process.execPath, ['-e', "if(require('new-dependency') !== 515) process.exit(1)"], { cwd: main });
+    fs.writeFileSync(path.join(main, 'package.json'), '{broken');
+    await assert.rejects(() => prepareMain(main, process.env));
+    return 'новая зависимость доступна; lock не изменён; ошибка npm ci останавливает запуск';
+  });
 
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
     const task = worker.store.add('tfc-plans', 'Dev-задача #1 «Проверка» — dev_get id=1');
