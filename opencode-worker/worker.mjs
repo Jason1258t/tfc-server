@@ -993,8 +993,32 @@ export class Worker {
       this.trackOutcome(final, this.agentStarted(attempt, result), { dropped: true });
       await this.afterFailure(final, attempt);
     }
+    // Успешная попытка: очередь ничего не меняет в трекере сама, но молчание агента о книге учёта
+    // не должно остаться незамеченным
+    if (result.ok) await this.verifyTrackerClosure(final, attempt);
     // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
     this.sessions?.finished(task.id, attempt.number);
+  }
+  /**
+   * После успешной попытки агент сам закрывает dev-задачу: отчёт, пункты чек-листа, статус. Если попытка
+   * завершилась, а задача в трекере всё ещё открытая, владельцу уходит заметка — очередь результат видела,
+   * а закрытия нет, вместе со счётчиком неотмеченных пунктов. Статус воркер не меняет: авто-«готово»
+   * при неотмеченном чек-листе — ложь (#467).
+   */
+  async verifyTrackerClosure(task, attempt) {
+    if (!this.tracker) return;
+    const dev = await this.devState(task.devId);
+    if (!dev || dev.error) return;
+    if (!['backlog', 'todo', 'queued', 'doing'].includes(dev.status)) return;
+    const items =
+      dev.checklist && dev.checklist.total > 0
+        ? `, пункты чек-листа: ${dev.checklist.done} из ${dev.checklist.total}`
+        : '';
+    this.notice(
+      task,
+      `Очередь воркера: попытка ${attempt.number} завершилась, но dev-задача не закрыта агентом (статус «${dev.status}»${items}). ` +
+        'Проверьте итог попытки (ocw diagnose, ocw diff), отметьте выполненное и закройте задачу или поставьте в очередь повторно.',
+    );
   }
   /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
   async afterFailure(task, attempt) {
@@ -1008,11 +1032,12 @@ export class Worker {
       error: { message: task.loop.reason ?? 'повтор шага без прогресса' },
     });
   }
-  /** Состояние dev-задачи трекера: статус, исполнитель, ветка. */
+  /** Состояние dev-задачи трекера: статус, исполнитель, ветка, счётчик чек-листа. */
   async devState(devId) {
     if (!this.tracker) return null;
     try {
       const { task } = await this.tracker.request('GET', `tasks/${devId}`);
+      const items = Array.isArray(task?.checklist) ? task.checklist : null;
       return {
         id: task?.id ?? devId,
         status: task?.status ?? null,
@@ -1020,6 +1045,7 @@ export class Worker {
         branch: task?.branch ?? null,
         title: task?.title ?? null,
         updatedAt: task?.updatedAt ?? null,
+        checklist: items ? { done: items.filter((i) => i?.done).length, total: items.length } : null,
         url: `${this.tracker.siteUrl}?task=${devId}`,
       };
     } catch (e) {

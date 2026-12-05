@@ -269,13 +269,16 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
     await git(project.repo, 'fetch', 'origin', 'main');
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
-    if (
-      (await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main' ||
-      (await git(project.repo, 'status', '--porcelain')).stdout.trim()
-    )
-      throw new Error('Основной clone должен быть чистым и на main');
+    if ((await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main')
+      throw new Error('Основной clone должен быть на main');
     await git(project.repo, 'merge', '--ff-only', 'origin/main');
     appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
+    // Слияние двигает указатель tools: сначала догоняем его рабочую копию, затем ставим зависимости.
+    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'info', detail: 'tools (основной clone)' });
+    await git(project.repo, 'submodule', 'update', '--init', 'tools');
+    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools (основной clone)' });
+    const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
+    if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
     await prepareMain(project.repo, env);
     appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
   }
@@ -338,6 +341,10 @@ Git-инструменты этого MCP относятся только к TFC
 как проверить; свяжи её с исходной (dev_link) и перечисли созданные задачи в итоговом отчёте.
 Ошибка без задачи фикса считается потерянной.
 Не выдавай отложенный деплой за выполненный. Не меняй настройки очереди, systemd и чужих служб. Не выводи секреты.
+Книга учёта dev-задачи — часть работы, а не оформление в конце: пункт чек-листа отмечай выполненным
+(dev_check tfc-plans-dev через shell MCP) сразу после его проверки, не откладывай на конец;
+в конце — итоговый отчёт и закрытие задачи (dev_finish). Попытка без отмеченных пунктов и незакрытой задачей
+считается незавершённой.
 После выполнения сохрани итоговый отчёт, результаты проверок и сведения о выпуске в dev tracker согласно навыкам.
 Если требуется ответ человека — зафиксируй блокировку в tracker и завершись с пояснением; не жди ввода бесконечно.
 

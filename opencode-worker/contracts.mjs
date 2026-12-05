@@ -188,6 +188,7 @@ function makeFakeTracker(agentName = 'OpenCode') {
     seed(id, status, assignee) {
       tasks.set(id, { id, status, assignee });
     },
+    failGet: false,
     async queued() {
       return [];
     },
@@ -213,6 +214,7 @@ function makeFakeTracker(agentName = 'OpenCode') {
       calls.push(['note', devId, note]);
     },
     async request(method, endpoint, body) {
+      if (this.failGet && method === 'GET') throw new Error('трекер недоступен');
       const id = Number(/tasks\/(\d+)$/.exec(String(endpoint))?.[1]);
       const task = tasks.get(id);
       calls.push([method, endpoint, body]);
@@ -696,6 +698,78 @@ try {
     assert.equal(tracker.tasks.get(8).status, 'doing');
     fn.worker.store.close();
     return 'чужая задача не перехватывается: запись без смены статуса';
+  });
+
+  /** Завершённая попытка: погасший unit и result.json с исходом — как после настоящего запуска. */
+  async function finishAttempt(w, taskId, result) {
+    const running = w.store.get(taskId);
+    const attempt = running.attempts.at(-1);
+    w.executor.state[attempt.unit] = {
+      LoadState: 'loaded',
+      ActiveState: 'inactive',
+      SubState: 'dead',
+      Result: 'success',
+    };
+    fs.writeFileSync(path.join(attempt.dir, 'result.json'), JSON.stringify({ finishedAt: Date.now(), ...result }), {
+      mode: 0o600,
+    });
+    await w.reconcile(w.store.get(taskId));
+    return attempt;
+  }
+
+  await step('Трекер', 'Успешная попытка при не закрытой агентом задаче оставляет владельцу заметку', async () => {
+    const tracker = makeFakeTracker();
+    const cl = makeWorker(path.join(temp, 'closure'), { repo, tracker });
+    tracker.seed(10, 'todo', 'OpenCode');
+    tracker.tasks.get(10).checklist = [{ done: false }, { done: false }, { done: true }];
+    const task = cl.worker.store.add('tfc-plans', 'Dev-задача #10 «Не закрыта» — dev_get id=10');
+    await cl.worker.launch(cl.worker.store.get(task.id));
+    const attempt = await finishAttempt(cl.worker, task.id, { ok: true, commits: [], result: 'готово' });
+    const done = cl.worker.store.get(task.id);
+    assert.equal(done.status, 'completed');
+    assert.match(done.notice ?? '', /не закрыта агентом/, 'владельцу уходит заметка о незакрытой задаче');
+    assert.match(done.notice ?? '', /чек-листа: 1 из 3/, 'в заметке виден счётчик пунктов чек-листа');
+    tracker.calls.length = 0;
+    await cl.worker.flushTracker();
+    assert.ok(
+      tracker.calls.some((c) => c[0] === 'note' && /не закрыта агентом/.test(String(c[2]))),
+      'заметка доставлена в трекер',
+    );
+    assert.equal(cl.worker.store.get(task.id).notice ?? null, null, 'заметка снята после доставки');
+    cl.worker.store.close();
+    return `попытка ${attempt.number} завершена, владелец уведомлён`;
+  });
+
+  await step('Трекер', 'Задача, закрытая агентом (done/review), заметки не создаёт', async () => {
+    const tracker = makeFakeTracker();
+    const cl = makeWorker(path.join(temp, 'closure2'), { repo, tracker });
+    tracker.seed(11, 'done', 'OpenCode');
+    const task = cl.worker.store.add('tfc-plans', 'Dev-задача #11 «Закрыта агентом» — dev_get id=11');
+    await cl.worker.launch(cl.worker.store.get(task.id));
+    await finishAttempt(cl.worker, task.id, { ok: true, commits: [], result: 'готово' });
+    assert.equal(cl.worker.store.get(task.id).notice ?? null, null, 'агент закрыл задачу — заметка не нужна');
+    tracker.seed(13, 'review', 'OpenCode');
+    const task2 = cl.worker.store.add('tfc-plans', 'Dev-задача #13 «На проверке» — dev_get id=13');
+    await cl.worker.launch(cl.worker.store.get(task2.id));
+    await finishAttempt(cl.worker, task2.id, { ok: true, commits: [], result: 'готово' });
+    assert.equal(cl.worker.store.get(task2.id).notice ?? null, null, 'review — книжность агента, заметка не нужна');
+    cl.worker.store.close();
+    return 'агент закрыл задачу (done и review) — воркер молчит';
+  });
+
+  await step('Трекер', 'Недоступность трекера не меняет исход успешной попытки', async () => {
+    const tracker = makeFakeTracker();
+    tracker.seed(12, 'todo', 'OpenCode');
+    const cl = makeWorker(path.join(temp, 'closure3'), { repo, tracker });
+    const task = cl.worker.store.add('tfc-plans', 'Dev-задача #12 «Трекер молчит» — dev_get id=12');
+    await cl.worker.launch(cl.worker.store.get(task.id));
+    tracker.failGet = true;
+    await finishAttempt(cl.worker, task.id, { ok: true, commits: [], result: 'готово' });
+    const done = cl.worker.store.get(task.id);
+    assert.equal(done.status, 'completed', 'сбой проверки трекера не меняет исход попытки');
+    assert.equal(done.notice ?? null, null);
+    cl.worker.store.close();
+    return 'трекер недоступен — попытка всё равно завершена, без заметки';
   });
 
   await step('Трекер', 'release: queued и своя doing → «Надо», чужая и закрытая — только запись', async () => {
