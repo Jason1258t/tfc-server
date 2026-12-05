@@ -10,7 +10,8 @@ export function loadConfig(file = defaultConfigPath()) {
     host: '127.0.0.1',
     port: 8790,
     pollMs: 3000,
-    maxAttempts: 3,
+    /** Попытка + до трёх автоповторов: повторяется любая ошибка до внешних действий агента */
+    maxAttempts: 4,
     retryBaseMs: 30000,
     retryMaxMs: 900000,
     timeoutMs: 43200000,
@@ -45,6 +46,9 @@ export function loadConfig(file = defaultConfigPath()) {
     /** Свежесть порядка очереди при выборе следующей задачи: старше — запрос к трекеру перед запуском */
     queueOrderTtlMs: 5000,
     trackerSiteUrl: 'https://tfc-plans-fd2c.web.app/dev',
+    /** Ожидание сети: чем проверять связь (пусто — адрес трекера), и таймаут проверки */
+    networkProbeUrl: '',
+    networkProbeTimeoutMs: 10000,
     /** Живой снимок для сайта: цикл публикации и как часто повторять снимок без изменений */
     snapshotPollMs: 5000,
     snapshotHeartbeatMs: 30000,
@@ -88,6 +92,7 @@ export function loadConfig(file = defaultConfigPath()) {
     'snapshotPollMs',
     'snapshotHeartbeatMs',
     'sessionUnsubscribeMs',
+    'networkProbeTimeoutMs',
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
   if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');
@@ -97,6 +102,11 @@ export function loadConfig(file = defaultConfigPath()) {
     if (/^https:\/\//.test(value)) continue;
     if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
     throw new Error(`${key}: нужен https или http на loopback`);
+  }
+  if (config.networkProbeUrl) {
+    const value = config.networkProbeUrl;
+    if (!/^https:\/\//.test(value) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value))
+      throw new Error('networkProbeUrl: нужен https или http на loopback');
   }
   if (!Number.isInteger(config.maxAttempts) || config.maxAttempts > 10 || config.pollMs < 250)
     throw new Error('maxAttempts: 1–10, pollMs: от 250');

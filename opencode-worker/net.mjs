@@ -98,6 +98,29 @@ export function failureText(failure) {
   return parts.filter(Boolean).join(' · ');
 }
 
+/** Проверка связи: любой ответ по адресу (даже 4xx/5xx) — связь есть; DNS, таймаут, отказ — нет. */
+export async function probeNetwork(url, { timeoutMs = 10000 } = {}) {
+  if (!url) return true;
+  try {
+    await fetch(String(url), { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Безопасность автоповтора: до внешних действий агента любая ошибка повторяется новой попыткой
+ * (сеть появится — worker дождётся; при сети — в лимите maxAttempts). После старта повторяют только
+ * сетевой сбой, и не заново, а продолжением той же сессии: инструменты уже действовали вовне.
+ */
+export function retrySafety({ agentStarted = false, toolUsed = false, errorEvent = false, networkLike = false } = {}) {
+  return {
+    retryable: !agentStarted || (!!errorEvent && !toolUsed),
+    resumeable: !!agentStarted && !!networkLike,
+  };
+}
+
 /** Сеть или провайдер, а не логика агента: по такой ошибке повтор безопасен. */
 export function isNetworkFailure(failure) {
   if (!failure) return false;

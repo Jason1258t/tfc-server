@@ -11,7 +11,7 @@ import { recoverAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
 import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
 import { detectLoop } from './loop.mjs';
-import { failureText } from './net.mjs';
+import { failureText, probeNetwork } from './net.mjs';
 import {
   applyProxyEnv,
   controlRequest,
@@ -78,6 +78,9 @@ export class Worker {
     };
     this.snapshotFingerprint = null;
     this.snapshotPublishedAt = 0;
+    /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
+    this.networkCheckedAt = 0;
+    this.networkAvailable = true;
     /** Канал сессий для сайта (session.mjs) — держит соединение с сервером сборки, если трекер настроен */
     this.sessions = tracker
       ? new SessionChannel({
@@ -467,6 +470,7 @@ export class Worker {
         finishedAt: null,
         notBefore: 0,
         retryCount: 0,
+        waitNetwork: false,
       });
     });
   }
@@ -483,10 +487,14 @@ export class Worker {
     }
     return names.find((n) => this.config.projects[n].repo === workflow) ?? names[0];
   }
-  /** Записать на задаче, что нужно сообщить трекеру: release (запуск не состоялся) или note (агент уже работал) */
-  trackOutcome(task, started) {
+  /**
+   * Записать на задаче, что сообщить трекеру: release — задача возвращается в «Надо» (запуск не состоялся
+   * или дроп после ошибки, независимо от того, начал ли агент), note — запись в журнале без смены статуса
+   * (отмена владельцем после старта агента).
+   */
+  trackOutcome(task, started, { dropped = false } = {}) {
     if (!this.tracker || task.status === 'completed') return;
-    this.store.update(task.id, { trackerOutcome: started ? 'note' : 'release' });
+    this.store.update(task.id, { trackerOutcome: !started || dropped ? 'release' : 'note' });
   }
   /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
   notice(task, text) {
@@ -497,10 +505,11 @@ export class Worker {
     if (!this.tracker) return;
     for (const t of this.store.list().filter((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) {
       const reason = t.error ?? 'причина не указана';
+      const attempts = t.attempts.length;
       const text =
         t.trackerOutcome === 'release'
-          ? `Очередь воркера: запуск не состоялся — ${reason}`
-          : `Очередь воркера: попытка ${t.attempts.length} остановлена — ${reason}`;
+          ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
+          : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
       try {
         await (t.trackerOutcome === 'release' ? this.tracker.release(t.devId, text) : this.tracker.note(t.devId, text));
         this.store.update(t.id, { trackerOutcome: 'done' });
@@ -570,6 +579,19 @@ export class Worker {
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
     this.queueOrderAt = Date.now();
+  }
+  /**
+   * Доступность сети: короткий запрос к адресу проверки (пустой networkProbeUrl — адрес трекера).
+   * Сеть на стенде пропадает и возвращается: по сетевому сбою задача ждёт её возврата, попытки не сгорая.
+   * Проверять нечем (нет трекера и networkProbeUrl) — сеть считается доступной, ожидание не включается.
+   */
+  async networkUp() {
+    const now = Date.now();
+    if (now - this.networkCheckedAt < 20000) return this.networkAvailable;
+    const url = this.config.networkProbeUrl || this.tracker?.url || '';
+    this.networkAvailable = await probeNetwork(url, { timeoutMs: this.config.networkProbeTimeoutMs });
+    this.networkCheckedAt = now;
+    return this.networkAvailable;
   }
   async providerReady() {
     if (Date.now() - (this.providerCheckedAt ?? 0) < 30000) return this.providerAvailable;
@@ -729,6 +751,7 @@ export class Worker {
       error: null,
       attempts: [...task.attempts, attempt],
       notBefore: 0,
+      waitNetwork: false,
       // Итог задачи во время работы — текущая попытка, а не результат прошлой
       result: { attempt: n, outcome: 'running', reason: null, ok: false, error: null, finishedAt: null },
     });
@@ -915,16 +938,26 @@ export class Worker {
     }
     const resume = !!recovery;
     const retry = !result.ok && !resume && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
+    // Сеть недоступна: повтор не назначается сразу — задача ждёт возврата сети, счётчик попыток не растёт.
+    // Сеть на стенде пропадает и возвращается: её надо дождаться, а не сжигать лимит попыток впустую.
+    const waitNetwork = !result.ok && !loop.detected && (resume || retry) && !(await this.networkUp());
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
+    // Ожидание сети: пауза растёт с числом погасших попыток (счётчик retryCount при ожидании заморожен)
+    const waitDelay = retryDelay(this.config, Math.min(task.attempts.length, 10), 0);
     const final = this.store.update(task.id, {
-      status: result.ok ? 'completed' : resume || retry ? 'pending' : 'failed',
+      status: result.ok ? 'completed' : waitNetwork ? 'blocked' : resume || retry ? 'pending' : 'failed',
       attempts: updated.attempts,
       result: updated.result,
       ...(resume && { recovery }),
-      error: result.ok ? null : (updated.error ?? 'Попытка завершилась ошибкой'),
-      finishedAt: resume || retry ? null : Date.now(),
-      retryCount: resume || retry ? retries + 1 : retries,
-      notBefore: resume || retry ? Date.now() + delay : 0,
+      error: result.ok
+        ? null
+        : waitNetwork
+          ? `Ожидание сети: ${failureText(result.network) || String(result.error ?? '').slice(0, 200)}`
+          : (updated.error ?? 'Попытка завершилась ошибкой'),
+      finishedAt: result.ok || waitNetwork || resume || retry ? null : Date.now(),
+      retryCount: waitNetwork ? retries : resume || retry ? retries + 1 : retries,
+      notBefore: waitNetwork ? Date.now() + waitDelay : resume || retry ? Date.now() + delay : 0,
+      waitNetwork,
       loop: loop.detected ? loop : null,
     });
     if (resume) {
@@ -936,6 +969,17 @@ export class Worker {
         attempt: attempt.number,
       });
     }
+    if (waitNetwork) {
+      appendJournal(attempt.dir, {
+        stage: 'network',
+        event: 'wait',
+        status: 'info',
+        detail: `сеть недоступна — повтор после возврата сети, лимит попыток не расходуется: ${
+          failureText(result.network) || String(result.error ?? '').slice(0, 120)
+        }`,
+        attempt: attempt.number,
+      });
+    }
     if (loop.detected) {
       const file = this.saveLoopSnapshot(final, attempt, loop);
       this.notice(
@@ -943,10 +987,10 @@ export class Worker {
         `Очередь воркера: обнаружен повтор одного шага без прогресса — ${loop.reason}. Снимок: ${file}. Повтор требует явного --force.`,
       );
     }
-    // Автоповтор и автопродолжение остаются в очереди; окончательный сбой уходит в трекер:
-    // агент работал — запись, нет — возврат в todo
-    if (!result.ok && !resume && !retry) {
-      this.trackOutcome(final, this.agentStarted(attempt, result));
+    // Автоповтор, автопродолжение и ожидание сети остаются в очереди; окончательный сбой — дроп:
+    // задача возвращается в «Надо» (release), независимо от того, начал ли агент работу
+    if (!result.ok && !resume && !retry && !waitNetwork) {
+      this.trackOutcome(final, this.agentStarted(attempt, result), { dropped: true });
       await this.afterFailure(final, attempt);
     }
     // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
@@ -1156,6 +1200,7 @@ export class Worker {
       let reason = null;
       if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
         reason = 'Ожидание свободных ресурсов';
+      else if (next.waitNetwork && !(await this.networkUp())) reason = next.error ?? 'Ожидание возврата сети';
       else if (!(await this.providerReady())) reason = 'Нужно настроить модель и ключ провайдера OpenCode';
       else {
         const model = await this.ensureModel();
