@@ -993,8 +993,27 @@ export class Worker {
       this.trackOutcome(final, this.agentStarted(attempt, result), { dropped: true });
       await this.afterFailure(final, attempt);
     }
+    // Успешная попытка: очередь ничего не меняет в трекере сама, но молчание агента о книге учёта
+    // не должно остаться незамеченным
+    if (result.ok) await this.verifyTrackerClosure(final, attempt);
     // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
     this.sessions?.finished(task.id, attempt.number);
+  }
+  /**
+   * После успешной попытки агент сам закрывает dev-задачу: отчёт, пункты чек-листа, статус. Если попытка
+   * завершилась, а задача в трекере всё ещё открытая, владельцу уходит заметка — очередь результат видела,
+   * а закрытия нет. Статус воркер не меняет: авто-«готово» при неотмеченном чек-листе — ложь (#467).
+   */
+  async verifyTrackerClosure(task, attempt) {
+    if (!this.tracker) return;
+    const dev = await this.devState(task.devId);
+    if (!dev || dev.error) return;
+    if (!['backlog', 'todo', 'queued', 'doing'].includes(dev.status)) return;
+    this.notice(
+      task,
+      `Очередь воркера: попытка ${attempt.number} завершилась, но dev-задача не закрыта агентом (статус «${dev.status}»). ` +
+        'Проверьте итог попытки (ocw diagnose, ocw diff) и закройте задачу или поставьте в очередь повторно.',
+    );
   }
   /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
   async afterFailure(task, attempt) {
