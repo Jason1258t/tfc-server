@@ -268,13 +268,17 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
     await git(project.repo, 'fetch', 'origin', 'main');
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
-    if (
-      (await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main' ||
-      (await git(project.repo, 'status', '--porcelain')).stdout.trim()
-    )
-      throw new Error('Основной clone должен быть чистым и на main');
+    if ((await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main')
+      throw new Error('Основной clone должен быть на main');
     await git(project.repo, 'merge', '--ff-only', 'origin/main');
     appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
+    // Быстрое слияние двигает и указатель подмодуля tools, его рабочее дерево отстаёт — статус
+    // основного clone становится грязным навсегда, и проверка ниже валит все задачи подряд (#523).
+    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'info', detail: 'tools (основной clone)' });
+    await git(project.repo, 'submodule', 'update', '--init', 'tools');
+    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools (основной clone)' });
+    const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
+    if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
   }
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   await dev('POST', `tasks/${task.devId}/start`, {
