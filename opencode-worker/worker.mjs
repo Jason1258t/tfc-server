@@ -522,6 +522,7 @@ export class Worker {
   /**
    * Сверка с очередью трекера: он — источник правды (задача в queued ждёт воркер).
    * Новые queued забираем, исчезнувшие из queued снимаем, пока по ним не началась работа агента.
+   * Порядок трекера применяется ко всем ждущим записям: пересортировка на сайте доходит и до уже забранных.
    */
   syncTracker() {
     return this.serial(async () => {
@@ -534,6 +535,7 @@ export class Worker {
         return;
       }
       this.error = null;
+      this.refreshQueueOrder(queued);
       const ids = new Set(queued.map((t) => t.id));
       for (const task of this.store
         .list()
@@ -555,7 +557,7 @@ export class Worker {
         )
           continue;
         try {
-          const created = this.store.add(this.pullProjectName(), taskText(t, this.tracker.siteUrl));
+          const created = this.store.add(this.pullProjectName(), taskText(t, this.tracker.siteUrl), t.queuedAt ?? null);
           await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
         } catch (e) {
           this.error = `Очередь трекера (#${t.id}): ${e.message}`;
@@ -563,6 +565,11 @@ export class Worker {
         }
       }
     });
+  }
+  /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
+  refreshQueueOrder(queued) {
+    for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
+    this.queueOrderAt = Date.now();
   }
   async providerReady() {
     if (Date.now() - (this.providerCheckedAt ?? 0) < 30000) return this.providerAvailable;
@@ -1136,6 +1143,14 @@ export class Worker {
       }
       for (const task of this.store.list().filter((t) => t.status === 'running')) await this.reconcile(task);
       if (this.store.list().some((t) => t.status === 'running') || this.store.paused()) return;
+      // Порядок берём свежий: пересортировка на сайте должна дойти до запуска, а не только до сверки по циклу
+      if (this.tracker && Date.now() - (this.queueOrderAt ?? 0) >= this.config.queueOrderTtlMs) {
+        try {
+          this.refreshQueueOrder(await this.tracker.queued());
+        } catch (e) {
+          this.error = `Очередь трекера недоступна: ${e.message}`;
+        }
+      }
       const next = this.store.next();
       if (!next) return;
       let reason = null;
