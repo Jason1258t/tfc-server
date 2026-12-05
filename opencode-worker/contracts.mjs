@@ -17,7 +17,8 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { detectLoop } from './loop.mjs';
-import { safeEndpoint, networkFailure, isNetworkFailure } from './net.mjs';
+import { safeEndpoint, networkFailure, isNetworkFailure, probeNetwork, retrySafety } from './net.mjs';
+import { createTrackerClient } from './tracker.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
 
 const argv = process.argv.slice(2);
@@ -84,7 +85,7 @@ function makeOpencode(root, session) {
 }
 
 /** Изолированный worker: своя очередь, свой каталог, свой проект. */
-function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000 } = {}) {
+function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000, tracker = null } = {}) {
   const stateDir = path.join(temp, 'control');
   const agentHome = path.join(temp, 'agent');
   fs.mkdirSync(path.join(agentHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
@@ -114,7 +115,7 @@ function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000 } = {}
   );
   const config = loadConfig(file);
   const executor = new FakeExecutor();
-  return { worker: new Worker(config, executor), config, executor, stateDir };
+  return { worker: new Worker(config, executor, undefined, tracker), config, executor, stateDir };
 }
 
 /**
@@ -171,6 +172,60 @@ function crashAttempt(worker, executor, repo, temp, taskId, { resumeable = true 
 }
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contracts-')));
+
+/**
+ * Поддельный трекер: состояния dev-задач и вызовы воркера записываются. release повторяет решение
+ * настоящего клиента: queued и своя doing возвращаются в «Надо», чужая и закрытая — только запись.
+ */
+function makeFakeTracker(agentName = 'OpenCode') {
+  const tasks = new Map();
+  const calls = [];
+  return {
+    siteUrl: 'http://localhost:5173/dev',
+    url: 'http://tracker.example',
+    tasks,
+    calls,
+    seed(id, status, assignee) {
+      tasks.set(id, { id, status, assignee });
+    },
+    async queued() {
+      return [];
+    },
+    async note(devId, text) {
+      calls.push(['note', devId, text]);
+    },
+    async queue(devId, note) {
+      calls.push(['queue', devId, note]);
+    },
+    async publish() {},
+    async release(devId, note) {
+      const task = tasks.get(devId);
+      const own =
+        String(task?.assignee ?? '')
+          .trim()
+          .toLowerCase() === agentName.toLowerCase();
+      if (task && (task.status === 'queued' || (task.status === 'doing' && own))) {
+        task.status = 'todo';
+        task.assignee = null;
+        calls.push(['patch-todo', devId, note]);
+        return;
+      }
+      calls.push(['note', devId, note]);
+    },
+    async request(method, endpoint, body) {
+      const id = Number(/tasks\/(\d+)$/.exec(String(endpoint))?.[1]);
+      const task = tasks.get(id);
+      calls.push([method, endpoint, body]);
+      if (method === 'GET') return { task };
+      if (task && method === 'PATCH') {
+        if (body?.status !== undefined) task.status = body.status;
+        if (body?.assignee !== undefined) task.assignee = body.assignee;
+      }
+      return { ok: true };
+    },
+  };
+}
+
 try {
   const repo = makeRepo(temp);
   const { worker, config, executor } = makeWorker(temp, { repo });
@@ -506,6 +561,193 @@ try {
     return after.loop?.reason ?? 'зацикливание распознано';
   });
 
+  await step('Повтор', 'Автоповтор безопасен только до внешних действий агента', () => {
+    assert.deepEqual(
+      retrySafety({ agentStarted: false, networkLike: false }),
+      { retryable: true, resumeable: false },
+      'до старта агента повторяется любая ошибка — внешних действий не было',
+    );
+    assert.deepEqual(
+      retrySafety({ agentStarted: true, toolUsed: false, errorEvent: true, networkLike: false }),
+      { retryable: true, resumeable: false },
+      'ошибка до инструментов агента повторяется заново, даже если не сетевая',
+    );
+    assert.deepEqual(
+      retrySafety({ agentStarted: true, toolUsed: true, errorEvent: true, networkLike: true }),
+      { retryable: false, resumeable: true },
+      'сетевой сбой после работы — продолжение той же сессии',
+    );
+    assert.deepEqual(
+      retrySafety({ agentStarted: true, toolUsed: true, errorEvent: true, networkLike: false }),
+      { retryable: false, resumeable: false },
+      'сбой после внешних действий без сети — только ручной retry',
+    );
+    return 'повтор заново — до инструментов; после старта — только продолжение при сетевом сбое';
+  });
+
+  await step('Сбой сети', 'Сеть недоступна: попытка не сгорает, задача ждёт возврата сети', async () => {
+    const nw = makeWorker(path.join(temp, 'netwait'), { repo });
+    const task = nw.worker.store.add('tfc-plans', 'Dev-задача #5 «Ожидание сети» — dev_get id=5');
+    await nw.worker.launch(nw.worker.store.get(task.id));
+    const attempt = crashAttempt(nw.worker, nw.executor, repo, path.join(temp, 'netwait'), task.id);
+    nw.worker.networkUp = async () => false;
+    await nw.worker.reconcile(nw.worker.store.get(task.id));
+    const waiting = nw.worker.store.get(task.id);
+    assert.equal(waiting.status, 'blocked', 'сеть недоступна — задача ждёт, а не падает окончательно');
+    assert.match(waiting.error ?? '', /Ожидание сети/);
+    assert.equal(waiting.retryCount, 0, 'ожидание сети не расходует лимит попыток');
+    assert.equal(waiting.waitNetwork, true);
+    assert.ok(waiting.notBefore > Date.now() - 1000, 'следующая проверка — с задержкой');
+    assert.equal(waiting.recovery?.sessionId, 'ses_net1', 'продолжение сессии сохранено на время ожидания');
+    // Такт не запускает задачу, пока сеть не вернётся
+    nw.worker.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+    nw.worker.providerReady = async () => true;
+    nw.worker.ensureModel = async () => ({ ok: true });
+    nw.worker.normalSince = Date.now() - 60000;
+    nw.worker.store.update(task.id, { notBefore: 0 });
+    await nw.worker.tick();
+    const held = nw.worker.store.get(task.id);
+    assert.equal(held.status, 'blocked', 'такт не запускает задачу без сети');
+    assert.equal(held.attempts.length, 1, 'без сети новых попыток нет');
+    // Сеть вернулась — та же задача продолжается той же сессией, лимит не потрачен
+    nw.worker.networkUp = async () => true;
+    await nw.worker.tick();
+    const launched = nw.worker.store.get(task.id);
+    assert.equal(launched.status, 'running', 'после возврата сети задача запускается');
+    assert.equal(launched.attempts.length, 2);
+    assert.equal(launched.attempts[1].recovery?.sessionId, 'ses_net1', 'продолжение сессии после ожидания');
+    assert.equal(launched.attempts[1].branch, attempt.branch, 'ветка продолжения — прежняя');
+    assert.equal(launched.waitNetwork, false, 'флаг ожидания снят при запуске');
+    assert.equal(launched.retryCount, 0, 'ожидание не потратило ни одной попытки');
+    nw.worker.store.close();
+    return `попытка ${attempt.number} ждала сеть, попытка 2 продолжила сессию без расхода лимита`;
+  });
+
+  await step('Повтор', 'Повтор без сети: любая ошибка до внешних действий повторяется новой попыткой', async () => {
+    const nr = makeWorker(path.join(temp, 'nonet'), { repo });
+    const task = nr.worker.store.add('tfc-plans', 'Dev-задача #6 «Сбой без сети» — dev_get id=6');
+    await nr.worker.launch(nr.worker.store.get(task.id));
+    const attempt = nr.worker.store.get(task.id).attempts.at(-1);
+    nr.executor.state[attempt.unit] = {
+      LoadState: 'loaded',
+      ActiveState: 'inactive',
+      SubState: 'dead',
+      Result: 'failed',
+    };
+    fs.writeFileSync(
+      path.join(attempt.dir, 'result.json'),
+      JSON.stringify({
+        ok: false,
+        error: 'Провайдер вернул 400: модель не отвечает',
+        retryable: true,
+        resumeable: false,
+        agentStarted: true,
+        toolUsed: false,
+        finishedAt: Date.now(),
+        result: '',
+      }),
+      { mode: 0o600 },
+    );
+    await nr.worker.reconcile(nr.worker.store.get(task.id));
+    const after = nr.worker.store.get(task.id);
+    assert.equal(after.status, 'pending', 'ошибка без инструментов агента повторяется, даже если не сетевая');
+    assert.equal(after.retryCount, 1, 'повтор расходует попытку из лимита');
+    assert.equal(after.waitNetwork, false);
+    assert.ok(after.notBefore > Date.now() - 1000, 'повтор — с задержкой');
+    nr.worker.store.close();
+    return `попытка ${attempt.number} повторится как ${attempt.number + 1} в лимите maxAttempts`;
+  });
+
+  await step('Трекер', 'Дроп после ошибки возвращает свою задачу в «Надо», даже если агент начал работу', async () => {
+    const tracker = makeFakeTracker();
+    const dp = makeWorker(path.join(temp, 'drop'), { repo, tracker });
+    tracker.seed(7, 'doing', 'OpenCode');
+    const task = dp.worker.store.add('tfc-plans', 'Dev-задача #7 «Дроп» — dev_get id=7');
+    await dp.worker.launch(dp.worker.store.get(task.id));
+    await crashAttempt(dp.worker, dp.executor, repo, path.join(temp, 'drop'), task.id);
+    dp.worker.store.update(task.id, { retryCount: dp.config.maxAttempts - 1 });
+    await dp.worker.reconcile(dp.worker.store.get(task.id));
+    assert.equal(dp.worker.store.get(task.id).status, 'failed', 'дроп по ошибке — финальный сбой');
+    await dp.worker.flushTracker();
+    const patch = tracker.calls.find((c) => c[0] === 'patch-todo');
+    assert.ok(patch, 'должен быть вызов возврата в «Надо»');
+    assert.equal(tracker.tasks.get(7).status, 'todo', 'статус в трекере — «Надо», а не «В работе»');
+    assert.equal(tracker.tasks.get(7).assignee, null, 'исполнитель снят');
+    assert.match(String(patch[2]), /«Надо»/);
+    dp.worker.store.close();
+    return 'doing → todo: дроп вернул задачу в «Надо» с записью о причине';
+  });
+
+  await step('Трекер', 'Чужую задачу в работе воркер не трогает', async () => {
+    const tracker = makeFakeTracker();
+    const fn = makeWorker(path.join(temp, 'foreign'), { repo, tracker });
+    tracker.seed(8, 'doing', 'Master');
+    const task = fn.worker.store.add('tfc-plans', 'Dev-задача #8 «Чужая» — dev_get id=8');
+    await fn.worker.launch(fn.worker.store.get(task.id));
+    await crashAttempt(fn.worker, fn.executor, repo, path.join(temp, 'foreign'), task.id);
+    fn.worker.store.update(task.id, { retryCount: fn.config.maxAttempts - 1 });
+    await fn.worker.reconcile(fn.worker.store.get(task.id));
+    await fn.worker.flushTracker();
+    assert.ok(!tracker.calls.some((c) => c[0] === 'patch-todo'), 'чужая doing не возвращается в «Надо»');
+    assert.ok(
+      tracker.calls.some((c) => c[0] === 'note'),
+      'осталась только запись в журнале',
+    );
+    assert.equal(tracker.tasks.get(8).status, 'doing');
+    fn.worker.store.close();
+    return 'чужая задача не перехватывается: запись без смены статуса';
+  });
+
+  await step('Трекер', 'release: queued и своя doing → «Надо», чужая и закрытая — только запись', async () => {
+    const client = createTrackerClient({
+      url: 'http://tracker.example',
+      token: 'contract-token',
+      agentName: 'OpenCode',
+    });
+    const calls = [];
+    let task;
+    // Методы клиента замкнуты на внутренний request — подменяется fetch, а не свойство
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (target, options = {}) => {
+      const endpoint = String(target).replace('http://tracker.example/dev/', '');
+      calls.push([options.method ?? 'GET', endpoint, options.body ? JSON.parse(options.body) : undefined]);
+      return new Response(JSON.stringify({ task }), { status: 200 });
+    };
+    try {
+      task = { status: 'queued', assignee: 'Worker' };
+      await client.release(9, 'причина');
+      assert.deepEqual(
+        calls.at(-1),
+        ['PATCH', 'tasks/9', { status: 'todo', assignee: null, note: 'причина', by: 'OpenCode' }],
+        'queued возвращается в «Надо» без исполнителя',
+      );
+      task = { status: 'doing', assignee: 'OpenCode' };
+      await client.release(9, 'причина');
+      assert.deepEqual(
+        calls.at(-1),
+        ['PATCH', 'tasks/9', { status: 'todo', assignee: null, note: 'причина', by: 'OpenCode' }],
+        'своя doing возвращается в «Надо» после сбоя попытки',
+      );
+      task = { status: 'doing', assignee: 'Master' };
+      await client.release(9, 'причина');
+      assert.deepEqual(
+        calls.at(-1),
+        ['POST', 'tasks/9/notes', { text: 'причина', by: 'OpenCode' }],
+        'чужая doing не трогается',
+      );
+      task = { status: 'done', assignee: 'OpenCode' };
+      await client.release(9, 'причина');
+      assert.deepEqual(
+        calls.at(-1),
+        ['POST', 'tasks/9/notes', { text: 'причина', by: 'OpenCode' }],
+        'закрытая задача не переоткрывается',
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    return 'своя doing возвращается в «Надо»; чужая и закрытая — запись без смены статуса';
+  });
+
   await step('Сеть', 'Адрес безопасен, причина и статус сохраняются', async () => {
     const endpoint = safeEndpoint('https://user:secret@example.com/api?token=abc#x');
     assert.equal(endpoint, 'https://example.com/api');
@@ -537,6 +779,9 @@ try {
       'DNS-сбой ssh распознаётся по тексту',
     );
     assert.equal(isNetworkFailure({ status: 451, cause: { message: 'Unavailable For Legal Reasons' } }), false);
+    // Проверка связи: без адреса связь считается доступной, отказ loopback — сети нет (внешняя сеть не трогается)
+    assert.equal(await probeNetwork(''), true, 'проверять нечем — ожидание сети не включается');
+    assert.equal(await probeNetwork('http://127.0.0.1:9/x', { timeoutMs: 1000 }), false, 'отказ соединения — сети нет');
     return `${failure.operation} · ${failure.endpoint} · HTTP ${failure.status} · ${failure.cause.code}`;
   });
 

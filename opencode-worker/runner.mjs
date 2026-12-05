@@ -11,7 +11,7 @@ import { retryAfter } from './retry.mjs';
 import { verifyRecovery, confirmSession } from './recovery.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
-import { errorStatus, isNetworkFailure, networkFailure } from './net.mjs';
+import { errorStatus, isNetworkFailure, networkFailure, retrySafety } from './net.mjs';
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { task, attempt, project, config } = input;
@@ -526,11 +526,10 @@ main().catch((e) => {
   // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
   // («Could not resolve hostname…», «ENETUNREACH: …» без поля code).
   const networkLike = isNetworkFailure(failure) || isNetworkFailure({ cause: { message } });
-  // До старта агента внешних действий ещё нет — сетевой сбой повторяется новой попыткой.
-  // После старта новую попытку не запускают (инструменты уже действовали вовне): сбой помечается
-  // продолжаемым, и следующая попытка продолжит ту же сессию — агент сверит сделанное.
-  const retryable = (!agentStarted || (!!errorEvent && !toolUsed)) && networkLike;
-  const resumeable = agentStarted && networkLike;
+  // До старта агента внешних действий ещё нет — повторяется любая ошибка: сеть появится — worker дождётся,
+  // при сети — повтор в лимите maxAttempts. После старта новую попытку не запускают (инструменты уже
+  // действовали вовне): сетевой сбой помечается продолжаемым, и следующая попытка продолжит ту же сессию.
+  const { retryable, resumeable } = retrySafety({ agentStarted, toolUsed, errorEvent: !!errorEvent, networkLike });
   appendJournal(attempt.dir, {
     stage: 'worker',
     event: 'error',

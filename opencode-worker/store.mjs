@@ -21,13 +21,21 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project TEXT NOT NULL, dev_id INTEGER NOT NULL,
-        status TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL);
+        status TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL, queue_at INTEGER);
       CREATE UNIQUE INDEX IF NOT EXISTS active_dev ON tasks(project,dev_id)
         WHERE status IN ('pending','blocked','running');
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS attempt_results (task_id TEXT NOT NULL, number INTEGER NOT NULL,
         outcome TEXT NOT NULL, reason TEXT, result TEXT NOT NULL, finalized_at INTEGER NOT NULL,
         PRIMARY KEY (task_id, number));`);
+    // Порядок очереди — queued_at из трекера; колонка добавляется базам, созданным до синхронизации порядка
+    if (
+      !this.db
+        .prepare('pragma table_info(tasks)')
+        .all()
+        .some((c) => c.name === 'queue_at')
+    )
+      this.db.exec('alter table tasks add column queue_at integer');
     this.file = file;
   }
   lock() {
@@ -43,28 +51,40 @@ export class Store {
     if (!row) throw Object.assign(new Error('Задача очереди не найдена'), { statusCode: 404 });
     return JSON.parse(row.data);
   }
+  /**
+   * Порядок записей — очередь трекера: queue_at (queued_at задачи в трекере), без него — момент
+   * появления записи. Пересортировка на сайте доходит до воркера через setQueueAt.
+   */
   list() {
     return this.db
-      .prepare('SELECT data FROM tasks ORDER BY created,rowid')
+      .prepare('SELECT data FROM tasks ORDER BY COALESCE(queue_at, created), rowid')
       .all()
       .map((r) => JSON.parse(r.data));
   }
   next() {
     return this.list().find((t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= Date.now());
   }
-  add(project, text) {
+  add(project, text, queueAt = null) {
     const devId = parseTaskText(text);
     const task = { id: randomUUID(), project, devId, text, status: 'pending', createdAt: Date.now(), attempts: [] };
     try {
       this.db
-        .prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?)')
-        .run(task.id, project, devId, task.status, task.createdAt, JSON.stringify(task));
+        .prepare('INSERT INTO tasks (id,project,dev_id,status,created,data,queue_at) VALUES (?,?,?,?,?,?,?)')
+        .run(task.id, project, devId, task.status, task.createdAt, JSON.stringify(task), queueAt);
     } catch (e) {
       if (e.code?.includes('CONSTRAINT') || e.message.includes('UNIQUE'))
         throw Object.assign(new Error('Эта dev-задача уже находится в очереди'), { statusCode: 409 });
       throw e;
     }
     return task;
+  }
+  /** Свежий порядок из трекера: ждущим записям задачи ставится её queued_at; уже менялось — записи не трогаем */
+  setQueueAt(devId, queueAt) {
+    this.db
+      .prepare(
+        "UPDATE tasks SET queue_at = ? WHERE dev_id = ? AND status IN ('pending','blocked') " + 'AND queue_at IS NOT ?',
+      )
+      .run(queueAt, devId, queueAt);
   }
   update(id, fields) {
     const task = { ...this.get(id), ...fields, updatedAt: Date.now() };

@@ -201,6 +201,8 @@ export function openDev(
       .some((c) => c.name === 'queued_at')
   )
     db.exec('alter table tasks add column queued_at integer');
+  // NULL-штампы (базы до колонки, восстановленные бэкапы) в конец очереди не сортировать — заполняем
+  db.prepare(`update tasks set queued_at = updated_at where status = 'queued' and queued_at is null`).run();
 
   const q = {
     list: db.prepare(`
