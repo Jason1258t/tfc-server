@@ -1038,6 +1038,24 @@ export class Worker {
       result,
       error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
     });
+    // Состояние общего clone сломает каждую следующую задачу. Сохраняем очередь до ручного resume.
+    if (!result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
+      this.store.pause(true);
+      const waiting = this.store.update(task.id, {
+        status: 'pending',
+        attempts: updated.attempts,
+        result: updated.result,
+        error: `Очередь на паузе: подготовка Git требует внимания. ${result.error ?? ''}`,
+        waitNetwork: false,
+        finishedAt: null,
+        retryCount: retries,
+        notBefore: 0,
+      });
+      appendJournal(attempt.dir, { stage: 'git', event: 'pause', status: 'error', detail: waiting.error });
+      this.notice(waiting, `${waiting.error} После исправления выполните ocw resume; задачи сохранены в очереди.`);
+      this.sessions?.finished(task.id, attempt.number);
+      return;
+    }
     // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
     const loop = result.ok ? { detected: false } : this.detectLoop(updated);
     // Сетевой сбой после старта агента — не повтор попытки, а продолжение той же сессии (как retry --resume):

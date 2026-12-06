@@ -128,7 +128,13 @@ export function isNetworkFailure(failure) {
   if (failure.status === 429) return true;
   const code = failure.cause?.code ?? codeFromText(failure.cause?.message) ?? '';
   if (/^(E[A-Z]+|CERT_|UNABLE_TO_VERIFY)/.test(code)) return true;
-  return /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|socket hang up|network|could not resolve|name resolution/i.test(
-    failure.cause?.message ?? '',
+  const message = failure.cause?.message ?? '';
+  return (
+    /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|socket hang up|network|could not resolve|name resolution/i.test(
+      message,
+    ) ||
+    /connection (?:timed out|refused|reset|closed)|operation timed out|failed to connect|couldn't connect|no route to host/i.test(
+      message,
+    )
   );
 }

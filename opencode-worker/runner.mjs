@@ -11,6 +11,7 @@ import { retryAfter } from './retry.mjs';
 import { startOpenCodeSession } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
+let preparingGit = false;
 import { verifyRecovery, confirmSession } from './recovery.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
@@ -302,6 +303,7 @@ async function main() {
       detail: `сессия ${attempt.recovery.sessionId}, worktree ${attempt.recovery.worktree}`,
     });
   } else {
+    preparingGit = true;
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
     await git(project.repo, 'fetch', 'origin', 'main');
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
@@ -359,6 +361,7 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools (основной clone)' });
     const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
     if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
+    preparingGit = false;
     await prepareMain(project.repo, env);
     appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
   }
@@ -663,7 +666,10 @@ main().catch(async (e) => {
   sessionLine({ k: 'error', t: Date.now(), text: message.slice(0, 4000) });
   // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
   // («Could not resolve hostname…», «ENETUNREACH: …» без поля code).
-  const networkLike = isNetworkFailure(failure) || isNetworkFailure({ cause: { message } });
+  const networkLike =
+    isNetworkFailure(failure) ||
+    isNetworkFailure({ cause: { message } }) ||
+    (preparingGit && /^git: таймаут \d+ мс/.test(message));
   // До старта агента внешних действий ещё нет — повторяется любая ошибка: сеть появится — worker дождётся,
   // при сети — повтор в лимите maxAttempts. После старта новую попытку не запускают (инструменты уже
   // действовали вовне): сетевой сбой помечается продолжаемым, и следующая попытка продолжит ту же сессию.
@@ -680,6 +686,7 @@ main().catch(async (e) => {
   save({
     ok: false,
     error: message,
+    ...(preparingGit && !networkLike ? { setupBlocked: true } : {}),
     retryable,
     resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
