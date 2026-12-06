@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
+import { prepareMain, prepareTools, prepareWorkspaces } from './workspaces.mjs';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
@@ -355,7 +355,7 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
     // Слияние двигает указатель tools: сначала догоняем его рабочую копию, затем ставим зависимости.
     appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'info', detail: 'tools (основной clone)' });
-    await git(project.repo, 'submodule', 'update', '--init', 'tools');
+    await prepareTools(project.repo);
     appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools (основной clone)' });
     const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
     if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
@@ -390,7 +390,13 @@ async function main() {
       fs.existsSync(path.join(attempt.worktree, '.gitmodules')) &&
       fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
     ) {
-      await git(attempt.worktree, 'submodule', 'update', '--init', 'tools');
+      appendJournal(attempt.dir, {
+        stage: 'git',
+        event: 'submodule',
+        status: 'info',
+        detail: 'tools (локальные объекты основной копии)',
+      });
+      await prepareTools(project.repo, attempt.worktree);
       appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools' });
     }
   }

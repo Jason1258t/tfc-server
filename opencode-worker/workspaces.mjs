@@ -3,6 +3,16 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { git, run } from './process.mjs';
 
+/** Не скачиваем историю tools заново для каждой задачи; клон остаётся независимым от основной копии. */
+export async function prepareTools(repo, worktree = repo) {
+  const args = ['-C', worktree, 'submodule', 'update', '--init'];
+  const reference = path.join(repo, 'tools');
+  if (worktree !== repo && fs.existsSync(path.join(reference, '.git')))
+    args.push('--reference', reference, '--dissociate');
+  args.push('--', 'tools');
+  await run('git', args, { timeout: 600000 });
+}
+
 /** Зависимости основной копии соответствуют lock-файлу после fetch/merge. */
 export async function prepareMain(repo, env) {
   if (!fs.existsSync(path.join(repo, 'package-lock.json'))) return;
