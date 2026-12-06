@@ -65,6 +65,7 @@ export class Worker {
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
     this.sample = { mode: 'unknown' };
     this.error = null;
+    this.syncError = null;
     this.stopping = false;
     this.mutating = Promise.resolve();
     this.normalSince = 0;
@@ -162,6 +163,7 @@ export class Worker {
       modelReady: (await this.providerReady()) || false,
       paused: this.store.paused() || Boolean(this.model.waiting),
       error: this.error,
+      syncError: this.syncError,
       resources: {
         mode: this.sample.mode,
         availableMiB: this.sample.availableMiB,
@@ -235,8 +237,8 @@ export class Worker {
         status: null,
         cause: { code: null, message: e.message },
       };
-      this.error = `Публикация снимка воркера: ${failureText(failure)}`;
-      console.error(this.error);
+      this.syncError = `Публикация снимка воркера: ${failureText(failure)}`;
+      console.error(this.syncError);
     }
   }
   /**
@@ -556,10 +558,10 @@ export class Worker {
       try {
         queued = await this.tracker.queued();
       } catch (e) {
-        this.error = `Очередь трекера недоступна: ${e.message}`;
+        this.syncError = `Очередь трекера недоступна: ${e.message}`;
         return;
       }
-      this.error = null;
+      this.syncError = null;
       this.refreshQueueOrder(queued);
       const ids = new Set(queued.map((t) => t.id));
       for (const task of this.store
@@ -570,7 +572,7 @@ export class Worker {
           this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
           this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
         } catch (e) {
-          this.error = `Снятие ${task.id}: ${e.message}`;
+          this.syncError = `Снятие ${task.id}: ${e.message}`;
           return;
         }
       }
@@ -584,7 +586,7 @@ export class Worker {
           const created = this.store.add(this.pullProjectName(), taskText(t, this.tracker.siteUrl), t.queuedAt ?? null);
           await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
         } catch (e) {
-          this.error = `Очередь трекера (#${t.id}): ${e.message}`;
+          this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
           return;
         }
       }
