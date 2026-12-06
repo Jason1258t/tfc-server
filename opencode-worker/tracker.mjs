@@ -70,14 +70,18 @@ export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_S
     /**
      * Вернуть задачу в общий список: из queued — todo без исполнителя; из doing под этим же воркером —
      * тоже todo: дроп задачи из-за ошибки не оставляет её «В работе». Ведёт другой агент или задача
-     * закрыта — поля не трогаем, остаётся только запись в журнале.
+     * закрыта — поля не трогаем, остаётся только запись в журнале. Исключение: задача снова в очереди по
+     * постановке, сделанной позже решённого возврата (unlessQueuedAfter — момент решения), — её не
+     * возвращаем, повтор с сайта важнее отложенного итога прошлой попытки.
      */
-    async release(devId, note) {
+    async release(devId, note, { unlessQueuedAfter = 0 } = {}) {
       const { task } = await request('GET', `tasks/${devId}`);
       const own =
         String(task.assignee ?? '')
           .trim()
           .toLowerCase() === String(agentName).trim().toLowerCase();
+      if (task.status === 'queued' && (task.queuedAt ?? 0) > unlessQueuedAfter)
+        return request('POST', `tasks/${devId}/notes`, { text: note });
       if (task.status === 'queued' || (task.status === 'doing' && own))
         return request('PATCH', `tasks/${devId}`, { status: 'todo', assignee: null, note });
       return request('POST', `tasks/${devId}/notes`, { text: note });

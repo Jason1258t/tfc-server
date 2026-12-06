@@ -175,7 +175,8 @@ const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contract
 
 /**
  * Поддельный трекер: состояния dev-задач и вызовы воркера записываются. release повторяет решение
- * настоящего клиента: queued и своя doing возвращаются в «Надо», чужая и закрытая — только запись.
+ * настоящего клиента: queued и своя doing возвращаются в «Надо», чужая и закрытая — только запись;
+ * свежая постановка в очередь (queuedAt позже unlessQueuedAfter) возвратом не отменяется.
  */
 function makeFakeTracker(agentName = 'OpenCode') {
   const tasks = new Map();
@@ -185,12 +186,12 @@ function makeFakeTracker(agentName = 'OpenCode') {
     url: 'http://tracker.example',
     tasks,
     calls,
-    seed(id, status, assignee) {
-      tasks.set(id, { id, status, assignee });
+    seed(id, status, assignee, queuedAt = null) {
+      tasks.set(id, { id, status, assignee, queuedAt });
     },
     failGet: false,
     async queued() {
-      return [];
+      return [...tasks.values()].filter((t) => t.status === 'queued');
     },
     async note(devId, text) {
       calls.push(['note', devId, text]);
@@ -199,12 +200,16 @@ function makeFakeTracker(agentName = 'OpenCode') {
       calls.push(['queue', devId, note]);
     },
     async publish() {},
-    async release(devId, note) {
+    async release(devId, note, { unlessQueuedAfter = 0 } = {}) {
       const task = tasks.get(devId);
       const own =
         String(task?.assignee ?? '')
           .trim()
           .toLowerCase() === agentName.toLowerCase();
+      if (task?.status === 'queued' && (task.queuedAt ?? 0) > unlessQueuedAfter) {
+        calls.push(['note', devId, note]);
+        return;
+      }
       if (task && (task.status === 'queued' || (task.status === 'doing' && own))) {
         task.status = 'todo';
         task.assignee = null;
@@ -772,6 +777,56 @@ try {
     return 'трекер недоступен — попытка всё равно завершена, без заметки';
   });
 
+  await step('Трекер', 'Завершённая задача берётся снова только по постановке в очередь свежее записи', async () => {
+    const tracker = makeFakeTracker();
+    const rq = makeWorker(path.join(temp, 'retake'), { repo, tracker });
+    const t0 = Date.now();
+    tracker.seed(20, 'queued', 'OpenCode', t0 - 60_000);
+    const old = rq.worker.store.add('tfc-plans', 'Dev-задача #20 «Завершена» — dev_get id=20');
+    rq.worker.store.update(old.id, { status: 'completed' });
+    await rq.worker.syncTracker();
+    assert.equal(
+      rq.worker.store.list().filter((x) => x.devId === 20 && x.status === 'pending').length,
+      0,
+      'постановка старше записи — это же событие воркер уже отработал',
+    );
+    tracker.tasks.get(20).queuedAt = t0 + 60_000;
+    await rq.worker.syncTracker();
+    const entries = rq.worker.store.list().filter((x) => x.devId === 20 && x.status === 'pending');
+    assert.equal(entries.length, 1, 'повтор с сайта после завершения взят новой записью очереди');
+    rq.worker.store.close();
+    return 'завершённая задача: прежняя постановка не берётся, свежая — берётся';
+  });
+
+  await step('Трекер', 'Дроп не отменяет постановку в очередь, сделанную после сбоя', async () => {
+    const tracker = makeFakeTracker();
+    const fg = makeWorker(path.join(temp, 'flushguard'), { repo, tracker });
+    tracker.seed(21, 'queued', 'OpenCode', Date.now() - 120_000);
+    const task = fg.worker.store.add('tfc-plans', 'Dev-задача #21 «Дроп и повтор» — dev_get id=21');
+    await fg.worker.launch(fg.worker.store.get(task.id));
+    await crashAttempt(fg.worker, fg.executor, repo, path.join(temp, 'flushguard'), task.id);
+    fg.worker.store.update(task.id, { retryCount: fg.config.maxAttempts - 1 });
+    await fg.worker.reconcile(fg.worker.store.get(task.id));
+    assert.equal(fg.worker.store.get(task.id).trackerOutcome, 'release', 'итог дропа ждёт доставки');
+    // Хост ставит задачу в очередь заново, пока итог дропа ещё не доставлен
+    tracker.tasks.get(21).queuedAt = Date.now() + 60_000;
+    await fg.worker.flushTracker();
+    assert.equal(tracker.tasks.get(21).status, 'queued', 'свежая постановка не возвращена в «Надо»');
+    assert.equal(fg.worker.store.get(task.id).trackerOutcome, 'done', 'итог доставлен записью в журнал');
+    assert.ok(
+      tracker.calls.some((c) => c[0] === 'note' && /Очередь воркера/.test(String(c[2]))),
+      'причина сбоя попала в журнал трекера',
+    );
+    await fg.worker.syncTracker();
+    assert.equal(
+      fg.worker.store.list().filter((x) => x.devId === 21 && x.status === 'pending').length,
+      1,
+      'повтор взят следующей сверкой очереди',
+    );
+    fg.worker.store.close();
+    return 'свежий повтор с сайта переживает доставку дропа и берётся сверкой';
+  });
+
   await step('Трекер', 'release: queued и своя doing → «Надо», чужая и закрытая — только запись', async () => {
     const client = createTrackerClient({
       url: 'http://tracker.example',
@@ -794,6 +849,20 @@ try {
         calls.at(-1),
         ['PATCH', 'tasks/9', { status: 'todo', assignee: null, note: 'причина', by: 'OpenCode' }],
         'queued возвращается в «Надо» без исполнителя',
+      );
+      task = { status: 'queued', assignee: 'Worker', queuedAt: 5000 };
+      await client.release(9, 'причина', { unlessQueuedAfter: 1000 });
+      assert.deepEqual(
+        calls.at(-1),
+        ['POST', 'tasks/9/notes', { text: 'причина', by: 'OpenCode' }],
+        'постановка в очередь свежее решённого возврата — только запись',
+      );
+      task = { status: 'queued', assignee: 'Worker', queuedAt: 500 };
+      await client.release(9, 'причина', { unlessQueuedAfter: 1000 });
+      assert.deepEqual(
+        calls.at(-1),
+        ['PATCH', 'tasks/9', { status: 'todo', assignee: null, note: 'причина', by: 'OpenCode' }],
+        'постановка старше решённого возврата — возвращается в «Надо»',
       );
       task = { status: 'doing', assignee: 'OpenCode' };
       await client.release(9, 'причина');

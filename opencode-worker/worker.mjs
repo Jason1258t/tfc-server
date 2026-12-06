@@ -521,7 +521,9 @@ export class Worker {
           ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
           : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
       try {
-        await (t.trackerOutcome === 'release' ? this.tracker.release(t.devId, text) : this.tracker.note(t.devId, text));
+        await (t.trackerOutcome === 'release'
+          ? this.tracker.release(t.devId, text, { unlessQueuedAfter: t.updatedAt ?? 0 })
+          : this.tracker.note(t.devId, text));
         this.store.update(t.id, { trackerOutcome: 'done' });
       } catch (e) {
         this.error = `Отчёт трекеру (#${t.devId}): ${e.message}`;
@@ -542,6 +544,10 @@ export class Worker {
    * Сверка с очередью трекера: он — источник правды (задача в queued ждёт воркер).
    * Новые queued забираем, исчезнувшие из queued снимаем, пока по ним не началась работа агента.
    * Порядок трекера применяется ко всем ждущим записям: пересортировка на сайте доходит и до уже забранных.
+   * Активные записи и записи с недоставленным итогом (release/note) заново не берём. Запись, отработанную
+   * по текущей постановке (в очереди нет ничего свежее записи о задаче), тоже не берём. Постановка, сделанная
+   * позже записи (повтор с сайта после завершения или дропа), берётся снова: иначе она навсегда висит
+   * в очереди сайта и рассинхронизирует статус на /dev (#557).
    */
   syncTracker() {
     return this.serial(async () => {
@@ -570,11 +576,10 @@ export class Worker {
       }
       for (const t of queued) {
         const mine = this.store.list().filter((x) => x.devId === t.id);
-        if (
-          mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status)) ||
-          mine.some((x) => x.status === 'completed' || x.trackerOutcome === 'release' || x.trackerOutcome === 'note')
-        )
-          continue;
+        if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
+        if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) continue;
+        const lastTouched = Math.max(0, ...mine.map((x) => x.updatedAt ?? x.createdAt ?? 0));
+        if (mine.length && (t.queuedAt ?? 0) <= lastTouched) continue;
         try {
           const created = this.store.add(this.pullProjectName(), taskText(t, this.tracker.siteUrl), t.queuedAt ?? null);
           await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
