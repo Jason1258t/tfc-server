@@ -20,9 +20,7 @@ Ollama, Docker, AutoLab и разделы дисков не меняет. Тре
 - `agent/.config/tfc/mcp-firestore.json`: ключ для работы MCP с Firestore;
 - `agent/.config/tfc/site-deploy.json`: отдельный service account с Firebase Hosting Admin для деплоя сайта;
 - `agent/.local/share/opencode/opencode.db`: учётные данные OpenCode 2, ключ NVIDIA вводится владельцем через CLI;
-- `agent/.ssh/`: отдельный Git deploy key для выборки (fetch) основного clone;
-- `agent/.config/tfc/github-credentials`: учётные данные HTTPS для push агента (fine-grained PAT); SSH из песочницы
-  агента не работает — см. «Доступ к GitHub»;
+- `agent/.ssh/`: отдельный Git deploy key с записью в целевой репозиторий;
 - `projects/tfc-plans/.env.local`: настройки сборки сайта.
 
 Ключ NVIDIA вводится без аргумента с секретом и без записи в историю shell:
@@ -54,23 +52,18 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
 
 ## Доступ к GitHub
 
-Агент исполняется в systemd unit с `PrivateUsers=yes`: внутри user namespace системный root не отображается, и
-OpenSSH отвергает системные конфиги по владельцу (`Bad owner or permissions on /etc/ssh/ssh_config.d/…`). Поэтому
-SSH из песочницы агента не работает — принято: сдача идёт по HTTPS, ssh-доступ для push не настраивается.
-
-Владелец создаёт fine-grained PAT только на репозиторий проекта (`Contents: Read and write`) и кладёт его в
-`agent/.config/tfc/github-credentials` (0600, одна строка `https://x-access-token:<token>@github.com`), затем в HOME
-агента включает хранилище учётных данных:
+Агент пушит своим deploy key из `agent/.ssh/`: runner передаёт `GIT_SSH_COMMAND="ssh -F <agentHome>/.ssh/config …"`.
+`-F` отключает чтение системного `/etc/ssh/ssh_config`, а он в песочнице агента (`PrivateUsers=yes`) отвергается по
+владельцу. Поэтому **ручная** проверка `ssh -T git@github.com` внутри песочницы падает с
+`Bad owner or permissions on /etc/ssh/ssh_config.d/…` — это не отсутствие доступа. Проверять нужно так же, как git:
 
 ```bash
-sudo -u ocworker env HOME=/var/lib/ocworker/agent \
-  git config --global credential.helper 'store --file=/var/lib/ocworker/agent/.config/tfc/github-credentials'
-sudo -u ocworker git -C /var/lib/ocworker/projects/tfc-plans remote set-url origin https://github.com/Jason1258t/tfc-plans.git
+ssh -F "$HOME/.ssh/config" -o BatchMode=yes -T git@github.com   # «Hi <repo>!», а не Bad owner
+git -C /var/lib/ocworker/projects/tfc-plans push --dry-run origin main
 ```
 
-Проверка от `ocworker`: `git -C /var/lib/ocworker/projects/tfc-plans push --dry-run origin main` отвечает
-«Everything up-to-date» без запроса пароля. Агент читает тот же файл (он в его HOME) — права токена ограничены одним
-репозиторием, отзывается в GitHub одной кнопкой. Deploy key в `agent/.ssh/` остаётся для fetch основного процесса.
+Сбой сдачи «main отвергнут (non-fast-forward)» — не про доступ: пока шли проверки, кто-то слил в `origin/main`;
+`ship` в этом случае возвращает локальный `main` к прежнему состоянию, и сдачу повторяют поверх свежего `main`.
 
 ## Обновление
 

@@ -312,28 +312,32 @@ async function main() {
       timeout: 120000,
     });
     if (merge.code !== 0) {
-      // После неудачной сдачи в основной копии остаётся локальное слияние: origin/main — его предок, а все
-      // локальные коммиты — слияния, и работа каждой ветки цела. Такой main возвращаем к origin/main: иначе
-      // каждая следующая попытка умирает на merge --ff-only, а очередь стоит.
+      // После неудачной сдачи main расходится с origin/main: в нём остаётся локальное слияние, а сама работа — в
+      // ветках. Если все коммиты, которых нет в origin/main, есть в какой-то ветке, main можно вернуть к
+      // origin/main; иначе это чужая работа и трогать нельзя. Без этого каждая попытка умирает на merge --ff-only.
       const base = 'origin/main';
-      const [ancestor, local, merges] = await Promise.all([
-        run('git', ['-C', project.repo, 'merge-base', '--is-ancestor', base, 'HEAD'], {
-          allowFailure: true,
-          timeout: 120000,
-        }),
-        run('git', ['-C', project.repo, 'rev-list', `${base}..HEAD`], { allowFailure: true, timeout: 120000 }),
-        run('git', ['-C', project.repo, 'rev-list', '--merges', `${base}..HEAD`], {
-          allowFailure: true,
-          timeout: 120000,
-        }),
-      ]);
-      const localCommits = local.stdout.trim().split('\n').filter(Boolean);
-      const mergeCommits = merges.stdout.trim().split('\n').filter(Boolean);
-      if (ancestor.code !== 0 || !localCommits.length || mergeCommits.length !== localCommits.length)
+      const refs = await run('git', ['-C', project.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads'], {
+        allowFailure: true,
+        timeout: 120000,
+      });
+      const others = refs.stdout
+        .split('\n')
+        .map((x) => x.trim())
+        .filter((x) => x && x !== 'refs/heads/main');
+      const localOnly = await run(
+        'git',
+        ['-C', project.repo, 'rev-list', `${base}..HEAD`, ...(others.length ? ['--not', ...others] : [])],
+        { allowFailure: true, timeout: 120000 },
+      );
+      const stray = localOnly.stdout.trim().split('\n').filter(Boolean);
+      if (refs.code !== 0 || localOnly.code !== 0 || stray.length)
         throw new Error(
-          `Основной clone не догоняет origin/main и это не следы неудачной сдачи ` +
-            `(локальных коммитов ${localCommits.length}, из них слияний ${mergeCommits.length}): ` +
-            `${(merge.stderr || merge.stdout).trim().slice(-500)}`,
+          `Основной clone не догоняет origin/main, а коммиты ${
+            stray
+              .slice(0, 5)
+              .map((x) => x.slice(0, 8))
+              .join(', ') || '(нет)'
+          } ` + `не принадлежат ни одной ветке — не трогаю: ${(merge.stderr || merge.stdout).trim().slice(-500)}`,
         );
       const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules')).stdout.trim();
       if (dirty)
@@ -344,7 +348,7 @@ async function main() {
         stage: 'git',
         event: 'merge',
         status: 'info',
-        detail: `main расходился с origin/main после неудачной сдачи (${localCommits.length} слияний) — возвращаю к origin/main`,
+        detail: 'main расходился с origin/main после неудачной сдачи — возвращаю к origin/main (работа в ветках)',
       });
       await git(project.repo, 'reset', '--hard', base);
     }
