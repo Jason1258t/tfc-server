@@ -231,7 +231,7 @@ prepare_code() {
   # Копируем только код службы (как install.sh копирует *.mjs)
   local staging="$STAGING_DIR"
   cp "$work/repo/server/opencode-worker/"*.mjs "$staging/"
-  cp "$work/repo/server/opencode-worker/update.sh" "$staging/"
+  cp "$work/repo/server/opencode-worker/update.sh" "$work/repo/server/opencode-worker/setup-tools.sh" "$staging/"
   chmod 755 "$staging/update.sh"
   cp "$work/repo/server/opencode-worker/README.md" "$staging/"
   cp "$work/repo/server/opencode-worker/config.example.json" "$work/repo/server/opencode-worker/package.json" "$staging/"
@@ -340,6 +340,7 @@ EOF
   # Staging рядом с кодом: перенос остаётся на одной файловой системе.
   STAGING_DIR="$(mktemp -d "$(dirname "$CODE_DIR")/.ocw-update.XXXXXX")"
   local new_dir; new_dir="$(prepare_code)"
+  bash "$new_dir/setup-tools.sh" --install
   OLD_DIR="$CODE_DIR.pre-update-$(date +%s)-$$"
   [[ -d "$CODE_DIR" ]] || fail "нет установленного кода: $CODE_DIR"
   mv "$CODE_DIR" "$OLD_DIR"

@@ -3,6 +3,7 @@
 set -euo pipefail
 if [[ $(id -u) != 0 ]]; then echo 'Запустите через sudo bash install.sh' >&2; exit 1; fi
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+bash "$source_dir/setup-tools.sh" --install
 worker_user=ocworker
 worker_root=/var/lib/ocworker
 worker_home=$worker_root/agent
@@ -14,7 +15,7 @@ fi
 worker_uid=$(id -u "$worker_user")
 install -d -m 755 "$worker_code"
 install -m 644 "$source_dir/"*.mjs "$worker_code/"
-install -m 755 "$source_dir/update.sh" "$worker_code/update.sh"
+install -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" "$worker_code/"
 install -m 644 "$source_dir/README.md" "$worker_code/README.md"
 install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
 # Метка установленного выпуска: коммит исходников, а без копии репозитория — версия.
