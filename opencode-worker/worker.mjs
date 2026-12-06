@@ -73,6 +73,8 @@ export class Worker {
     this.model = {
       checkedAt: 0,
       failed: false,
+      checking: false,
+      progress: null,
       catalogCount: 0,
       candidates: [],
       error: null,
@@ -119,6 +121,8 @@ export class Worker {
       selection: this.model.selection ?? null,
       delegation: this.model.delegation ?? null,
       waiting: Boolean(this.model.waiting),
+      checking: Boolean(this.model.checking),
+      progress: this.model.progress,
       model: this.config.model,
       source: this.config.modelSource,
       checkedAt: this.model.checkedAt || null,
@@ -632,11 +636,25 @@ export class Worker {
   async ensureModel({ force = false } = {}) {
     const now = Date.now();
     const wait = this.model.failed ? 60000 : this.config.modelCheckMs;
+    // Проверка уже идёт — не запускать повторно, отдать текущее состояние с прогрессом.
+    if (!force && this.model.checking)
+      return { ok: true, model: this.config.model, checking: true, progress: this.model.progress };
     if (!force && this.model.checkedAt && now - this.model.checkedAt < wait)
       return this.model.failed ? { ok: false, error: this.model.error } : { ok: true, model: this.config.model };
     const env = this.environment();
     const key = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
+    // Общий deadline на всю проверку модели: должен укладываться в клиентский таймаут (120 000 мс).
+    const deadlineAt = now + this.config.modelCheckDeadlineMs;
     let catalog;
+    this.model = {
+      ...this.model,
+      checkedAt: now,
+      checking: true,
+      failed: false,
+      waiting: false,
+      progress: { phase: 'catalog', percent: 0 },
+      error: null,
+    };
     try {
       catalog = await fetchCatalog({
         url: this.config.modelCatalogUrl,
@@ -647,7 +665,7 @@ export class Worker {
       // Каталог недоступен: работающую настройку не меняем, ошибку показываем в состоянии.
       // Сообщение сохраняет прежний вид и дополняется адресом, статусом и кодом причины.
       const error = e.message || failureText(e.network ?? { operation: 'catalog', cause: { message: 'неизвестно' } });
-      this.model = { ...this.model, checkedAt: now, failed: true, catalogCount: 0, error };
+      this.model = { ...this.model, checkedAt: now, checking: false, failed: true, catalogCount: 0, error };
       if (this.config.modelTier) {
         this.model.waiting = true;
         this.model.selection = null;
@@ -672,20 +690,48 @@ export class Worker {
           );
         return checks.get(model);
       };
+      const tiers = ['S', 'A', 'B', 'C'];
       const delegation = {};
-      for (const requested of ['S', 'A', 'B', 'C']) {
-        delegation[requested] = await selectTierModel({ requested, catalog, check });
+      for (let tierIndex = 0; tierIndex < tiers.length; tierIndex++) {
+        const requested = tiers[tierIndex];
+        this.model.progress = {
+          phase: 'tiers',
+          tier: requested,
+          checked: tierIndex,
+          total: tiers.length,
+          percent: Math.round((tierIndex / tiers.length) * 100),
+        };
+        delegation[requested] = await selectTierModel({
+          requested,
+          catalog,
+          check,
+          deadlineAt,
+          concurrency: this.config.modelProbeConcurrency,
+          onProgress: (entry) => {
+            this.model.progress = {
+              phase: 'tiers',
+              tier: requested,
+              candidate: entry.id,
+              ok: entry.ok,
+              checked: tierIndex,
+              total: tiers.length,
+              percent: Math.round((tierIndex / tiers.length) * 100),
+            };
+          },
+        });
       }
       const selection = delegation[this.config.modelTier];
       this.model = {
         ...this.model,
         checkedAt: now,
+        checking: false,
         failed: !selection.id,
         waiting: !selection.id,
         catalogCount: catalog.length,
         candidates: selection.id ? [selection.id] : [],
         selection,
         delegation,
+        progress: { phase: 'done', percent: 100 },
         error: selection.id ? null : `${selection.detail}. ${selection.failures.join('; ')}`,
       };
       if (!selection.id) return { ok: false, error: this.model.error };
@@ -706,10 +752,12 @@ export class Worker {
       this.model = {
         ...this.model,
         checkedAt: now,
+        checking: false,
         failed: false,
         catalogCount: catalog.length,
         candidates: decision.candidates,
         error: null,
+        progress: { phase: 'done', percent: 100 },
       };
       ensureOpencodeModel(this.config, this.config.model);
       return { ok: true, model: this.config.model, changed: false };
@@ -720,10 +768,12 @@ export class Worker {
       this.model = {
         ...this.model,
         checkedAt: now,
+        checking: false,
         failed: true,
         catalogCount: catalog.length,
         candidates: decision.candidates,
         error,
+        progress: { phase: 'done', percent: 100 },
       };
       return { ok: false, error };
     }
@@ -748,10 +798,12 @@ export class Worker {
       this.model = {
         ...this.model,
         checkedAt: now,
+        checking: false,
         failed: true,
         catalogCount: catalog.length,
         candidates: decision.candidates,
         error,
+        progress: { phase: 'done', percent: 100 },
       };
       return { ok: false, error };
     }
@@ -762,10 +814,12 @@ export class Worker {
     this.model = {
       ...this.model,
       checkedAt: now,
+      checking: false,
       failed: false,
       catalogCount: catalog.length,
       candidates: decision.candidates,
       error: null,
+      progress: { phase: 'done', percent: 100 },
       replaced: previous ? { from: previous, to: model, at: now, reason: decision.reason } : null,
     };
     console.log(`Модель worker: ${previous ? `${previous} → ` : ''}${model} (${decision.reason})`);
