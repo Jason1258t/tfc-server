@@ -42,6 +42,10 @@ export function loadConfig(file = defaultConfigPath()) {
     modelCheckMs: 900000,
     modelCatalogTimeoutMs: 45000,
     modelControlTimeoutMs: 120000,
+    /** Общий deadline на проверку модели (все тиры): должен укладываться в клиентский таймаут (120 000 мс). */
+    modelCheckDeadlineMs: 100000,
+    /** Сколько кандидатов одного тира проверяются параллельно. */
+    modelProbeConcurrency: 2,
     agentName: 'OpenCode',
     trackerPollMs: 15000,
     /** Свежесть порядка очереди при выборе следующей задачи: старше — запрос к трекеру перед запуском */
@@ -88,6 +92,8 @@ export function loadConfig(file = defaultConfigPath()) {
     'modelCheckMs',
     'modelCatalogTimeoutMs',
     'modelControlTimeoutMs',
+    'modelCheckDeadlineMs',
+    'modelProbeConcurrency',
     'trackerPollMs',
     'queueOrderTtlMs',
     'snapshotPollMs',

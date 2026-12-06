@@ -16,31 +16,106 @@ export function tierCandidates(requested) {
   return order.flatMap((tier) => modelTiers[tier].map((id) => ({ id, tier })));
 }
 
-/** Контрольный запрос обязателен даже для сохранённой модели: каталог не гарантирует доступ. */
-export async function selectTierModel({ requested, catalog, check }) {
-  const candidates = tierCandidates(requested);
-  const failures = [];
-  for (const candidate of candidates) {
-    if (!catalog.includes(candidate.id)) {
-      failures.push(`${candidate.id}: нет в каталоге`);
-      continue;
-    }
-    const result = await check(candidate.id);
-    if (result.ok) {
-      const direction =
-        candidate.tier === requested
-          ? 'тот же тир'
-          : Object.keys(modelTiers).indexOf(candidate.tier) > Object.keys(modelTiers).indexOf(requested)
-            ? 'понижение'
-            : 'повышение';
-      return {
-        ...candidate,
-        requested,
-        failures,
-        detail: `${direction}: ${requested} → ${candidate.tier}, ${candidate.id}`,
-      };
-    }
-    failures.push(`${candidate.id}: ${result.detail}`);
+/**
+ * Один ответ на контрольный запрос с жёстким верхним пределом по времени.
+ * promise — проверка одного кандидата; deadlineAt — абсолютный момент, до которого
+ * надо уложиться. Возвращает результат или { ok: false, detail } при превышении.
+ */
+async function raceWithDeadline(promise, deadlineAt, label) {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) return { ok: false, detail: `дедлайн истёк до пробы ${label}` };
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`дедлайн: ${label} не уложился`)), remaining);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
   }
-  return { requested, failures, detail: `Пауза: для тира ${requested} нет доступных разрешённых моделей` };
+}
+
+/**
+ * Контрольный запрос одного кандидата с отчётом о прогрессе.
+ * check — функция, возвращающая Promise<{ ok, detail }>; deadlineAt — абсолютный дедлайн.
+ * Возвращает { id, tier, ok, detail, durationMs }.
+ */
+async function probeCandidate({ id, tier, check, deadlineAt, onProgress }) {
+  const started = Date.now();
+  let result;
+  try {
+    result = await raceWithDeadline(check(id), deadlineAt, id);
+  } catch (e) {
+    result = { ok: false, detail: e.message || 'проверка прервана' };
+  }
+  const entry = { id, tier, ok: Boolean(result.ok), detail: result.detail || '', durationMs: Date.now() - started };
+  onProgress?.(entry);
+  return entry;
+}
+
+/**
+ * Проверка кандидатов одного тира с ограниченной параллельностью и общим дедлайном.
+ * Кандидаты, отсутствующие в каталоге, пропускаются без пробы.
+ * Возвращает первую удачную проверку (лучшую) или null, если все пробы провалились
+ * или время вышло. `checked` — все испытанные кандидаты с результатами для прогресса.
+ */
+export async function selectTierModel({ requested, catalog, check, deadlineAt, concurrency = 2, onProgress } = {}) {
+  const candidates = tierCandidates(requested).filter((c) => catalog.includes(c.id));
+  const failures = [];
+  const checked = [];
+  const active = new Set();
+  let best = null;
+  let i = 0;
+
+  const launch = () => {
+    while (i < candidates.length && active.size < concurrency) {
+      const candidate = candidates[i++];
+      const p = probeCandidate({
+        id: candidate.id,
+        tier: candidate.tier,
+        check,
+        deadlineAt,
+        onProgress: (entry) => {
+          checked.push(entry);
+          if (entry.ok && !best) best = { ...candidate, detail: entry.detail };
+          onProgress?.(entry);
+        },
+      });
+      p.finally(() => active.delete(p));
+      active.add(p);
+    }
+  };
+
+  launch();
+  while (active.size > 0) {
+    await Promise.race([...active]);
+    launch();
+  }
+
+  for (const entry of checked) {
+    if (!entry.ok) failures.push(`${entry.id}: ${entry.detail}`);
+  }
+
+  if (best) {
+    const tiers = Object.keys(modelTiers);
+    const direction =
+      best.tier === requested
+        ? 'тот же тир'
+        : tiers.indexOf(best.tier) > tiers.indexOf(requested)
+          ? 'понижение'
+          : 'повышение';
+    return {
+      ...best,
+      requested,
+      failures,
+      checked,
+      detail: `${direction}: ${requested} → ${best.tier}, ${best.id}`,
+    };
+  }
+  return {
+    requested,
+    failures,
+    checked,
+    detail: `Пауза: для тира ${requested} нет доступных разрешённых моделей`,
+  };
 }
