@@ -14,6 +14,7 @@ fi
 worker_uid=$(id -u "$worker_user")
 install -d -m 755 "$worker_code"
 install -m 644 "$source_dir/"*.mjs "$worker_code/"
+install -m 755 "$source_dir/update.sh" "$worker_code/update.sh"
 install -m 644 "$source_dir/README.md" "$worker_code/README.md"
 install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
 # Метка установленного выпуска: коммит исходников, а без копии репозитория — версия.

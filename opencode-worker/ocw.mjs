@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { update } from './update.mjs';
 
 const help = `Очередь OpenCode Worker
   ocw add --project tfc-plans --text 'Dev-задача #430 «…» — dev_get id=430 — URL'
@@ -13,6 +14,7 @@ const help = `Очередь OpenCode Worker
   ocw export ID [--attempt N] [--out FILE] [--include-archive] — архив артефактов попытки
   ocw restore ID [--attempt N] — восстановить worktree отменённой попытки из её архива
   ocw model [--check] — модель NVIDIA и каталог провайдера; --check — обновить сейчас
+  ocw admin update --revision SHA [--timeout N] — обновить worker и дождаться готовности API
   ocw pause | resume
   Общие флаги: --json, --url URL, --config PATH
   Потоки журнала: output (журнал агента), journal (стадии), tools (вызовы инструментов), system (журнал systemd).
@@ -47,6 +49,8 @@ async function main() {
         '--filter',
         '--stream',
         '--out',
+        '--revision',
+        '--timeout',
       ].includes(arg)
     ) {
       if (process.argv[i + 1] === undefined) throw new Error(`Нет значения ${arg}`);
@@ -57,6 +61,25 @@ async function main() {
   const [command, id] = positional;
   if (!command) {
     console.log(help);
+    return;
+  }
+  if (command === 'admin') {
+    if (id !== 'update') throw new Error('Подкоманда admin: update');
+    const revision = flags.revision;
+    if (!revision) throw new Error('Нужна ревизия: --revision <40-значный SHA>');
+    if (!/^[0-9a-f]{40}$/i.test(revision)) {
+      throw new Error('Неверная ревизия: ожидается полный 40-значный SHA (0-9a-f)');
+    }
+    const timeout = flags.timeout === undefined ? 60 : Number(flags.timeout);
+    if (!Number.isInteger(timeout) || timeout <= 0) {
+      throw new Error('Неверный timeout: ожидается положительное целое число секунд');
+    }
+    const result = await update({ revision, timeout });
+    if (flags.json) console.log(JSON.stringify(result, null, 2));
+    else if (result.ok) {
+      console.log(`Обновление завершено: ревизия ${result.revision}, API готов, ревизия подтверждена`);
+    } else console.error(`Ошибка обновления: ${result.error ?? 'неизвестная ошибка'}`);
+    if (!result.ok) process.exitCode = 1;
     return;
   }
   let client = {};

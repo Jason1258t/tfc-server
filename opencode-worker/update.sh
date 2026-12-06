@@ -218,6 +218,8 @@ prepare_code() {
   # Копируем только код службы (как install.sh копирует *.mjs)
   local staging; staging="$(mktemp -d /tmp/ocw-update-staging.XXXXXX)"
   cp "$work/repo/server/opencode-worker/"*.mjs "$staging/"
+  cp "$work/repo/server/opencode-worker/update.sh" "$staging/"
+  chmod 755 "$staging/update.sh"
   cp "$work/repo/server/opencode-worker/README.md" "$staging/"
   cp "$work/repo/server/opencode-worker/config.example.json" "$work/repo/server/opencode-worker/package.json" "$staging/"
   printf '%s\n' "$REVISION" > "$staging/REVISION"

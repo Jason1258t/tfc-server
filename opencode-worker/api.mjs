@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { parseTaskText } from './store.mjs';
+import { update } from './update.mjs';
 
 function authorised(header, token) {
   const actual = Buffer.from(header ?? '');
@@ -90,6 +91,24 @@ export function createApi(worker) {
         if (url.pathname === '/model/check') {
           await worker.ensureModel({ force: true });
           return reply(200, worker.modelState());
+        }
+        if (url.pathname === '/admin/update') {
+          const data = await body(req);
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw Object.assign(new Error('Тело запроса должно быть JSON-объектом'), { statusCode: 400 });
+          }
+          if (typeof data.revision !== 'string' || !/^[0-9a-f]{40}$/i.test(data.revision)) {
+            throw Object.assign(new Error('revision должен быть полным 40-значным SHA коммита (0-9a-f)'), {
+              statusCode: 400,
+            });
+          }
+          const timeout = data.timeout ?? 60;
+          if (!Number.isInteger(timeout) || timeout <= 0) {
+            throw Object.assign(new Error('timeout должен быть целым положительным числом секунд'), {
+              statusCode: 400,
+            });
+          }
+          return reply(200, await update({ revision: data.revision, timeout }));
         }
         if (parts[0] === 'tasks' && parts.length === 3) {
           if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));
