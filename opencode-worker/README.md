@@ -129,6 +129,46 @@ sudo bash server/opencode-worker/update.sh --revision <полный SHA комм
 Очередь и пауза сохраняются: SQLite бэкапится перед изменениями и восстанавливается при отказе, а пауза
 возвращается в исходное состояние. Живая приёмка требует root и доступа к хосту — см. dev-задачу #527.
 
+### Команда `ocw admin update`
+
+Штатная команда обновления worker через HTTP API (вместо ручного запуска `update.sh`):
+
+```bash
+ocw admin update --revision <полный SHA коммита в main> [--timeout 60]
+```
+
+- `--revision SHA` — обязателен, полный 40-значный SHA выпуска, уже влитого в `main`.
+- `--timeout СЕК` — bounded ожидание готовности API после рестарта (по умолчанию 60 с).
+- `--json` — вывод полного структурированного результата.
+
+Что делает команда (через общий модуль `update.mjs`, тот же код, что и HTTP-маршрут):
+
+1. проверяет, что ревизия — полный 40-значный SHA;
+2. фиксирует «до»: модель, `modelSource`, `modelTier`, отпечаток ключа NVIDIA, состояние паузы и `ocw.service`;
+3. вызывает `sudo bash update.sh --revision <SHA> --timeout <N>` (требует root/passwordless sudo);
+4. после завершения скрипта проверяет `GET /status` (HTTP 2xx), что `/opt/opencode-worker/REVISION`
+   совпадает с ожидаемым SHA, что пауза восстановлена, что модель и ключ провайдера не изменились,
+   и что `ocw.service` активен;
+5. возвращает понятный результат: «Обновление завершено: ревизия X, API готов, ревизия подтверждена»
+   либо причину ошибки.
+
+### HTTP endpoint `POST /admin/update`
+
+MCP-обёртка с pinned SHA — тот же код обновления через HTTP API:
+
+```http
+POST /admin/update
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "revision": "<полный SHA>", "timeout": 60 }
+```
+
+Возвращает HTTP 200 с телом результата `update()` (включая `ok: false` и причину при неудаче);
+HTTP 400 при неверной ревизии; HTTP 401 без токена; браузерные `Origin`-запросы отклоняются (403).
+
+Живая приёмка обоих способов требует root/passwordless sudo и доступа к хосту — см. dev-задачу #546.
+
 ## Команды
 
 ```bash
@@ -155,6 +195,7 @@ ocw model
 ocw model --check
 ocw pause
 ocw resume
+ocw admin update --revision <SHA> [--timeout 60] [--json]
 ```
 
 `--file -` читает stdin, `--json` выдаёт JSON, `--config` задаёт клиентский файл, `--url` меняет адрес.
@@ -173,7 +214,7 @@ HTTP: `POST /tasks {project,text}`, `GET /tasks?status=pending,blocked,running`,
 `GET /tasks/:id/logs?attempt=1&offset=0&limit=262144&filter=&stream=output`,
 `GET /tasks/:id/diagnose`, `GET /tasks/:id/diff?attempt=`, `POST /tasks/:id/export`, `POST /tasks/:id/restore`,
 `POST /tasks/:id/cancel`, `POST /tasks/:id/retry {resume,force}`, `GET /status`, `GET /resources`,
-`GET /model`, `POST /model/check`, `POST /pause`, `POST /resume`.
+`GET /model`, `POST /model/check`, `POST /pause`, `POST /resume`, `POST /admin/update {revision, timeout?}`.
 Прогресс выполняющейся попытки runner пишет в `progress.json` каталога попытки: sessionId, шаги, токены
 из `step-finish` (вход/выход/кэш), счётчик и последние вызовы инструментов, последний текст. Рядом — `session.jsonl`,
 транскрипт v2 со стабильными id блоков: поток текста и опубликованных рассуждений, вход/вывод/ошибки инструментов,
