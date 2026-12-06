@@ -307,7 +307,47 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
     if ((await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main')
       throw new Error('Основной clone должен быть на main');
-    await git(project.repo, 'merge', '--ff-only', 'origin/main');
+    const merge = await run('git', ['-C', project.repo, 'merge', '--ff-only', 'origin/main'], {
+      allowFailure: true,
+      timeout: 120000,
+    });
+    if (merge.code !== 0) {
+      // После неудачной сдачи в основной копии остаётся локальное слияние: origin/main — его предок, а все
+      // локальные коммиты — слияния, и работа каждой ветки цела. Такой main возвращаем к origin/main: иначе
+      // каждая следующая попытка умирает на merge --ff-only, а очередь стоит.
+      const base = 'origin/main';
+      const [ancestor, local, merges] = await Promise.all([
+        run('git', ['-C', project.repo, 'merge-base', '--is-ancestor', base, 'HEAD'], {
+          allowFailure: true,
+          timeout: 120000,
+        }),
+        run('git', ['-C', project.repo, 'rev-list', `${base}..HEAD`], { allowFailure: true, timeout: 120000 }),
+        run('git', ['-C', project.repo, 'rev-list', '--merges', `${base}..HEAD`], {
+          allowFailure: true,
+          timeout: 120000,
+        }),
+      ]);
+      const localCommits = local.stdout.trim().split('\n').filter(Boolean);
+      const mergeCommits = merges.stdout.trim().split('\n').filter(Boolean);
+      if (ancestor.code !== 0 || !localCommits.length || mergeCommits.length !== localCommits.length)
+        throw new Error(
+          `Основной clone не догоняет origin/main и это не следы неудачной сдачи ` +
+            `(локальных коммитов ${localCommits.length}, из них слияний ${mergeCommits.length}): ` +
+            `${(merge.stderr || merge.stdout).trim().slice(-500)}`,
+        );
+      const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules')).stdout.trim();
+      if (dirty)
+        throw new Error(
+          `Основной clone разошёлся с origin/main, но в нём есть незакоммиченное — не трогаю: ${dirty.slice(0, 300)}`,
+        );
+      appendJournal(attempt.dir, {
+        stage: 'git',
+        event: 'merge',
+        status: 'info',
+        detail: `main расходился с origin/main после неудачной сдачи (${localCommits.length} слияний) — возвращаю к origin/main`,
+      });
+      await git(project.repo, 'reset', '--hard', base);
+    }
     appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
     // Слияние двигает указатель tools: сначала догоняем его рабочую копию, затем ставим зависимости.
     appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'info', detail: 'tools (основной clone)' });

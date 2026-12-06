@@ -20,7 +20,9 @@ Ollama, Docker, AutoLab и разделы дисков не меняет. Тре
 - `agent/.config/tfc/mcp-firestore.json`: ключ для работы MCP с Firestore;
 - `agent/.config/tfc/site-deploy.json`: отдельный service account с Firebase Hosting Admin для деплоя сайта;
 - `agent/.local/share/opencode/opencode.db`: учётные данные OpenCode 2, ключ NVIDIA вводится владельцем через CLI;
-- `agent/.ssh/`: отдельный Git deploy key с записью в целевой репозиторий;
+- `agent/.ssh/`: отдельный Git deploy key для выборки (fetch) основного clone;
+- `agent/.config/tfc/github-credentials`: учётные данные HTTPS для push агента (fine-grained PAT); SSH из песочницы
+  агента не работает — см. «Доступ к GitHub»;
 - `projects/tfc-plans/.env.local`: настройки сборки сайта.
 
 Ключ NVIDIA вводится без аргумента с секретом и без записи в историю shell:
@@ -49,6 +51,26 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
 Авторизация Bearer, браузерные Origin запросы отклоняются. Открытый CORS отсутствует. CLI по SSH использует
 `/home/master/.config/ocw/client.json`; удалённый клиент — свой файл с url/token (0600) или `OCW_URL`/`OCW_TOKEN`.
 Для доступа с компьютера по умолчанию нужен SSH tunnel `ssh -L 8790:127.0.0.1:8790 master@test1a`.
+
+## Доступ к GitHub
+
+Агент исполняется в systemd unit с `PrivateUsers=yes`: внутри user namespace системный root не отображается, и
+OpenSSH отвергает системные конфиги по владельцу (`Bad owner or permissions on /etc/ssh/ssh_config.d/…`). Поэтому
+SSH из песочницы агента не работает — принято: сдача идёт по HTTPS, ssh-доступ для push не настраивается.
+
+Владелец создаёт fine-grained PAT только на репозиторий проекта (`Contents: Read and write`) и кладёт его в
+`agent/.config/tfc/github-credentials` (0600, одна строка `https://x-access-token:<token>@github.com`), затем в HOME
+агента включает хранилище учётных данных:
+
+```bash
+sudo -u ocworker env HOME=/var/lib/ocworker/agent \
+  git config --global credential.helper 'store --file=/var/lib/ocworker/agent/.config/tfc/github-credentials'
+sudo -u ocworker git -C /var/lib/ocworker/projects/tfc-plans remote set-url origin https://github.com/Jason1258t/tfc-plans.git
+```
+
+Проверка от `ocworker`: `git -C /var/lib/ocworker/projects/tfc-plans push --dry-run origin main` отвечает
+«Everything up-to-date» без запроса пароля. Агент читает тот же файл (он в его HOME) — права токена ограничены одним
+репозиторием, отзывается в GitHub одной кнопкой. Deploy key в `agent/.ssh/` остаётся для fetch основного процесса.
 
 ## Обновление
 
