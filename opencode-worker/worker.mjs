@@ -580,10 +580,15 @@ export class Worker {
         const mine = this.store.list().filter((x) => x.devId === t.id);
         if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
         if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) continue;
-        const lastTouched = Math.max(0, ...mine.map((x) => x.updatedAt ?? x.createdAt ?? 0));
-        if (mine.length && (t.queuedAt ?? 0) <= lastTouched) continue;
+        const lastGeneration = Math.max(0, ...mine.map((x) => x.queueGeneration ?? 0));
+        if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
         try {
-          const created = this.store.add(this.pullProjectName(), taskText(t, this.tracker.siteUrl), t.queuedAt ?? null);
+          const created = this.store.add(
+            this.pullProjectName(),
+            taskText(t, this.tracker.siteUrl),
+            t.queuedAt ?? null,
+            t.queueGeneration ?? null,
+          );
           await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
         } catch (e) {
           this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;

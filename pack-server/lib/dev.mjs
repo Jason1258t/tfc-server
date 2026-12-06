@@ -49,6 +49,7 @@ create table if not exists tasks (
   updated_at integer not null,
   done_at integer,
   queued_at integer,
+  queue_generation integer not null default 0,
   rev integer not null default 1,
   legacy text unique
 );
@@ -153,6 +154,7 @@ const taskOut = (r, list) =>
     updatedAt: r.updated_at,
     doneAt: r.done_at,
     queuedAt: r.queued_at,
+    queueGeneration: r.queue_generation,
     rev: r.rev,
     ...(r.legacy && { legacy: r.legacy }),
     ...(r.notes !== undefined && { notes: r.notes, docs: r.docs, lastNoteAt: r.last_note }),
@@ -203,6 +205,14 @@ export function openDev(
     db.exec('alter table tasks add column queued_at integer');
   // NULL-штампы (базы до колонки, восстановленные бэкапы) в конец очереди не сортировать — заполняем
   db.prepare(`update tasks set queued_at = updated_at where status = 'queued' and queued_at is null`).run();
+  // Идентификатор постановки в очередь: не меняется при пересортировке (queued_at), растёт с каждой новой постановкой
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'queue_generation')
+  )
+    db.exec('alter table tasks add column queue_generation integer not null default 0');
 
   const q = {
     list: db.prepare(`
@@ -298,13 +308,14 @@ export function openDev(
     if (f.status === 'queued') {
       f.assignee = workerNick;
       f.queued_at ??= createdAt ?? now;
+      f.queue_generation = 1;
     }
     const note = text(b.note, 'note', LIMITS.note);
     return tx(() => {
       const r = db
         .prepare(
           `insert into tasks (title, body, kind, area, status, priority, assignee, branch, checklist, author,
-            created_at, updated_at, done_at, queued_at, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            created_at, updated_at, done_at, queued_at, queue_generation, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           f.title,
@@ -321,6 +332,7 @@ export function openDev(
           updatedAt ?? now,
           CLOSED.has(f.status) ? (doneAt ?? now) : null,
           f.queued_at ?? null,
+          f.queue_generation ?? 0,
           legacy,
         );
       const id = Number(r.lastInsertRowid);
@@ -346,7 +358,11 @@ export function openDev(
             : `Задачу #${cur.id} ведёт ${cur.assignee ?? 'другой агент'} (${cur.status}) — верните в «Надо» перед очередью`,
         );
       f.assignee = workerNick;
-      if (cur.status !== 'queued') f.queued_at = Date.now();
+      if (cur.status !== 'queued') {
+        f.queued_at = Date.now();
+        // Новая постановка — новый идентификатор; пересортировка (queued_at) его не меняет
+        f.queue_generation = (cur.queue_generation ?? 0) + 1;
+      }
     } else if (cur.status === 'queued') {
       if (f.assignee === undefined && isWorker(cur.assignee)) f.assignee = null;
       f.queued_at = null;

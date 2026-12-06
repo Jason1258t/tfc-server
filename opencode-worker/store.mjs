@@ -64,9 +64,19 @@ export class Store {
   next() {
     return this.list().find((t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= Date.now());
   }
-  add(project, text, queueAt = null) {
+  add(project, text, queueAt = null, queueGeneration = null) {
     const devId = parseTaskText(text);
-    const task = { id: randomUUID(), project, devId, text, status: 'pending', createdAt: Date.now(), attempts: [] };
+    const task = {
+      id: randomUUID(),
+      project,
+      devId,
+      text,
+      status: 'pending',
+      createdAt: Date.now(),
+      attempts: [],
+      // Идентификатор постановки в трекере: сверка по нему, а не по queued_at (меняется при пересортировке)
+      queueGeneration,
+    };
     try {
       this.db
         .prepare('INSERT INTO tasks (id,project,dev_id,status,created,data,queue_at) VALUES (?,?,?,?,?,?,?)')

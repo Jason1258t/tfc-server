@@ -790,12 +790,50 @@ try {
       0,
       'постановка старше записи — это же событие воркер уже отработал',
     );
+    // Свежая постановка с сайта: новая очередь (queued_at) и новое поколение постановки
     tracker.tasks.get(20).queuedAt = t0 + 60_000;
+    tracker.tasks.get(20).queueGeneration = (tracker.tasks.get(20).queueGeneration ?? 0) + 1;
     await rq.worker.syncTracker();
     const entries = rq.worker.store.list().filter((x) => x.devId === 20 && x.status === 'pending');
     assert.equal(entries.length, 1, 'повтор с сайта после завершения взят новой записью очереди');
+    // Повторная сверка той же постановки не создаёт дубля (нет автоповтора одной постановки)
+    await rq.worker.syncTracker();
+    assert.equal(
+      rq.worker.store.list().filter((x) => x.devId === 20 && x.status === 'pending').length,
+      1,
+      'одна постановка не берётся второй раз',
+    );
     rq.worker.store.close();
-    return 'завершённая задача: прежняя постановка не берётся, свежая — берётся';
+    return 'завершённая задача: прежняя постановка не берётся, свежая — берётся, дубля не бывает';
+  });
+
+  await step('Трекер', 'Пересортировка очереди не порождает повтор уже взятой постановки', async () => {
+    const tracker = makeFakeTracker();
+    const rq = makeWorker(path.join(temp, 'reorder'), { repo, tracker });
+    tracker.seed(22, 'queued', 'OpenCode', Date.now() - 30_000);
+    const taken = rq.worker.store.add(
+      'tfc-plans',
+      'Dev-задача #22 «Пересортировка» — dev_get id=22',
+      tracker.tasks.get(22).queuedAt,
+      tracker.tasks.get(22).queueGeneration,
+    );
+    rq.worker.store.update(taken.id, { status: 'completed' });
+    await rq.worker.syncTracker();
+    assert.equal(
+      rq.worker.store.list().filter((x) => x.devId === 22 && x.status === 'pending').length,
+      0,
+      'взятая постановка после завершения не в очереди',
+    );
+    // Пересортировка меняет queued_at (позицию в очереди), но не поколение постановки
+    tracker.tasks.get(22).queuedAt = Date.now() + 60_000;
+    await rq.worker.syncTracker();
+    assert.equal(
+      rq.worker.store.list().filter((x) => x.devId === 22 && x.status === 'pending').length,
+      0,
+      'пересортировка одной и той же постановки не порождает повтор',
+    );
+    rq.worker.store.close();
+    return 'queued_at меняется при reorder, поколение нет — повтор не происходит';
   });
 
   await step('Трекер', 'Дроп не отменяет постановку в очередь, сделанную после сбоя', async () => {
@@ -810,6 +848,7 @@ try {
     assert.equal(fg.worker.store.get(task.id).trackerOutcome, 'release', 'итог дропа ждёт доставки');
     // Хост ставит задачу в очередь заново, пока итог дропа ещё не доставлен
     tracker.tasks.get(21).queuedAt = Date.now() + 60_000;
+    tracker.tasks.get(21).queueGeneration = (tracker.tasks.get(21).queueGeneration ?? 0) + 1;
     await fg.worker.flushTracker();
     assert.equal(tracker.tasks.get(21).status, 'queued', 'свежая постановка не возвращена в «Надо»');
     assert.equal(fg.worker.store.get(task.id).trackerOutcome, 'done', 'итог доставлен записью в журнал');
