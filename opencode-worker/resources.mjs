@@ -21,7 +21,9 @@ export function memoryPolicy(s, c, usedMiB) {
         ? 'Критическая нехватка памяти — выполнение заморожено'
         : s.availableMiB < c.resumeAvailableMiB
           ? `Сохраняется резерв памяти хоста (${c.minAvailableMiB} МиБ)`
-          : 'Давление на память хоста (PSI)');
+          : s.memoryPsi >= c.memoryPsiMax / 2
+            ? 'Давление на память хоста (PSI)'
+            : 'Ожидание устойчивого восстановления памяти');
   const highMiB =
     s.mode !== 'pressure' ? null : Math.max(256, Math.floor(usedMiB + s.availableMiB - c.minAvailableMiB));
   if (highMiB !== null && !Number.isFinite(highMiB)) throw new Error('Не удалось рассчитать бюджет памяти');
