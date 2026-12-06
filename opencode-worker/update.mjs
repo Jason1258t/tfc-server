@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -427,4 +427,68 @@ export async function update(options = {}) {
   } catch (error) {
     return finish(error);
   }
+}
+
+/** Каталог job-записей обновления внутри controlDir. */
+function updateJobsDir(controlDir) {
+  return path.join(controlDir, 'updates', 'jobs');
+}
+
+/** Путь к файлу job-записи; jobId — только hex, чтобы исключить выход за пределы каталога. */
+function updateJobFile(controlDir, jobId) {
+  if (typeof jobId !== 'string' || !/^[0-9a-f]{32}$/.test(jobId)) return null;
+  return path.join(updateJobsDir(controlDir), `job-${jobId}.json`);
+}
+
+/**
+ * Зарегистрировать намерение обновиться: создать job-запись со статусом accepted.
+ * Само обновление выполняется отдельно (обычно рестартует службу API), поэтому
+ * маршрут может сразу вернуть jobId, не дожидаясь результата.
+ */
+export async function createUpdateJob({ revision, timeout, controlDir } = {}) {
+  if (typeof controlDir !== 'string' || !controlDir.trim()) {
+    throw new Error('controlDir обязателен для создания job-записи обновления');
+  }
+  if (typeof revision !== 'string' || !revisionPattern.test(revision)) {
+    throw new Error('revision должен быть полным 40-значным SHA коммита (0-9a-f)');
+  }
+  if (!Number.isInteger(timeout) || timeout <= 0) {
+    throw new Error('timeout должен быть целым положительным числом секунд');
+  }
+  const dir = updateJobsDir(path.resolve(controlDir));
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const jobId = randomBytes(16).toString('hex');
+  const job = {
+    jobId,
+    revision: revision.toLowerCase(),
+    timeout,
+    status: 'accepted',
+    createdAt: new Date().toISOString(),
+    startedAt: undefined,
+    finishedAt: undefined,
+    result: undefined,
+  };
+  fs.writeFileSync(path.join(dir, `job-${jobId}.json`), JSON.stringify(job, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  return job;
+}
+
+/** Прочитать job-запись обновления; если файла нет — вернуть null. */
+export async function readUpdateJob({ jobId, controlDir } = {}) {
+  if (typeof controlDir !== 'string' || !controlDir.trim()) {
+    throw new Error('controlDir обязателен для чтения job-записи обновления');
+  }
+  const file = updateJobFile(path.resolve(controlDir), jobId);
+  if (!file) return null;
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  return JSON.parse(raw);
 }

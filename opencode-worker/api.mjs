@@ -1,7 +1,9 @@
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { parseTaskText } from './store.mjs';
-import { update } from './update.mjs';
+// update() здесь больше не вызывается: само обновление выполняет внешний процесс,
+// иначе systemctl restart той же службы обрывал бы HTTP-ответ.
+import { createUpdateJob, readUpdateJob } from './update.mjs';
 
 function authorised(header, token) {
   const actual = Buffer.from(header ?? '');
@@ -68,6 +70,12 @@ export function createApi(worker) {
           const attempt = url.searchParams.get('attempt');
           return reply(200, await worker.diff(parts[1], attempt === null ? null : Number(attempt)));
         }
+        if (parts[0] === 'admin' && parts[1] === 'update' && parts.length === 3) {
+          // Job-запись читается с диска: результат туда пишет внешний процесс после рестарта службы.
+          const job = await readUpdateJob({ jobId: parts[2], controlDir: config.stateDir });
+          if (!job) return reply(404, { error: 'Job не найден' });
+          return reply(200, job);
+        }
       }
       if (req.method === 'POST') {
         if (url.pathname === '/tasks') {
@@ -108,7 +116,10 @@ export function createApi(worker) {
               statusCode: 400,
             });
           }
-          return reply(200, await update({ revision: data.revision, timeout }));
+          // Только регистрируем намерение: само обновление и рестарт службы
+          // выполняет внешний процесс, HTTP-ответ не ждёт его завершения.
+          const job = await createUpdateJob({ revision: data.revision, timeout, controlDir: config.stateDir });
+          return reply(202, { jobId: job.jobId, status: 'accepted', revision: job.revision, timeout: job.timeout });
         }
         if (parts[0] === 'tasks' && parts.length === 3) {
           if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));
