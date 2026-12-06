@@ -22,8 +22,9 @@ export function tierCandidates(requested) {
  * надо уложиться. Возвращает результат или { ok: false, detail } при превышении.
  */
 async function raceWithDeadline(promise, deadlineAt, label) {
-  const remaining = deadlineAt - Date.now();
+  const remaining = Number.isFinite(deadlineAt) ? deadlineAt - Date.now() : Infinity;
   if (remaining <= 0) return { ok: false, detail: `дедлайн истёк до пробы ${label}` };
+  if (!Number.isFinite(remaining)) return promise;
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`дедлайн: ${label} не уложился`)), remaining);
@@ -36,11 +37,11 @@ async function raceWithDeadline(promise, deadlineAt, label) {
 }
 
 /**
- * Контрольный запрос одного кандидата с отчётом о прогрессе.
+ * Контрольный запрос одного кандидата.
  * check — функция, возвращающая Promise<{ ok, detail }>; deadlineAt — абсолютный дедлайн.
  * Возвращает { id, tier, ok, detail, durationMs }.
  */
-async function probeCandidate({ id, tier, check, deadlineAt, onProgress }) {
+async function probeCandidate({ id, tier, check, deadlineAt }) {
   const started = Date.now();
   let result;
   try {
@@ -48,40 +49,38 @@ async function probeCandidate({ id, tier, check, deadlineAt, onProgress }) {
   } catch (e) {
     result = { ok: false, detail: e.message || 'проверка прервана' };
   }
-  const entry = { id, tier, ok: Boolean(result.ok), detail: result.detail || '', durationMs: Date.now() - started };
-  onProgress?.(entry);
-  return entry;
+  return { id, tier, ok: Boolean(result.ok), detail: result.detail || '', durationMs: Date.now() - started };
 }
 
 /**
  * Проверка кандидатов одного тира с ограниченной параллельностью и общим дедлайном.
  * Кандидаты, отсутствующие в каталоге, пропускаются без пробы.
- * Возвращает первую удачную проверку (лучшую) или null, если все пробы провалились
- * или время вышло. `checked` — все испытанные кандидаты с результатами для прогресса.
+ * Возвращает удачную проверку с лучшим приоритетом (первую по порядку тиров) или null-подобный
+ * результат «пауза», если все пробы провалились или время вышло.
+ * `checked` — все испытанные кандидаты с результатами для прогресса.
  */
 export async function selectTierModel({ requested, catalog, check, deadlineAt, concurrency = 2, onProgress } = {}) {
   const candidates = tierCandidates(requested).filter((c) => catalog.includes(c.id));
   const failures = [];
   const checked = [];
   const active = new Set();
-  let best = null;
-  let i = 0;
+  const successes = [];
+  let next = 0;
 
   const launch = () => {
-    while (i < candidates.length && active.size < concurrency) {
-      const candidate = candidates[i++];
-      const p = probeCandidate({
-        id: candidate.id,
-        tier: candidate.tier,
-        check,
-        deadlineAt,
-        onProgress: (entry) => {
+    // Удачная проба уже есть: кандидатов ниже по приоритету не запускаем — иначе быстрая модель худшего
+    // тира вытеснит медленную, но доступную модель запрошенного тира.
+    while (next < candidates.length && active.size < concurrency && !successes.length) {
+      const index = next++;
+      const candidate = candidates[index];
+      const p = probeCandidate({ id: candidate.id, tier: candidate.tier, check, deadlineAt })
+        .then((entry) => {
           checked.push(entry);
-          if (entry.ok && !best) best = { ...candidate, detail: entry.detail };
+          if (entry.ok) successes.push({ index, candidate, entry });
           onProgress?.(entry);
-        },
-      });
-      p.finally(() => active.delete(p));
+          return entry;
+        })
+        .finally(() => active.delete(p));
       active.add(p);
     }
   };
@@ -96,20 +95,21 @@ export async function selectTierModel({ requested, catalog, check, deadlineAt, c
     if (!entry.ok) failures.push(`${entry.id}: ${entry.detail}`);
   }
 
-  if (best) {
+  if (successes.length) {
+    const { candidate } = successes.sort((a, b) => a.index - b.index)[0];
     const tiers = Object.keys(modelTiers);
     const direction =
-      best.tier === requested
+      candidate.tier === requested
         ? 'тот же тир'
-        : tiers.indexOf(best.tier) > tiers.indexOf(requested)
+        : tiers.indexOf(candidate.tier) > tiers.indexOf(requested)
           ? 'понижение'
           : 'повышение';
     return {
-      ...best,
+      ...candidate,
       requested,
       failures,
       checked,
-      detail: `${direction}: ${requested} → ${best.tier}, ${best.id}`,
+      detail: `${direction}: ${requested} → ${candidate.tier}, ${candidate.id}`,
     };
   }
   return {
