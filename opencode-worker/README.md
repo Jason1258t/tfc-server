@@ -65,9 +65,11 @@ git -C /var/lib/ocworker/projects/tfc-plans push --dry-run origin main
 Сбой сдачи «main отвергнут (non-fast-forward)» — не про доступ: пока шли проверки, кто-то слил в `origin/main`;
 `ship` в этом случае возвращает локальный `main` к прежнему состоянию, и сдачу повторяют поверх свежего `main`.
 
-Ключ зарегистрирован только в tfc-plans (с записью); в tfc-addons deploy-ключа у воркёра нет — принято: поставку
-изменений `tools/` делает сессия с правами владельца на Mac (забирает коммиты воркёра по SSH и пушит). Дать воркёру
-запись в tfc-addons — добавить тот же публичный ключ (`id_ed25519.pub`) в tfc-addons deploy-ключом с записью.
+Ключей два: основной `id_ed25519` — deploy-ключ tfc-plans (запись tfc-plans), `id_ed25519_addons` — deploy-ключ
+tfc-addons (запись tfc-addons). Его выбирает блок `Host github-addons` в том же конфиге, а `url.insteadOf` в
+`agent/.gitconfig` переводит https-remote сабмодуля `tools` на `git@github-addons:Jason1258t/tfc-addons.git`, так что
+пуш в tools работает во всех клонах и ворктри, включая новые. Проверка: `ssh -F "$HOME/.ssh/config" -T
+git@github-addons`, затем `git -C <клон>/tools push --dry-run origin HEAD:main`.
 
 ## Обновление
 
