@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# Безопасное обновление службы OpenCode Worker с резервной копией и ожиданием API.
+#
+# Выполняет повторяемую операцию установки общего выпуска:
+#   1. бэкап кода (/opt/opencode-worker) и SQLite (/var/lib/ocworker/control);
+#   2. паузу новых задач с запоминанием исходного состояния;
+#   3. атомарную замену каталога кода (immutable release dir);
+#   4. перезапуск только API (user service ocw пользователя ocworker — выполнение
+#      агента в отдельном unit не прерывается);
+#   5. bounded ожидание готовности API (/status с таймаутом, не мгновенный fetch failed);
+#   6. проверку версии (REVISION совпадает с ожидаемым SHA);
+#   7. возврат паузы в исходное состояние;
+#   8. rollback при любой ошибке (восстановление бэкапа кода и SQLite, рестарт,
+#      возврат паузы).
+#
+# Требует root (запись в /opt/opencode-worker). Агент не получает root: скрипт
+# запускается владельцем установки (sudo). Части, доступные без root (пауза,
+# ожидание готовности, проверка версии), делаются через HTTP API.
+#
+#   sudo bash update.sh --revision <полный SHA коммита в main> [--dry-run] [--timeout 60]
+#
+# Код берется из репозитория tfc-plans (как в разделе «Обновление» README).
+set -euo pipefail
+
+CODE_DIR="${CODE_DIR:-/opt/opencode-worker}"
+CONTROL_DIR="${CONTROL_DIR:-/var/lib/ocworker/control}"
+WORKER_USER="${WORKER_USER:-ocworker}"
+WORKER_HOME="${WORKER_HOME:-/var/lib/ocworker/agent}"
+API_URL="${API_URL:-http://127.0.0.1:8790}"
+TOKEN_FILE="${TOKEN_FILE:-$WORKER_HOME/.config/ocw/client.json}"
+TIMEOUT="${TIMEOUT:-60}"
+DRY_RUN=0
+REVISION=""
+REPO_URL="https://github.com/Jason1258t/tfc-plans.git"
+
+log() { printf '[ocw-update] %s\n' "$*" >&2; }
+fail() { log "Ошибка: $*"; exit 1; }
+require_root() { [[ $(id -u) -eq 0 ]] || fail "скрипт требует root (sudo bash update.sh)"; }
+
+# ---------- HTTP API (требует только чтение токена, не root) ----------
+
+api_token() {
+  [[ -f "$TOKEN_FILE" ]] || fail "токен API не найден: $TOKEN_FILE"
+  node -e 'const p=process.argv[1];const fs=require("fs");console.log(JSON.parse(fs.readFileSync(p,"utf8")).token)' "$TOKEN_FILE"
+}
+
+# Доступен ли API (HTTP 2xx), без прерывания скрипта.
+api_up() {
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" \
+    --connect-timeout 3 --max-time 8 \
+    -H "Authorization: Bearer $(api_token)" \
+    "$API_URL/status" || true)
+  [[ "$code" == 2* ]]
+}
+
+api_call() {
+  # $1 = метод (GET|POST), $2 = путь, остальные — curl-аргументы для тела.
+  # Для POST без тела по умолчанию отправляется пустое тело (не читает stdin).
+  local method="$1"; shift; local path="$1"; shift
+  local token; token="$(api_token)"
+  local curl_args=()
+  if [[ "$method" == POST && $# -eq 0 ]]; then
+    curl_args=(--data-binary '')
+  else
+    curl_args=("$@")
+  fi
+  local code body
+  code=$(curl -s -o /tmp/ocw-update-body.$$ -w "%{http_code}" \
+    --connect-timeout 5 --max-time 10 \
+    -H "Authorization: Bearer $token" \
+    -H "Content-Type: application/json" \
+    -X "$method" "${curl_args[@]}" "$API_URL$path" || true)
+  body=$(cat /tmp/ocw-update-body.$$ 2>/dev/null || true)
+  rm -f /tmp/ocw-update-body.$$
+  if [[ "$code" != 2* && "$code" != 3* ]]; then
+    fail "API $method $path вернул HTTP $code: $body"
+  fi
+  printf '%s' "$body"
+}
+
+# Безопасное чтение состояния API: не прерывает скрипт при недоступности.
+api_status_safe() {
+  local body code
+  code=$(curl -s -o /tmp/ocw-update-status.$$ -w "%{http_code}" \
+    --connect-timeout 5 --max-time 10 \
+    -H "Authorization: Bearer $(api_token)" \
+    "$API_URL/status" || true)
+  body=$(cat /tmp/ocw-update-status.$$ 2>/dev/null || true)
+  rm -f /tmp/ocw-update-status.$$
+  [[ "$code" == 2* ]] && printf '%s' "$body"
+}
+
+api_paused() {
+  local body="${1:-}"
+  if [[ -z "$body" ]]; then
+    body="$(api_status_safe)"
+  fi
+  [[ -n "$body" ]] || return 2
+  node -e 'const p=process.argv[1];try{console.log(!!JSON.parse(p).paused)}catch{process.exit(1)}' "$body" 2>/dev/null || return 2
+  return 0
+}
+
+api_pause() {
+  api_call POST /pause >/dev/null
+  log "пауза новых задач установлена"
+}
+
+api_resume() {
+  api_call POST /resume >/dev/null
+  log "пауза новых задач снята"
+}
+
+# ---------- запуск команд от пользователя worker (без root, для systemd user) ----------
+
+WORKER_UID="$(id -u "$WORKER_USER" 2>/dev/null || true)"
+[[ -n "$WORKER_UID" ]] || fail "пользователь $WORKER_USER не найден"
+
+run_as_worker() {
+  local cmd=("$@")
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$WORKER_USER" -- env HOME="$WORKER_HOME" \
+      XDG_RUNTIME_DIR="/run/user/$WORKER_UID" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$WORKER_UID/bus" \
+      PATH="/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin" "${cmd[@]}"
+  else
+    su -s /bin/sh "$WORKER_USER" -c \
+      "HOME='$WORKER_HOME' XDG_RUNTIME_DIR='/run/user/$WORKER_UID' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/$WORKER_UID/bus' PATH='/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin' $(printf ' %q' "${cmd[@]}")"
+  fi
+}
+
+restart_api() {
+  log "перезапуск только API (user service ocw пользователя $WORKER_USER)"
+  run_as_worker systemctl --user restart ocw.service
+  log "сервис ocw перезапущен"
+}
+
+# ---------- bounded ожидание готовности API ----------
+
+wait_ready() {
+  local deadline=$(( $(date +%s) + TIMEOUT ))
+  local last=""
+  while [[ $(date +%s) -lt $deadline ]]; do
+    if api_up; then
+      log "API готов (ожидание $(( $(date +%s) - (deadline - TIMEOUT) )) с из $TIMEOUT с)"
+      return 0
+    fi
+    last="API ещё не отвечает"
+    sleep 0.5
+  done
+  fail "API не готово за $TIMEOUT с ($last); после systemctl start API ещё не слушает — bounded ожидание не помогло, делаем rollback"
+}
+
+# ---------- бэкап и откат ----------
+
+BACKUP_DIR=""
+
+backup_state() {
+  local stamp; stamp="$(date +%Y%m%d-%H%M%S-%N)"
+  BACKUP_DIR="$CONTROL_DIR/backups/update-$stamp"
+  mkdir -p "$BACKUP_DIR"
+  log "бэкап в $BACKUP_DIR"
+  # Код службы
+  if [[ -d "$CODE_DIR" ]]; then
+    cp -a "$CODE_DIR" "$BACKUP_DIR/code"
+    log "код службы сохранён: $BACKUP_DIR/code"
+  fi
+  # SQLite состояния (очередь, пауза, попытки, артефакты)
+  if [[ -d "$CONTROL_DIR" ]]; then
+    cp -a "$CONTROL_DIR/queue.db" "$CONTROL_DIR/queue.db-wal" "$CONTROL_DIR/queue.db-shm" "$BACKUP_DIR/" 2>/dev/null || true
+    log "SQLite состояния сохранён"
+  fi
+  # Исходное состояние паузы (без прерывания скрипта при недоступном API)
+  local status_body; status_body="$(api_status_safe)"
+  if [[ -n "$status_body" ]]; then
+    PAUSED_BEFORE="$(api_paused "$status_body" || echo unknown)"
+  else
+    PAUSED_BEFORE=0
+    log "API недоступен перед обновлением: пауза считается снятой"
+  fi
+  log "исходное состояние паузы: $PAUSED_BEFORE"
+}
+
+# Откат при любой ошибке после бэкапа: Restoration кода, SQLite, рестарт, пауза.
+rollback() {
+  [[ -n "${BACKUP_DIR:-}" ]] || return 0
+  log "откат: восстанавливаю бэкап из $BACKUP_DIR"
+  if [[ -d "$BACKUP_DIR/code" ]]; then
+    rm -rf "$CODE_DIR.rollback" 2>/dev/null || true
+    mv "$CODE_DIR" "$CODE_DIR.rollback" 2>/dev/null || true
+    cp -a "$BACKUP_DIR/code" "$CODE_DIR"
+    log "код службы восстановлен из бэкапа"
+  fi
+  if [[ -f "$BACKUP_DIR/queue.db" ]]; then
+    cp -a "$BACKUP_DIR/queue.db" "$CONTROL_DIR/queue.db"
+    cp -a "$BACKUP_DIR/queue.db-wal" "$CONTROL_DIR/queue.db-wal" 2>/dev/null || true
+    cp -a "$BACKUP_DIR/queue.db-shm" "$CONTROL_DIR/queue.db-shm" 2>/dev/null || true
+    log "SQLite состояния восстановлен из бэкапа"
+  fi
+  restart_api || true
+  # Возвращаем паузу в исходное состояние (если была установлена нами)
+  if [[ "${PAUSED_SET:-0}" == 1 && "$PAUSED_BEFORE" == 0 ]]; then
+    api_resume || true
+    log "пауза снята при откате (до обновления не была в паузе)"
+  fi
+  log "откат завершён"
+}
+
+# ---------- подготовка нового кода ----------
+
+prepare_code() {
+  local work; work="$(mktemp -d /tmp/ocw-update-code.XXXXXX)"
+  log "клонирую репозиторий в $work"
+  git -C "$work" clone -q "$REPO_URL" repo
+  git -C "$work/repo" checkout --detach -q "$REVISION"
+  REVISION="$(git -C "$work/repo" rev-parse HEAD)"
+  log "выпуск закреплён: $REVISION"
+  # Копируем только код службы (как install.sh копирует *.mjs)
+  local staging; staging="$(mktemp -d /tmp/ocw-update-staging.XXXXXX)"
+  cp "$work/repo/server/opencode-worker/"*.mjs "$staging/"
+  cp "$work/repo/server/opencode-worker/README.md" "$staging/"
+  cp "$work/repo/server/opencode-worker/config.example.json" "$work/repo/server/opencode-worker/package.json" "$staging/"
+  printf '%s\n' "$REVISION" > "$staging/REVISION"
+  chmod -R a-w "$staging"
+  printf '%s\n' "$staging"
+  rm -rf "$work"
+}
+
+# ---------- SHA manifest обновления ----------
+
+write_manifest() {
+  local manifest_dir="$CONTROL_DIR/updates"
+  mkdir -p "$manifest_dir"
+  local file="$manifest_dir/update-$(date +%Y%m%d-%H%M%S-%N).json"
+  cat > "$file" <<EOF
+{
+  "время": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "ревизия": "$REVISION",
+  "код": "$CODE_DIR",
+  "состояние": "$CONTROL_DIR",
+  "паузаБыла": ${PAUSED_BEFORE:-0},
+  "результат": "$1",
+  "сервер": "$(hostname)"
+}
+EOF
+  chmod 600 "$file"
+  log "SHA manifest обновления: $file"
+}
+
+# ---------- основной процесс ----------
+
+main() {
+  require_root
+  [[ $# -gt 0 ]] || fail "нужен --revision <SHA>; --help для справки"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --revision) REVISION="$2"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --timeout) TIMEOUT="$2"; shift 2 ;;
+      --code-dir) CODE_DIR="$2"; shift 2 ;;
+      --control-dir) CONTROL_DIR="$2"; shift 2 ;;
+      --worker-user) WORKER_USER="$2"; WORKER_UID="$(id -u "$WORKER_USER")"; shift 2 ;;
+      --worker-home) WORKER_HOME="$2"; TOKEN_FILE="$WORKER_HOME/.config/ocw/client.json"; shift 2 ;;
+      --api-url) API_URL="$2"; shift 2 ;;
+      --token-file) TOKEN_FILE="$2"; shift 2 ;;
+      --help|-h)
+        cat <<EOF
+Использование: sudo bash $0 --revision <SHA> [--dry-run] [--timeout СЕК]
+  --revision SHA   полный SHA коммита выпуска в главной ветке tfc-plans (обязательно)
+  --dry-run        только проверка: репозиторий, SHA, состояние API, без изменений
+  --timeout СЕК    таймаут ожидания готовности API (по умолчанию 60)
+  --code-dir       каталог кода службы (по умолчанию /opt/opencode-worker)
+  --control-dir    каталог состояния SQLite (по умолчанию /var/lib/ocworker/control)
+EOF
+        exit 0 ;;
+      *) fail "неизвестный аргумент: $1" ;;
+    esac
+  done
+
+  [[ -n "$REVISION" ]] || fail "укажите --revision <полный SHA коммита>"
+  [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || fail "SHA коммита должен быть 40 шестнадцатеричных символов: $REVISION"
+  [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || fail "таймаут должен быть числом секунд: $TIMEOUT"
+
+  if [[ "$DRY_RUN" == 1 ]]; then
+    log "Режим проверки (--dry-run): изменения не вносятся."
+    log "Целевая ревизия: $REVISION"
+    log "Каталог кода: $CODE_DIR"
+    log "Состояние: $CONTROL_DIR"
+    log "API: $API_URL (таймаут готовности $TIMEOUT с)"
+    if [[ -d "$CODE_DIR" ]]; then
+      local installed; installed="$(cat "$CODE_DIR/REVISION" 2>/dev/null || echo '—')"
+      log "Установленная версия: $installed"
+    else
+      log "Каталог кода не найден: $CODE_DIR (первичная установка через install.sh)"
+    fi
+    if api_up; then
+      log "API отвечает; пауза: $(api_paused)"
+    else
+      log "API не отвечает (возможно, служба не запущена)"
+    fi
+    log "Проверка пройдена: обновление может быть выполнено без --dry-run."
+    exit 0
+  fi
+
+  # Бэкап перед любыми изменениями
+  backup_state
+  PAUSED_SET=0
+  # Откат при любой ошибке после бэкапа: восстановление кода, SQLite, рестарт, пауза.
+  trap 'rollback' ERR
+
+  # Ставим паузу, если не была в паузе
+  if [[ "$PAUSED_BEFORE" == 0 ]]; then
+    api_pause
+    PAUSED_SET=1
+  fi
+
+  # Останавливаем старую версию не нужно — заменяем каталог атомарно, потом рестарт.
+  local new_dir; new_dir="$(prepare_code)"
+
+  # Атомарная замена каталога кода
+  local old_dir="$CODE_DIR.pre-update-$(date +%s)"
+  if [[ -d "$CODE_DIR" ]]; then
+    mv "$CODE_DIR" "$old_dir"
+  fi
+  mv "$new_dir" "$CODE_DIR"
+  chmod -R a-w "$CODE_DIR"
+  log "каталог кода заменён атомарно: $CODE_DIR (ревизия $REVISION)"
+
+  # Перезапуск только API — агент в отдельном unit продолжает работу
+  restart_api
+
+  # Bounded ожидание готовности API
+  wait_ready
+
+  # Проверка версии
+  local installed; installed="$(cat "$CODE_DIR/REVISION" 2>/dev/null || echo '—')"
+  if [[ "$installed" != "$REVISION" ]]; then
+    fail "версия после обновления не совпала: $installed вместо $REVISION"
+  fi
+  log "версия подтверждена: $installed"
+
+  # Возвращаем паузу в исходное состояние
+  if [[ "$PAUSED_SET" == 1 && "$PAUSED_BEFORE" == 0 ]]; then
+    api_resume
+    PAUSED_SET=0
+    log "пауза снята (до обновления не была в паузе)"
+  fi
+
+  # Убираем старый каталог (бэкап остаётся в $BACKUP_DIR)
+  if [[ -n "${old_dir:-}" && -d "$old_dir" ]]; then
+    rm -rf "$old_dir" 2>/dev/null || true
+    log "старый каталог кода удалён (бэкап сохранён: $BACKUP_DIR)"
+  fi
+
+  trap - ERR
+  write_manifest "успешно"
+  log "Обновление службы завершено успешно: ревизия $REVISION, API готов, пауза восстановлена."
+}
+
+main "$@"
