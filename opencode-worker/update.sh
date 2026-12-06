@@ -10,7 +10,7 @@
 #   5. bounded ожидание готовности API (/status с таймаутом, не мгновенный fetch failed);
 #   6. проверку версии (REVISION совпадает с ожидаемым SHA);
 #   7. возврат паузы в исходное состояние;
-#   8. rollback при любой ошибке (восстановление бэкапа кода и SQLite, рестарт,
+#   8. rollback при любой ошибке (восстановление кода без перезаписи живой SQLite, рестарт,
 #      возврат паузы).
 #
 # Требует root (запись в /opt/opencode-worker). Агент не получает root: скрипт
@@ -20,7 +20,9 @@
 #   sudo bash update.sh --revision <полный SHA коммита в main> [--dry-run] [--timeout 60]
 #
 # Код берется из репозитория tfc-plans (как в разделе «Обновление» README).
-set -euo pipefail
+set -Eeuo pipefail
+shopt -s inherit_errexit
+umask 077
 
 CODE_DIR="${CODE_DIR:-/opt/opencode-worker}"
 CONTROL_DIR="${CONTROL_DIR:-/var/lib/ocworker/control}"
@@ -65,14 +67,15 @@ api_call() {
   else
     curl_args=("$@")
   fi
-  local code body
-  code=$(curl -s -o /tmp/ocw-update-body.$$ -w "%{http_code}" \
+  local code body response_file
+  response_file="$(mktemp /tmp/ocw-update-body.XXXXXX)"
+  code=$(curl -s -o "$response_file" -w "%{http_code}" \
     --connect-timeout 5 --max-time 10 \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
     -X "$method" "${curl_args[@]}" "$API_URL$path" || true)
-  body=$(cat /tmp/ocw-update-body.$$ 2>/dev/null || true)
-  rm -f /tmp/ocw-update-body.$$
+  body=$(cat "$response_file" 2>/dev/null || true)
+  rm -f "$response_file"
   if [[ "$code" != 2* && "$code" != 3* ]]; then
     fail "API $method $path вернул HTTP $code: $body"
   fi
@@ -81,13 +84,14 @@ api_call() {
 
 # Безопасное чтение состояния API: не прерывает скрипт при недоступности.
 api_status_safe() {
-  local body code
-  code=$(curl -s -o /tmp/ocw-update-status.$$ -w "%{http_code}" \
+  local body code response_file
+  response_file="$(mktemp /tmp/ocw-update-status.XXXXXX)"
+  code=$(curl -s -o "$response_file" -w "%{http_code}" \
     --connect-timeout 5 --max-time 10 \
     -H "Authorization: Bearer $(api_token)" \
     "$API_URL/status" || true)
-  body=$(cat /tmp/ocw-update-status.$$ 2>/dev/null || true)
-  rm -f /tmp/ocw-update-status.$$
+  body=$(cat "$response_file" 2>/dev/null || true)
+  rm -f "$response_file"
   [[ "$code" == 2* ]] && printf '%s' "$body"
 }
 
@@ -97,7 +101,7 @@ api_paused() {
     body="$(api_status_safe)"
   fi
   [[ -n "$body" ]] || return 2
-  node -e 'const p=process.argv[1];try{console.log(!!JSON.parse(p).paused)}catch{process.exit(1)}' "$body" 2>/dev/null || return 2
+  node -e 'const p=process.argv[1];try{const v=JSON.parse(p).paused;if(typeof v!=="boolean")process.exit(1);console.log(v?1:0)}catch{process.exit(1)}' "$body" 2>/dev/null || return 2
   return 0
 }
 
@@ -165,65 +169,74 @@ backup_state() {
     cp -a "$CODE_DIR" "$BACKUP_DIR/code"
     log "код службы сохранён: $BACKUP_DIR/code"
   fi
-  # SQLite состояния (очередь, пауза, попытки, артефакты)
-  if [[ -d "$CONTROL_DIR" ]]; then
-    cp -a "$CONTROL_DIR/queue.db" "$CONTROL_DIR/queue.db-wal" "$CONTROL_DIR/queue.db-shm" "$BACKUP_DIR/" 2>/dev/null || true
-    log "SQLite состояния сохранён"
-  fi
-  # Исходное состояние паузы (без прерывания скрипта при недоступном API)
-  local status_body; status_body="$(api_status_safe)"
-  if [[ -n "$status_body" ]]; then
-    PAUSED_BEFORE="$(api_paused "$status_body" || echo unknown)"
-  else
-    PAUSED_BEFORE=0
-    log "API недоступен перед обновлением: пауза считается снятой"
-  fi
+  # Согласованный снимок — только для ручного восстановления, не для отката кода.
+  backup_database
+
   log "исходное состояние паузы: $PAUSED_BEFORE"
 }
 
-# Откат при любой ошибке после бэкапа: Restoration кода, SQLite, рестарт, пауза.
+# Онлайн-снимок SQLite учитывает WAL; копирование отдельных db/wal/shm небезопасно.
+backup_database() {
+  [[ -f "$CONTROL_DIR/queue.db" ]] || return 0
+  node --input-type=module - "$CONTROL_DIR/queue.db" "$BACKUP_DIR/queue.db" <<'JS'
+import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync(process.argv[2]);
+try {
+  db.exec('PRAGMA busy_timeout=10000');
+  db.exec("VACUUM INTO '" + process.argv[3].replaceAll("'", "''") + "'");
+} finally { db.close(); }
+JS
+}
+
+# Живая очередь продолжает получать результаты; откат кода не откатывает её данные.
 rollback() {
-  [[ -n "${BACKUP_DIR:-}" ]] || return 0
-  log "откат: восстанавливаю бэкап из $BACKUP_DIR"
-  if [[ -d "$BACKUP_DIR/code" ]]; then
-    rm -rf "$CODE_DIR.rollback" 2>/dev/null || true
-    mv "$CODE_DIR" "$CODE_DIR.rollback" 2>/dev/null || true
-    cp -a "$BACKUP_DIR/code" "$CODE_DIR"
-    log "код службы восстановлен из бэкапа"
+  if [[ "${CODE_MOVED:-0}" == 1 ]]; then
+    log "откат кода: $OLD_DIR"
+    if [[ -d "$CODE_DIR" ]]; then
+      mv "$CODE_DIR" "$CODE_DIR.failed-$(date +%s)-$$" || return 1
+    fi
+    mv "$OLD_DIR" "$CODE_DIR" || return 1
+    restart_api || return 1
+    wait_ready || return 1
   fi
-  if [[ -f "$BACKUP_DIR/queue.db" ]]; then
-    cp -a "$BACKUP_DIR/queue.db" "$CONTROL_DIR/queue.db"
-    cp -a "$BACKUP_DIR/queue.db-wal" "$CONTROL_DIR/queue.db-wal" 2>/dev/null || true
-    cp -a "$BACKUP_DIR/queue.db-shm" "$CONTROL_DIR/queue.db-shm" 2>/dev/null || true
-    log "SQLite состояния восстановлен из бэкапа"
+  if [[ "${PAUSED_SET:-0}" == 1 ]]; then
+    api_resume || return 1
   fi
-  restart_api || true
-  # Возвращаем паузу в исходное состояние (если была установлена нами)
-  if [[ "${PAUSED_SET:-0}" == 1 && "$PAUSED_BEFORE" == 0 ]]; then
-    api_resume || true
-    log "пауза снята при откате (до обновления не была в паузе)"
+  log "откат завершён, живая база очереди сохранена"
+}
+
+finish_update() {
+  local status=$?
+  trap - EXIT ERR INT TERM
+  if [[ "$status" != 0 && "${COMMITTED:-0}" != 1 ]]; then
+    set +e
+    rollback
+    if [[ $? != 0 ]]; then log "ОШИБКА ОТКАТА: требуется проверка владельцем; очередь оставлена в паузе"; fi
   fi
-  log "откат завершён"
+  if [[ -n "${WORK_DIR:-}" ]]; then rm -rf "$WORK_DIR"; fi
+  if [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then rm -rf "$STAGING_DIR"; fi
+  exit "$status"
 }
 
 # ---------- подготовка нового кода ----------
 
 prepare_code() {
-  local work; work="$(mktemp -d /tmp/ocw-update-code.XXXXXX)"
+  local work="$WORK_DIR"
   log "клонирую репозиторий в $work"
   git -C "$work" clone -q "$REPO_URL" repo
+  git -C "$work/repo" merge-base --is-ancestor "$REVISION" origin/main
   git -C "$work/repo" checkout --detach -q "$REVISION"
   REVISION="$(git -C "$work/repo" rev-parse HEAD)"
   log "выпуск закреплён: $REVISION"
   # Копируем только код службы (как install.sh копирует *.mjs)
-  local staging; staging="$(mktemp -d /tmp/ocw-update-staging.XXXXXX)"
+  local staging="$STAGING_DIR"
   cp "$work/repo/server/opencode-worker/"*.mjs "$staging/"
   cp "$work/repo/server/opencode-worker/update.sh" "$staging/"
   chmod 755 "$staging/update.sh"
   cp "$work/repo/server/opencode-worker/README.md" "$staging/"
   cp "$work/repo/server/opencode-worker/config.example.json" "$work/repo/server/opencode-worker/package.json" "$staging/"
   printf '%s\n' "$REVISION" > "$staging/REVISION"
-  chmod -R a-w "$staging"
+  chmod -R a+rX,a-w "$staging"
   printf '%s\n' "$staging"
   rm -rf "$work"
 }
@@ -305,29 +318,35 @@ EOF
     exit 0
   fi
 
-  # Бэкап перед любыми изменениями
-  backup_state
+  # Один координатор на каталог состояния; fd остаётся открыт до выхода.
+  mkdir -p "$CONTROL_DIR"
+  exec 9>"$CONTROL_DIR/update.lock"
+  flock -n 9 || fail "другое обновление уже выполняется"
+  local status_body; status_body="$(api_status_safe)"
+  PAUSED_BEFORE="$(api_paused "$status_body")" || fail "не удалось определить исходную паузу"
   PAUSED_SET=0
-  # Откат при любой ошибке после бэкапа: восстановление кода, SQLite, рестарт, пауза.
-  trap 'rollback' ERR
+  CODE_MOVED=0
+  COMMITTED=0
+  trap finish_update EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-  # Ставим паузу, если не была в паузе
   if [[ "$PAUSED_BEFORE" == 0 ]]; then
-    api_pause
     PAUSED_SET=1
+    api_pause
   fi
-
-  # Останавливаем старую версию не нужно — заменяем каталог атомарно, потом рестарт.
+  backup_state
+  WORK_DIR="$(mktemp -d /tmp/ocw-update-code.XXXXXX)"
+  # Staging рядом с кодом: перенос остаётся на одной файловой системе.
+  STAGING_DIR="$(mktemp -d "$(dirname "$CODE_DIR")/.ocw-update.XXXXXX")"
   local new_dir; new_dir="$(prepare_code)"
-
-  # Атомарная замена каталога кода
-  local old_dir="$CODE_DIR.pre-update-$(date +%s)"
-  if [[ -d "$CODE_DIR" ]]; then
-    mv "$CODE_DIR" "$old_dir"
-  fi
+  OLD_DIR="$CODE_DIR.pre-update-$(date +%s)-$$"
+  [[ -d "$CODE_DIR" ]] || fail "нет установленного кода: $CODE_DIR"
+  mv "$CODE_DIR" "$OLD_DIR"
+  CODE_MOVED=1
   mv "$new_dir" "$CODE_DIR"
   chmod -R a-w "$CODE_DIR"
-  log "каталог кода заменён атомарно: $CODE_DIR (ревизия $REVISION)"
+  log "каталог кода заменён: $CODE_DIR (ревизия $REVISION)"
 
   # Перезапуск только API — агент в отдельном unit продолжает работу
   restart_api
@@ -349,14 +368,9 @@ EOF
     log "пауза снята (до обновления не была в паузе)"
   fi
 
-  # Убираем старый каталог (бэкап остаётся в $BACKUP_DIR)
-  if [[ -n "${old_dir:-}" && -d "$old_dir" ]]; then
-    rm -rf "$old_dir" 2>/dev/null || true
-    log "старый каталог кода удалён (бэкап сохранён: $BACKUP_DIR)"
-  fi
-
-  trap - ERR
   write_manifest "успешно"
+  COMMITTED=1
+  rm -rf "$OLD_DIR"
   log "Обновление службы завершено успешно: ревизия $REVISION, API готов, пауза восстановлена."
 }
 
