@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
@@ -134,7 +135,6 @@ function redact(text) {
   return text.replace(/(?:nvapi-|gh[pousr]_)[A-Za-z0-9_-]+/g, '[скрыто]');
 }
 function log(text) {
-  fs.writeFileSync(path.join(attempt.dir, 'heartbeat'), String(Date.now()), { mode: 0o600 });
   const value = redact(text);
   if (written + Buffer.byteLength(value) <= config.logMaxBytes) {
     fs.appendFileSync(logFile, value, { mode: 0o600 });
@@ -148,9 +148,21 @@ const SESSION_MAX = 4 * 1024 * 1024;
 let sessionBytes = 0;
 let sessionDropped = 0;
 let sessionHeartbeatAt = 0;
+const heartbeatEvents = new Map();
+function isUsefulProgress(event) {
+  if (['activity', 'session', 'error', 'end'].includes(event.k)) return false;
+  const { t, ...content } = event;
+  const key = event.id ?? event.k;
+  const signature = createHash('sha256').update(JSON.stringify(content)).digest('hex');
+  if (heartbeatEvents.get(key) === signature) return false;
+  heartbeatEvents.delete(key);
+  heartbeatEvents.set(key, signature);
+  while (heartbeatEvents.size > 400) heartbeatEvents.delete(heartbeatEvents.keys().next().value);
+  return true;
+}
 function sessionLine(event) {
   try {
-    if (Date.now() - sessionHeartbeatAt >= 1000) {
+    if (isUsefulProgress(event) && Date.now() - sessionHeartbeatAt >= 1000) {
       sessionHeartbeatAt = Date.now();
       fs.writeFileSync(path.join(attempt.dir, 'heartbeat'), String(sessionHeartbeatAt), { mode: 0o600 });
     }

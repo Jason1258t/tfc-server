@@ -1,16 +1,33 @@
 import fs from 'node:fs';
 
 export function classifyResources(s, c, previous = 'normal') {
-  if (s.availableMiB < c.criticalAvailableMiB) return 'critical';
-  if (s.minecraft) return 'stand';
+  if (s.availableMiB < c.criticalAvailableMiB || (previous === 'critical' && s.availableMiB < c.minAvailableMiB))
+    return 'critical';
   if (
     s.availableMiB < (previous === 'normal' ? c.minAvailableMiB : c.resumeAvailableMiB) ||
-    s.memoryPsi >= c.memoryPsiMax ||
-    s.swapFreeMiB < c.swapFreeMinMiB
+    s.memoryPsi >= (previous === 'normal' ? c.memoryPsiMax : c.memoryPsiMax / 2)
   )
     return 'pressure';
   return 'normal';
 }
+
+/** Бюджет всей cgroup: Java/Gradle и прочие потомки уже входят в MemoryCurrent. */
+export function memoryPolicy(s, c, usedMiB) {
+  const reason =
+    s.error ??
+    (s.mode === 'normal'
+      ? 'Памяти достаточно — ограничения сняты'
+      : s.mode === 'critical'
+        ? 'Критическая нехватка памяти — выполнение заморожено'
+        : s.availableMiB < c.resumeAvailableMiB
+          ? `Сохраняется резерв памяти хоста (${c.minAvailableMiB} МиБ)`
+          : 'Давление на память хоста (PSI)');
+  const highMiB =
+    s.mode !== 'pressure' ? null : Math.max(256, Math.floor(usedMiB + s.availableMiB - c.minAvailableMiB));
+  if (highMiB !== null && !Number.isFinite(highMiB)) throw new Error('Не удалось рассчитать бюджет памяти');
+  return { highMiB, usedMiB, reason };
+}
+
 export function readResources(config, proc = '/proc') {
   const mem = Object.fromEntries(
     [...fs.readFileSync(`${proc}/meminfo`, 'utf8').matchAll(/^(\w+):\s+(\d+)/gm)].map((m) => [

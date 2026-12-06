@@ -15,7 +15,7 @@ export class Executor {
         '--user',
         'show',
         unit,
-        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainPID,ExecMainCode,ControlGroup,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
+        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
       ],
       { allowFailure: true, timeout: 10000 },
     );
@@ -53,9 +53,9 @@ export class Executor {
       Slice: 'ocw.slice',
       CPUWeight: 20,
       CPUQuota: c.cpuQuota,
-      MemoryHigh: c.memoryHigh,
-      MemoryMax: c.memoryMax,
-      MemorySwapMax: c.memorySwapMax,
+      MemoryHigh: 'infinity',
+      MemoryMax: 'infinity',
+      MemorySwapMax: 'infinity',
       IOWeight: 10,
       TasksMax: 512,
       OOMPolicy: 'kill',
@@ -124,7 +124,7 @@ export class Executor {
       }
     }
   }
-  async mode(unit, mode) {
+  async mode(unit, mode, policy = {}) {
     if (mode === 'critical') {
       await run('systemctl', ['--user', 'freeze', unit], { timeout: 10000 });
     } else {
@@ -136,6 +136,9 @@ export class Executor {
           'set-property',
           '--runtime',
           unit,
+          `MemoryHigh=${policy.highMiB == null ? 'infinity' : policy.highMiB + 'M'}`,
+          'MemoryMax=infinity',
+          `MemorySwapMax=${mode === 'normal' ? 'infinity' : this.config.memorySwapMax}`,
           `CPUQuota=${mode === 'normal' ? this.config.cpuQuota : this.config.busyCpuQuota}`,
           `CPUWeight=${mode === 'normal' ? 20 : 1}`,
           `IOWeight=${mode === 'normal' ? 10 : 1}`,

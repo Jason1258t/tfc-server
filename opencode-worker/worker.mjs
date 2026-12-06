@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
-import { classifyResources, readResources } from './resources.mjs';
+import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
 import { retryDelay } from './retry.mjs';
 import { run } from './process.mjs';
 import { readEnvironment, saveModelChoice } from './config.mjs';
@@ -165,6 +165,9 @@ export class Worker {
       error: this.error,
       syncError: this.syncError,
       resources: {
+        reason: this.sample.reason,
+        memoryHighMiB: this.sample.memoryHighMiB,
+        memoryUsedMiB: this.sample.memoryUsedMiB,
         mode: this.sample.mode,
         availableMiB: this.sample.availableMiB,
         swapFreeMiB: this.sample.swapFreeMiB,
@@ -964,13 +967,30 @@ export class Worker {
       attempt.activeMs +=
         attempt.resourceMode === 'critical' ? 0 : Math.min(now - (attempt.lastTick ?? now), this.config.pollMs * 2);
       attempt.lastTick = now;
-      if (mode !== attempt.resourceMode) {
-        await this.executor.mode(attempt.unit, mode);
+      const usedMiB = Number(state.MemoryCurrent) / 1048576;
+      const policy = memoryPolicy(this.sample, this.config, usedMiB);
+      this.sample.reason = policy.reason;
+      this.sample.memoryHighMiB = policy.highMiB;
+      this.sample.memoryUsedMiB = Number.isFinite(usedMiB) ? Math.round(usedMiB) : undefined;
+      if (mode !== attempt.resourceMode || policy.highMiB !== attempt.memoryHighMiB) {
+        await this.executor.mode(attempt.unit, mode, policy);
+        if (mode !== attempt.resourceMode)
+          appendJournal(attempt.dir, {
+            stage: 'resources',
+            event: mode,
+            status: 'info',
+            detail: policy.reason,
+          });
         attempt.resourceMode = mode;
+        attempt.memoryHighMiB = policy.highMiB;
       }
       const log = path.join(attempt.dir, 'heartbeat');
       const lastOutput = fs.existsSync(log) ? fs.statSync(log).mtimeMs : attempt.startedAt;
-      const idle = mode !== 'critical' && now - lastOutput > this.config.idleTimeoutMs;
+      const idleLimit =
+        mode === 'pressure'
+          ? Math.min(this.config.idleTimeoutMs, this.config.memoryIdleTimeoutMs)
+          : this.config.idleTimeoutMs;
+      const idle = mode !== 'critical' && now - lastOutput > idleLimit;
       const exhausted = attempt.activeMs > this.config.timeoutMs;
       const critical = mode === 'critical' && now - this.criticalSince > this.config.criticalGraceMs;
       if (idle || exhausted || critical) {
@@ -1339,15 +1359,21 @@ export class Worker {
       }
       try {
         const snapshot = this.sensor();
-        const mode = classifyResources(snapshot, this.config, this.sample.mode);
-        this.sample = { ...snapshot, mode };
+        let mode = classifyResources(snapshot, this.config, this.sample.mode);
+        // Восстановление должно держаться settleMs до снятия ограничений.
+        if (mode === 'normal' && ['pressure', 'critical'].includes(this.sample.mode)) {
+          this.recoverySince ||= Date.now();
+          if (Date.now() - this.recoverySince < this.config.settleMs) mode = 'pressure';
+        } else this.recoverySince = 0;
+        this.sample = { ...snapshot, mode, reason: memoryPolicy({ ...snapshot, mode }, this.config, 0).reason };
         this.error = null;
         if (mode === 'normal') this.normalSince ||= Date.now();
         else this.normalSince = 0;
         if (mode === 'critical') this.criticalSince ||= Date.now();
         else this.criticalSince = 0;
       } catch (e) {
-        this.sample = { ...this.sample, mode: 'critical', error: e.message };
+        this.recoverySince = 0;
+        this.sample = { ...this.sample, mode: 'critical', error: e.message, reason: e.message };
         this.error = e.message;
         this.normalSince = 0;
         this.criticalSince ||= Date.now();
