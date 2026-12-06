@@ -71,6 +71,11 @@ tfc-addons (запись tfc-addons). Его выбирает блок `Host git
 пуш в tools работает во всех клонах и ворктри, включая новые. Проверка: `ssh -F "$HOME/.ssh/config" -T
 git@github-addons`, затем `git -C <клон>/tools push --dry-run origin HEAD:main`.
 
+`GIT_CONFIG_GLOBAL` в окружении менеджера ocw не задавать (`systemctl --user set-environment`): попытки его
+наследуют, клон `tools` на стороне runner перепишется в алиас без агентского ssh-конфига и зависнет на подтверждении
+хоста — runner снимет его по таймауту («git: SIGTERM: Cloning into …/tools»). Агенту хватает конфигов в HOME; если
+переменная попала в менеджер — `systemctl --user unset-environment GIT_CONFIG_GLOBAL`.
+
 ## Обновление
 
 На `test1a` обновление выполняется тем же установщиком из временного клона, закреплённого на нужном коммите.
