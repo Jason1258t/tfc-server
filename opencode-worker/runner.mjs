@@ -67,7 +67,52 @@ const progress = {
   toolCalls: 0,
   lastTools: [],
   lastText: '',
+  /** Крупные подзадачи плана: пункты чек-листа dev-задачи; по ним сайт рисует секции прогресса. */
+  plan: [],
 };
+/** План не должен раздувать снимок: пункты короткие, число ограничено. */
+const PLAN_MAX = 60;
+const PLAN_TEXT_MAX = 300;
+const PLAN_REFRESH_MS = 5000;
+let planTimer = null;
+let planRefresh = null;
+
+/** Пункты чек-листа → секции прогресса: номер, короткий текст и отметка выполнения. */
+function planItems(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .slice(0, PLAN_MAX)
+    .map((item) => ({
+      ...(Number.isInteger(item?.num) ? { num: item.num } : {}),
+      text: String(item?.text ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, PLAN_TEXT_MAX),
+      done: Boolean(item?.done),
+    }))
+    .filter((item) => item.text);
+}
+
+/** План изменился — пишем сразу: он публикуется в снимке и не должен ждать общего троттлинга. */
+function setPlan(list) {
+  const next = planItems(list);
+  if (JSON.stringify(next) === JSON.stringify(progress.plan)) return;
+  progress.plan = next;
+  saveProgress(true);
+}
+
+/** Опрос плана — наблюдение: сбой трекера не мешает работе агента, остаётся последний известный план. */
+function stopPlanRefresh() {
+  if (planTimer) clearInterval(planTimer);
+  planTimer = null;
+  planRefresh = null;
+}
+function startPlanRefresh(refresh) {
+  stopPlanRefresh();
+  planRefresh = refresh;
+  planTimer = setInterval(() => void refresh(), PLAN_REFRESH_MS);
+  planTimer.unref?.();
+}
 let progressAt = 0;
 /** Пишем не чаще раза в секунду (событий может быть много) и всегда — при завершении */
 function saveProgress(force = false) {
@@ -384,6 +429,22 @@ async function main() {
   });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });
   const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
+  // План попытки — крупные подзадачи из чек-листа. Ведущий дополняет его по ходу, поэтому обновляем
+  // не только на старте: секции прогресса на сайте должны совпадать с тем, что он реально раздаёт.
+  setPlan(detail.task?.checklist);
+  let planBusy = false;
+  startPlanRefresh(async () => {
+    if (planBusy) return;
+    planBusy = true;
+    try {
+      const { task: card } = await dev('GET', `tasks/${task.devId}`);
+      setPlan(card?.checklist);
+    } catch {
+      /* План — наблюдение: сбой трекера не должен мешать работе агента. */
+    } finally {
+      planBusy = false;
+    }
+  });
   let base;
   if (attempt.recovery) {
     base = attempt.recovery.base;
@@ -432,6 +493,8 @@ Dev-задача уже взята от имени ${config.agentName}; отде
 Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
 Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main. Не бери другие dev-задачи.
 Для dev tracker используй shell MCP: node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev <tool> '<json>'.
+План работы — пункты чек-листа dev-задачи: до делегирования зафиксируй крупные подзадачи пунктами
+(dev_check add/edit), отмечай пункт (dev_check done) сразу после приёмки. По этим пунктам сайт показывает прогресс.
 Git-инструменты этого MCP относятся только к TFC clone ${workflowRepo}. Для другого репозитория выполняй Git по его AGENTS.md
 из его worktree, не сливай его ветку через TFC ship. Доступны npm, git и средства деплоя сайта.
 Если не хватает утилиты, сначала проверь PATH, доступные аналоги и зависимости репозитория.
@@ -667,6 +730,9 @@ ${JSON.stringify(detail, null, 2)}
     detail: `коммитов: ${commits.length}`,
   });
   save({ ok: true, commits, branch: attempt.branch });
+  // Последний пункт чек-листа мог быть отмечен только что — забираем план перед финальной записью.
+  await planRefresh?.();
+  stopPlanRefresh();
   finishProgress('done');
 }
 /** Текст ошибки из события OpenCode: событие может быть строкой JSON. */
@@ -713,6 +779,7 @@ main().catch(async (e) => {
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
     ...(failure ? { network: failure } : {}),
   });
+  stopPlanRefresh();
   finishProgress('error', message);
   process.exitCode = 1;
 });

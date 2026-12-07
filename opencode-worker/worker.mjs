@@ -36,6 +36,17 @@ function readProgress(dir) {
       ...p,
       lastText: typeof p.lastText === 'string' ? p.lastText.slice(-1000) : undefined,
       lastTools: Array.isArray(p.lastTools) ? p.lastTools.slice(-8) : undefined,
+      // План попытки: крупные подзадачи из чек-листа; сайт рисует по ним секции прогресса.
+      plan: Array.isArray(p.plan)
+        ? p.plan
+            .slice(0, 60)
+            .map((item) => ({
+              ...(Number.isInteger(item?.num) ? { num: item.num } : {}),
+              text: String(item?.text ?? '').slice(0, 300),
+              done: Boolean(item?.done),
+            }))
+            .filter((item) => item.text)
+        : undefined,
     };
   } catch {
     return null;
