@@ -8,6 +8,7 @@
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
@@ -75,6 +76,50 @@ create table if not exists docs (
 );
 create index if not exists docs_task on docs(task_id);
 `;
+
+/**
+ * Управление воркером (пауза/возобновление): прокси к его loopback API на 127.0.0.1:8790.
+ * Токен — WORKER_CONTROL_TOKEN в окружении сервера сборки; не задан — 503. Воркер отвечает JSON
+ * (worker.status()), его тело и возвращаем как есть.
+ */
+function workerControl(action) {
+  const token = process.env.WORKER_CONTROL_TOKEN;
+  if (!token)
+    throw new HttpError(503, 'WORKER_CONTROL_TOKEN не задан на сервере сборки — управление воркером недоступно');
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: 8790,
+        path: `/${action}`,
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Length': 0 },
+        timeout: 10_000,
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          data += chunk;
+          if (data.length > 1_000_000) req.destroy(new Error('ответ воркера слишком большой'));
+        });
+        res.on('end', () => {
+          let out = null;
+          try {
+            out = data ? JSON.parse(data) : null;
+          } catch {
+            out = null;
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300) return resolve(out ?? {});
+          reject(new HttpError(502, `Воркер ответил ${res.statusCode}${out?.error ? `: ${out.error}` : ''}`));
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('таймаут ожидания воркера')));
+    req.on('error', (e) => reject(new HttpError(502, `Воркер недостижим: ${e.message}`)));
+    req.end();
+  });
+}
 
 const LIMITS = { title: 300, body: 200_000, note: 20_000, doc: 1_000_000 };
 const TASK_WRITE = [
@@ -585,7 +630,7 @@ export function openDev(
    * Запрос к /dev: [статус, тело]. who — { name, role, via: 'key' | 'site' }; автор — body.by (ник агента или сайта),
    * иначе имя ключа.
    */
-  function route(method, parts, params, body, who) {
+  async function route(method, parts, params, body, who) {
     const b = body ?? {};
     const by = typeof b.by === 'string' && b.by.trim().length >= 2 && b.by.length <= 24 ? b.by.trim() : who.name;
     const [res, id, sub] = parts;
@@ -604,6 +649,13 @@ export function openDev(
         return [200, { worker: workerSnapshot.put(b, who) }];
       }
       if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
+    }
+
+    /** Пауза/возобновление воркера: прокси к его loopback API; только админ или ключ воркера. Ответ — worker.status() */
+    if (res === 'worker' && (id === 'pause' || id === 'resume') && !sub && method === 'POST') {
+      if (!(who.role === 'admin' || isWorkerKey(who)))
+        throw new HttpError(403, 'Управление воркером — только админ или ключ воркера (admin/worker)');
+      return [200, await workerControl(id)];
     }
 
     /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
