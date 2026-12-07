@@ -1,8 +1,9 @@
 /** Только подтверждённое дерево ведущей сессии: у каждого исполнителя свой durable cursor. */
 import { SessionProjection } from './opencode-events.mjs';
+import { SessionFailureGuard } from './loop.mjs';
 
 export class OpenCodeTree {
-  constructor({ sessionId, request, readLog, ...options }) {
+  constructor({ sessionId, request, readLog, onStalled = () => {}, ...options }) {
     this.root = sessionId;
     this.request = request;
     this.readLog = readLog;
@@ -13,6 +14,8 @@ export class OpenCodeTree {
     this.closed = false;
     this.boundary = 0;
     this.seedable = new Set();
+    this.failureGuard = new SessionFailureGuard();
+    this.onStalled = onStalled;
   }
 
   register(info) {
@@ -55,8 +58,14 @@ export class OpenCodeTree {
       this.seedable.delete(d.sessionID);
     }
     this.projection.accept(event);
+    this.checkFailure(event);
     const child = d.metadata?.sessionID;
     if (typeof child === 'string' && !this.projection.sessions.has(child)) void this.ensureOwned(child);
+  }
+
+  checkFailure(event) {
+    const stalled = this.failureGuard.accept(event);
+    if (stalled) this.onStalled({ ...stalled, parentId: this.projection.sessions.get(stalled.sessionId)?.parentID });
   }
 
   async discover(signal) {
@@ -84,6 +93,7 @@ export class OpenCodeTree {
         if (apply && (!this.boundary || event.created >= this.boundary)) {
           if (event.type === 'session.created') this.register({ ...event.data, id });
           this.projection.accept(event, { replay: true });
+          this.checkFailure(event);
         }
         const seq = event?.durable?.seq;
         if (Number.isInteger(seq)) this.cursors.set(id, Math.max(this.cursors.get(id) ?? 0, seq));
