@@ -78,7 +78,9 @@ export async function startOpenCodeSession({
     liveLoop;
   let url,
     projection,
-    replayBusy = false;
+    replayBusy = false,
+    failure = null;
+  const interventions = new Set();
   const headers = { Authorization: authorization, 'Content-Type': 'application/json' };
   const stop = async () => {
     if (closed) return;
@@ -87,6 +89,7 @@ export async function startOpenCodeSession({
     clearInterval(replayTimer);
     liveController?.abort();
     replayController?.abort();
+    await Promise.allSettled([...interventions]);
     projection?.flush();
     projection?.close();
     // EOF lease штатно останавливает сервер даже при внезапном завершении runner.
@@ -188,6 +191,32 @@ export async function startOpenCodeSession({
       identity: { ...identity, title },
       delegation,
       request,
+      onStalled: ({ sessionId: stalledId, parentId, count }) => {
+        const message = `Сессия ${stalledId}: ${count} ошибок модели подряд без успешного шага. Автопродолжение остановлено; файлы сохранены.`;
+        diagnostic(message);
+        emit({ v: 2, id: `${stalledId}:stalled`, k: 'error', sessionID: stalledId, t: Date.now(), text: message });
+        if (stalledId === sessionId) failure = new Error(message);
+        const action = (async () => {
+          try {
+            const result = await request(`/api/session/${encodeURIComponent(stalledId)}/interrupt`, { method: 'POST' });
+            if (!result.interrupted) return;
+            if (parentId)
+              await request(`/api/session/${encodeURIComponent(parentId)}/prompt`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  text: `${message} Не повторяй то же поручение той же модели. Проверь сохранённые изменения и используй другого доступного исполнителя в рамках разрешённых назначений либо заверши работу с причиной блокировки.`,
+                }),
+              });
+          } catch {
+            // Если адресная остановка недоступна, закрываем приватный сервер и сохраняем ошибку попытки.
+            failure = new Error(message);
+            diagnostic('Не удалось остановить повтор через API OpenCode; приватный сервер остановлен');
+            server.stdin.end();
+          }
+        })();
+        interventions.add(action);
+        void action.finally(() => interventions.delete(action));
+      },
       readLog: async (id, after, signal, accept) => {
         const endpoint = `/api/experimental/session/${encodeURIComponent(id)}/log?after=${after}&follow=false`;
         const response = await fetch(new URL(endpoint, url), { headers, signal });
@@ -259,6 +288,9 @@ export async function startOpenCodeSession({
       url,
       env: childEnv,
       sessionId,
+      get failure() {
+        return failure;
+      },
       stop,
       async finish() {
         clearInterval(replayTimer);

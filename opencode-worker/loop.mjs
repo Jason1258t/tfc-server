@@ -95,3 +95,37 @@ export function detectLoop(attempts, { threshold = 2 } = {}) {
   }${worst.cause?.code ? `; причина ${worst.cause.code}` : ''}`;
   return worst;
 }
+
+/** Внутренние повторы OpenCode не создают новую попытку worker и требуют отдельного предела. */
+export class SessionFailureGuard {
+  constructor(threshold = 3) {
+    this.threshold = threshold;
+    this.sessions = new Map();
+    this.positions = new Map();
+  }
+
+  accept(event) {
+    const sid = event?.data?.sessionID;
+    if (!sid) return null;
+    if (!['tool.success', 'step.ended', 'step.failed'].includes(event.type)) return null;
+    const seq = event.durable?.seq;
+    if (Number.isInteger(seq)) {
+      if (seq <= (this.positions.get(sid) ?? -1)) return null;
+      this.positions.set(sid, seq);
+    }
+    if (event.type === 'tool.success' || event.type === 'step.ended') {
+      this.sessions.delete(sid);
+      return null;
+    }
+    if (event.type !== 'step.failed') return null;
+    const key = event.data.messageID ?? event.id;
+    if (!key) return null;
+    const state = this.sessions.get(sid) ?? { failures: new Set(), notified: false };
+    this.sessions.set(sid, state);
+    if (state.notified || state.failures.has(key)) return null;
+    state.failures.add(key);
+    if (state.failures.size < this.threshold) return null;
+    state.notified = true;
+    return { sessionId: sid, count: state.failures.size };
+  }
+}

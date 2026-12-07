@@ -629,6 +629,7 @@ ${JSON.stringify(detail, null, 2)}
     });
   }
   await nativeSession.stop();
+  if (nativeSession.failure) throw nativeSession.failure;
   if (exit.code !== 0 || errorEvent) {
     const failure = errorInfo?.failure ?? {
       operation: 'model',
