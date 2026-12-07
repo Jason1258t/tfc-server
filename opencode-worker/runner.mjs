@@ -64,6 +64,8 @@ const progress = {
   updatedAt: Date.now(),
   steps: 0,
   tokens: null,
+  contextTokens: null,
+  tokenUsageScope: 'session',
   toolCalls: 0,
   lastTools: [],
   lastText: '',
@@ -132,21 +134,6 @@ function saveProgress(force = false) {
   } catch {
     /* Прогресс — наблюдение, а не результат: не мешаем работе агента. */
   }
-}
-/** Токены шага (step-finish): суммы шага — последние значения и есть текущее потребление сессии */
-function stepTokens(event) {
-  const t = event.tokens ?? event.part?.tokens;
-  if (!t || typeof t !== 'object') return null;
-  const cache = t.cache && typeof t.cache === 'object' ? t.cache : {};
-  const num = (v) => (Number.isFinite(v) ? v : undefined);
-  const out = {
-    input: num(t.input),
-    output: num(t.output),
-    reasoning: num(t.reasoning),
-    cacheRead: num(cache.read ?? t.cacheRead),
-    cacheWrite: num(cache.write ?? t.cacheWrite),
-  };
-  return Object.values(out).some((v) => v !== undefined) ? out : null;
 }
 function toolEvent(event) {
   const p = event.part ?? event;
@@ -540,6 +527,10 @@ ${JSON.stringify(detail, null, 2)}
       tierNotice: config.modelDelegation?.[config.modelTier]?.detail,
     },
     delegation: config.modelDelegation ?? {},
+    onUsage: (usage) => {
+      Object.assign(progress, usage);
+      saveProgress();
+    },
     emit: (event) => {
       if (event.k === 'tool' && ['running', 'completed', 'error'].includes(event.status)) toolUsed = true;
       if (event.k === 'text') {
@@ -619,12 +610,6 @@ ${JSON.stringify(detail, null, 2)}
         const p = event.part ?? event;
         if (progress.sessionId !== sessionId) {
           progress.sessionId = sessionId;
-          saveProgress();
-        }
-        if (p.type === 'step-finish') {
-          progress.steps++;
-          const tokens = stepTokens(event);
-          if (tokens) progress.tokens = tokens;
           saveProgress();
         }
         const tool = p.type === 'tool' || event.type === 'tool-use' ? toolEvent(event) : null;

@@ -48,6 +48,7 @@ export async function startOpenCodeSession({
   title,
   sessionId,
   emit,
+  onUsage,
   redact,
   secrets,
   identity,
@@ -186,6 +187,7 @@ export async function startOpenCodeSession({
     projection = new OpenCodeTree({
       sessionId,
       emit,
+      onUsage,
       redact,
       secrets,
       identity: { ...identity, title },
@@ -225,11 +227,9 @@ export async function startOpenCodeSession({
       },
     });
     // История предыдущей попытки не переносится в новую; дальше cursor принадлежит только durable log.
-    if (recovery) {
-      projection.boundary = Date.now();
-      await projection.discover(AbortSignal.timeout(20000));
-      projection.seedable = new Set(projection.cursors.keys());
-    } else await replay(true);
+    if (recovery) projection.boundary = Date.now();
+    // Расход восстанавливается за всю сессию; boundary оставляет транскрипт только новой попытки.
+    await replay(true);
     let firstResolve, firstReject;
     const ready = new Promise((resolve, reject) => {
       firstResolve = resolve;

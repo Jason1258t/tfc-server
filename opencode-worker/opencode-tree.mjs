@@ -1,10 +1,12 @@
 /** Только подтверждённое дерево ведущей сессии: у каждого исполнителя свой durable cursor. */
 import { SessionProjection } from './opencode-events.mjs';
 import { SessionFailureGuard } from './loop.mjs';
+import { TokenUsage } from './token-usage.mjs';
 
 export class OpenCodeTree {
-  constructor({ sessionId, request, readLog, onStalled = () => {}, ...options }) {
+  constructor({ sessionId, request, readLog, onStalled = () => {}, onUsage, ...options }) {
     this.root = sessionId;
+    this.usage = new TokenUsage(sessionId, onUsage);
     this.request = request;
     this.readLog = readLog;
     this.projection = new SessionProjection({ sessionId, ...options });
@@ -59,6 +61,7 @@ export class OpenCodeTree {
       this.cursors.set(d.sessionID, seq);
       this.seedable.delete(d.sessionID);
     }
+    this.usage.accept(event);
     this.projection.accept(event);
     this.checkFailure(event);
     const child = d.metadata?.sessionID;
@@ -97,6 +100,7 @@ export class OpenCodeTree {
       for (const [id, cursor] of this.cursors) {
         await this.readLog(id, cursor, signal, (event) => {
           if (event?.data?.sessionID !== id) return;
+          if (apply) this.usage.accept(event);
           if (apply && (!this.boundary || event.created >= this.boundary)) {
             if (event.type === 'session.created') this.register({ ...event.data, id });
             this.projection.accept(event, { replay: true });

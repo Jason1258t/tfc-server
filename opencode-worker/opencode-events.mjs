@@ -1,5 +1,6 @@
 /** Нативные события OpenCode 2 → ограниченные снимки блоков; provider/native поля не покидают процесс. */
 import { redactStream } from './stream-redaction.mjs';
+import { stepTokens, totalTokens } from './token-usage.mjs';
 
 const LIMITS = {
   text: 65536,
@@ -326,7 +327,7 @@ export class SessionProjection {
         this.streaming = this.streamingMessages.size > 0;
         activity(this.streaming ? 'generating' : this.tools.size ? 'tool' : 'idle');
       } else if (['step.ended', 'step.failed'].includes(type)) {
-        const tokens = d.tokens;
+        const tokens = stepTokens(d.tokens);
         this.put({
           ...old,
           v: 2,
@@ -335,9 +336,7 @@ export class SessionProjection {
           t: old?.t ?? t,
           status: type === 'step.failed' ? 'error' : 'completed',
           title: type === 'step.failed' ? 'Ошибка шага' : 'Шаг завершён',
-          ...(Number.isFinite(tokens?.input) && Number.isFinite(tokens?.output)
-            ? { tokens: tokens.input + tokens.output }
-            : {}),
+          ...(tokens ? { tokens: totalTokens(tokens) } : {}),
         });
         this.streamingMessages.delete(`${sid}:${message}`);
         this.streaming = this.streamingMessages.size > 0;
