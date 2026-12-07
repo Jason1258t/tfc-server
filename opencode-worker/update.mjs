@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { readWorkerFile, readWorkerJson as readJson } from './worker-files.mjs';
 
 const defaults = {
   timeout: 60,
@@ -48,34 +49,19 @@ function runProcess(command, args, { cwd, env = process.env } = {}) {
 }
 
 /** Значения KEY=value из worker.env; секреты не попадают в результат обновления. */
-function readEnvironment(file) {
+function readEnvironment(file, workerHome) {
   const result = {};
   if (!file || !fs.existsSync(file)) return result;
-  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+  for (const line of readWorkerFile(file, workerHome).split(/\r?\n/)) {
     if (!line.trim() || line.trim().startsWith('#')) continue;
     const match = line.match(/^([A-Z_][A-Z_0-9]*)=(.*)$/);
     if (!match) continue;
     let value = match[2];
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
       value = value.slice(1, -1);
-    }
     result[match[1]] = value;
   }
   return result;
-}
-
-function readJson(file, label) {
-  let raw;
-  try {
-    raw = fs.readFileSync(file, 'utf8');
-  } catch (error) {
-    throw new Error(`Не удалось прочитать ${label}: ${file} — ${error.message}`);
-  }
-  try {
-    return JSON.parse(raw);
-  } catch (error) {
-    throw new Error(`Неверный JSON в ${label}: ${file} — ${error.message}`);
-  }
 }
 
 /** Отпечаток ключа: сам ключ не раскрывается, но его неизменность можно проверить. */
@@ -149,7 +135,7 @@ async function readUnitState({ workerUser, workerHome, workerUid, root, useSudo 
 /** Ключ NVIDIA из worker.env либо из учётных данных OpenCode. */
 async function readNvidiaKey({ config, workerUser, workerHome, workerUid, root, useSudo }) {
   const environmentFile = config.environmentFile ?? path.join(workerHome, '.config', 'tfc', 'worker.env');
-  const environment = readEnvironment(environmentFile);
+  const environment = readEnvironment(environmentFile, workerHome);
   if (environment.NVIDIA_API_KEY) return environment.NVIDIA_API_KEY;
   const opencode = config.opencode ?? '/opt/ocw-tools/bin/opencode';
   const exported = await runAsWorker(opencode, ['auth', 'export', '--standalone'], {
@@ -172,7 +158,7 @@ async function readNvidiaKey({ config, workerUser, workerHome, workerUid, root, 
 
 /** Снимок настроек модели и ключа до или после обновления. */
 async function captureModelState({ configFile, workerUser, workerHome, workerUid, root, useSudo }) {
-  const config = readJson(configFile, 'config.json worker');
+  const config = readJson(configFile, 'config.json worker', workerHome);
   const key = await readNvidiaKey({ config, workerUser, workerHome, workerUid, root, useSudo });
   return {
     config,
@@ -236,8 +222,8 @@ export async function update(options = {}) {
 
 /**
  * Самостоятельное обновление worker: запускает установку обновления тем же
- * update.sh, что и внешний координатор. Вызывается из CLI `ocw admin self-update`
- * и HTTP `POST /admin/self-update`. Требует root/sudo для замены каталога кода;
+ * update.sh, что и внешний координатор. Вызывается отдельной root-службой updater с sudo:false. Ручной вызов модуля
+ * владельцем тоже требует root/sudo для замены каталога кода;
  * без sudo возвращает понятную ошибку, которую может исправить владелец.
  */
 export async function selfUpdate(options = {}) {
@@ -317,7 +303,7 @@ export async function selfUpdate(options = {}) {
     }
     if (!fs.existsSync(updateScript)) throw new Error(`Не найден update.sh: ${updateScript}`);
 
-    const client = readJson(tokenFile, 'клиентский файл');
+    const client = readJson(tokenFile, 'клиентский файл', workerHome);
     if (typeof client.token !== 'string' || !client.token)
       throw new Error(`В клиентском файле нет token: ${tokenFile}`);
     const apiUrl = options.apiUrl ?? client.url ?? defaults.apiUrl;
@@ -437,68 +423,4 @@ export async function selfUpdate(options = {}) {
   } catch (error) {
     return finish(error);
   }
-}
-
-/** Каталог job-записей обновления внутри controlDir. */
-function updateJobsDir(controlDir) {
-  return path.join(controlDir, 'updates', 'jobs');
-}
-
-/** Путь к файлу job-записи; jobId — только hex, чтобы исключить выход за пределы каталога. */
-function updateJobFile(controlDir, jobId) {
-  if (typeof jobId !== 'string' || !/^[0-9a-f]{32}$/.test(jobId)) return null;
-  return path.join(updateJobsDir(controlDir), `job-${jobId}.json`);
-}
-
-/**
- * Зарегистрировать намерение обновиться: создать job-запись со статусом accepted.
- * Само обновление выполняется отдельно (обычно рестартует службу API), поэтому
- * маршрут может сразу вернуть jobId, не дожидаясь результата.
- */
-export async function createUpdateJob({ revision, timeout, controlDir } = {}) {
-  if (typeof controlDir !== 'string' || !controlDir.trim()) {
-    throw new Error('controlDir обязателен для создания job-записи обновления');
-  }
-  if (typeof revision !== 'string' || !revisionPattern.test(revision)) {
-    throw new Error('revision должен быть полным 40-значным SHA коммита (0-9a-f)');
-  }
-  if (!Number.isInteger(timeout) || timeout <= 0) {
-    throw new Error('timeout должен быть целым положительным числом секунд');
-  }
-  const dir = updateJobsDir(path.resolve(controlDir));
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700);
-  const jobId = randomBytes(16).toString('hex');
-  const job = {
-    jobId,
-    revision: revision.toLowerCase(),
-    timeout,
-    status: 'accepted',
-    createdAt: new Date().toISOString(),
-    startedAt: undefined,
-    finishedAt: undefined,
-    result: undefined,
-  };
-  fs.writeFileSync(path.join(dir, `job-${jobId}.json`), JSON.stringify(job, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  return job;
-}
-
-/** Прочитать job-запись обновления; если файла нет — вернуть null. */
-export async function readUpdateJob({ jobId, controlDir } = {}) {
-  if (typeof controlDir !== 'string' || !controlDir.trim()) {
-    throw new Error('controlDir обязателен для чтения job-записи обновления');
-  }
-  const file = updateJobFile(path.resolve(controlDir), jobId);
-  if (!file) return null;
-  let raw;
-  try {
-    raw = fs.readFileSync(file, 'utf8');
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return null;
-    throw error;
-  }
-  return JSON.parse(raw);
 }

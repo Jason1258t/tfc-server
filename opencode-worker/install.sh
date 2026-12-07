@@ -15,7 +15,7 @@ fi
 worker_uid=$(id -u "$worker_user")
 install -d -m 755 "$worker_code"
 install -m 644 "$source_dir/"*.mjs "$worker_code/"
-install -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" "$source_dir/self-update.sh" "$worker_code/"
+install -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" "$source_dir/self-update.sh" "$source_dir/updater-install.sh" "$worker_code/"
 install -m 644 "$source_dir/README.md" "$worker_code/README.md"
 install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
 install -m 644 "$source_dir/protected-paths.json" "$source_dir/tools.json" "$source_dir/tools.example.json" "$worker_code/"
@@ -119,6 +119,8 @@ UNIT
 chown "$worker_user:$worker_user" "$worker_home/.config/systemd/user/ocw.service"
 as_worker systemctl --user daemon-reload
 as_worker systemctl --user enable --now ocw.service
+# Root-служба находится вне пользовательского ocw.service и переживает его перезапуск.
+bash "$source_dir/updater-install.sh"
 # Клиент владельца: ключ очереди недоступен агенту через sandbox исполнения.
 install -d -o master -g master -m 700 /home/master/.config/ocw
 install -o master -g master -m 600 "$worker_home/.config/ocw/client.json" /home/master/.config/ocw/client.json
