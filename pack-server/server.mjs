@@ -53,6 +53,8 @@
  *     GET /dev/tasks?order=queue — порядок очереди воркера (queued_at), POST /dev/queue {ids} — пересортировать,
  *     PUT /dev/worker — снимок состояния воркера (публикует сам воркер ключом admin/worker),
  *     GET /dev/worker — снимок для сайта (null, воркер ещё не публиковал),
+ *     POST /dev/worker/pause — поставить воркера на паузу (прокси к 127.0.0.1:8790, ключ WORKER_CONTROL_TOKEN; admin/worker-ключ),
+ *     POST /dev/worker/resume — снять с паузы (то же; ответ — worker.status() воркера),
  *     сообщения сессии воркера (lib/dev-session.mjs) — канал по запросу:
  *     GET /dev/worker/stream — SSE воркеру: кто смотрит задачу, запросы «отдай лог» (ключ admin/worker),
  *     POST /dev/worker/session — от воркера: пачки транскрипта {devId, attempt, reset, events}, итог попытки
@@ -500,7 +502,13 @@ async function handle(req, res) {
       return;
     const body =
       req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' ? await readJsonBody(req) : null;
-    const [status, out] = dev.route(req.method, parts.slice(1).map(decodeURIComponent), url.searchParams, body, who);
+    const [status, out] = await dev.route(
+      req.method,
+      parts.slice(1).map(decodeURIComponent),
+      url.searchParams,
+      body,
+      who,
+    );
     if (req.method !== 'GET' && status < 300 && out?.task)
       console.log(`✎ dev #${out.task.id} ${req.method} ${out.task.status} — ${body?.by ?? who.name} (${who.name})`);
     return json(res, status, out);
