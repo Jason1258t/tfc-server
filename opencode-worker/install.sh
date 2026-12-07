@@ -15,9 +15,10 @@ fi
 worker_uid=$(id -u "$worker_user")
 install -d -m 755 "$worker_code"
 install -m 644 "$source_dir/"*.mjs "$worker_code/"
-install -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" "$worker_code/"
+install -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" "$source_dir/self-update.sh" "$worker_code/"
 install -m 644 "$source_dir/README.md" "$worker_code/README.md"
 install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
+install -m 644 "$source_dir/protected-paths.json" "$source_dir/tools.json" "$source_dir/tools.example.json" "$worker_code/"
 # Метка установленного выпуска: коммит исходников, а без копии репозитория — версия.
 if git -C "$source_dir" rev-parse HEAD >/dev/null 2>&1; then
   printf '%s\n' "$(git -C "$source_dir" rev-parse HEAD)" > "$worker_code/REVISION"

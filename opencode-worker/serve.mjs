@@ -4,6 +4,7 @@ import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
 import { applyProxyEnv } from './model.mjs';
 import { createTrackerClient } from './tracker.mjs';
+import { Scheduler } from './scheduler.mjs';
 
 process.umask(0o077);
 const config = loadConfig(process.argv[2]);
@@ -30,7 +31,8 @@ try {
 }
 const worker = new Worker(config, undefined, undefined, tracker);
 worker.store.lock();
-const server = createApi(worker);
+const scheduler = new Scheduler(config);
+const server = createApi(worker, scheduler);
 await new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(config.port, config.host, resolve);
@@ -71,6 +73,17 @@ function snapshotCycle() {
     });
 }
 snapshotCycle();
+// Планировщик заданий (ocw schedule): локальный цикл, без сети
+let scheduleTimer;
+function scheduleCycle() {
+  scheduler
+    .runDue()
+    .catch((e) => console.error(`Ошибка планировщика: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) scheduleTimer = setTimeout(scheduleCycle, config.schedulePollMs);
+    });
+}
+scheduleCycle();
 // Канал сессий для сайта: соединение с сервером сборки и хвосты транскриптов смотрящих задач (session.mjs)
 worker.sessions?.start();
 console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
@@ -82,6 +95,7 @@ async function shutdown() {
   clearTimeout(timer);
   clearTimeout(trackerTimer);
   clearTimeout(snapshotTimer);
+  clearTimeout(scheduleTimer);
   server.close();
   server.closeIdleConnections();
   await worker.shutdown();

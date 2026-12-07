@@ -1167,7 +1167,24 @@ export class Worker {
     }
     // Успешная попытка: очередь ничего не меняет в трекере сама, но молчание агента о книге учёта
     // не должно остаться незамеченным
-    if (result.ok) await this.verifyTrackerClosure(final, attempt);
+    if (result.ok) {
+      await this.verifyTrackerClosure(final, attempt);
+      try {
+        const next = await this.queueNext(task.devId);
+        if (next) {
+          appendJournal(attempt.dir, {
+            stage: 'tracker',
+            event: 'queue-next',
+            status: 'info',
+            detail: `следующая задача #${next.devId} поставлена в очередь после успешного #${task.devId}`,
+            attempt: attempt.number,
+          });
+        }
+      } catch (e) {
+        // Не блокируем успешное завершение из-за ошибки постановки следующей задачи
+        this.error = `Постановка следующей задачи: ${e.message}`;
+      }
+    }
     // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
     this.sessions?.finished(task.id, attempt.number);
   }
@@ -1191,6 +1208,37 @@ export class Worker {
       `Очередь воркера: попытка ${attempt.number} завершилась, но dev-задача не закрыта агентом (статус «${dev.status}»${items}). ` +
         'Проверьте итог попытки (ocw diagnose, ocw diff), отметьте выполненное и закройте задачу или поставьте в очередь повторно.',
     );
+  }
+  /**
+   * Поставить следующую задачу из списка трекера после указанной devId.
+   * Используется для автоматической цепочки задач (например, пакет задач под EE Extras):
+   * при успешном выполнении задачи ставится в очередь связанная или следующая по списку.
+   */
+  async queueNext(currentDevId) {
+    if (!this.tracker) throw new Error('Трекер не настроен');
+    const data = await this.tracker.request('GET', 'tasks?status=todo,queued,doing');
+    const list = Array.isArray(data?.tasks) ? data.tasks : [];
+    const idx = list.findIndex((t) => String(t.id ?? t.devId) === String(currentDevId));
+    if (idx < 0 || idx >= list.length - 1) return null;
+    const next = list[idx + 1];
+    const nextDevId = next.id ?? next.devId;
+    // Не ставим задачу, которая уже в очереди или выполняется воркером
+    const mine = this.store.list().filter((x) => x.devId === nextDevId);
+    if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) return null;
+    const created = this.store.add(
+      this.pullProjectName(),
+      taskText(next, this.tracker.siteUrl),
+      next.queuedAt ?? null,
+      next.queueGeneration ?? null,
+    );
+    await this.tracker.queue(nextDevId, 'Следующая задача из цепочки');
+    appendJournal(this.store.get(created.id)?.attempts.at(-1)?.dir ?? '', {
+      stage: 'tracker',
+      event: 'queue-next',
+      status: 'info',
+      detail: `задача #${nextDevId} поставлена в очередь после #${currentDevId}`,
+    });
+    return { devId: nextDevId, queueId: created.id, title: next.title ?? null };
   }
   /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
   async afterFailure(task, attempt) {

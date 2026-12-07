@@ -48,6 +48,10 @@ export function loadConfig(file = defaultConfigPath()) {
     modelProbeConcurrency: 2,
     agentName: 'OpenCode',
     trackerPollMs: 15000,
+    /** Как часто планировщик проверяет наступившие задания (ocw schedule) */
+    schedulePollMs: 15000,
+    /** Таймаут запланированного задания по умолчанию */
+    scheduleJobTimeoutMs: 1800000,
     /** Свежесть порядка очереди при выборе следующей задачи: старше — запрос к трекеру перед запуском */
     queueOrderTtlMs: 5000,
     trackerSiteUrl: 'https://tfc-plans-fd2c.web.app/dev',
@@ -96,6 +100,8 @@ export function loadConfig(file = defaultConfigPath()) {
     'modelCheckDeadlineMs',
     'modelProbeConcurrency',
     'trackerPollMs',
+    'schedulePollMs',
+    'scheduleJobTimeoutMs',
     'queueOrderTtlMs',
     'snapshotPollMs',
     'snapshotHeartbeatMs',

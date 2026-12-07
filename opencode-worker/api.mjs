@@ -1,9 +1,13 @@
 import http from 'node:http';
+import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { parseTaskText } from './store.mjs';
-// update() здесь больше не вызывается: само обновление выполняет внешний процесс,
-// иначе systemctl restart той же службы обрывал бы HTTP-ответ.
-import { createUpdateJob, readUpdateJob } from './update.mjs';
+// update() здесь больше не вызывается напрямую из HTTP-маршрута: само обновление
+// выполняет внешний процесс (или сам воркер через self-update), иначе systemctl
+// restart той же службы обрывал бы HTTP-ответ.
+import { createUpdateJob, readUpdateJob, selfUpdate } from './update.mjs';
+import { checkCommand } from './protected-paths.mjs';
+import { run } from './process.mjs';
 
 function authorised(header, token) {
   const actual = Buffer.from(header ?? '');
@@ -24,7 +28,7 @@ async function body(req) {
     throw new Error('Неверный JSON');
   }
 }
-export function createApi(worker) {
+export function createApi(worker, scheduler = null) {
   const { config, store } = worker;
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -70,6 +74,16 @@ export function createApi(worker) {
           const attempt = url.searchParams.get('attempt');
           return reply(200, await worker.diff(parts[1], attempt === null ? null : Number(attempt)));
         }
+        if (url.pathname === '/schedule') {
+          if (!scheduler) return reply(503, { error: 'Планировщик не настроен' });
+          return reply(200, scheduler.list());
+        }
+        if (parts[0] === 'schedule' && parts.length === 2) {
+          if (!scheduler) return reply(503, { error: 'Планировщик не настроен' });
+          const job = scheduler.get(parts[1]);
+          if (!job) return reply(404, { error: 'Задание не найдено' });
+          return reply(200, job);
+        }
         if (parts[0] === 'admin' && parts[1] === 'update' && parts.length === 3) {
           // Job-запись читается с диска: результат туда пишет внешний процесс после рестарта службы.
           const job = await readUpdateJob({ jobId: parts[2], controlDir: config.stateDir });
@@ -78,6 +92,64 @@ export function createApi(worker) {
         }
       }
       if (req.method === 'POST') {
+        if (url.pathname === '/run') {
+          const data = await body(req);
+          const args = data?.args ?? [];
+          if (typeof data?.command !== 'string' || !data.command.trim())
+            throw Object.assign(new Error('Нужна команда'), { statusCode: 400 });
+          if (!Array.isArray(args) || args.some((a) => typeof a !== 'string') || args.length > 200)
+            throw Object.assign(new Error('args должен быть массивом строк (не более 200)'), { statusCode: 400 });
+          const timeoutSec = data.timeout ?? 120;
+          if (!Number.isFinite(timeoutSec) || timeoutSec < 1 || timeoutSec > 3600)
+            throw Object.assign(new Error('timeout: от 1 до 3600 секунд'), { statusCode: 400 });
+          const cwd = data.cwd;
+          if (cwd !== undefined && (typeof cwd !== 'string' || !path.isAbsolute(cwd)))
+            throw Object.assign(new Error('cwd должен быть абсолютным путём'), { statusCode: 400 });
+          const verdict = checkCommand({ command: data.command, args, cwd });
+          if (!verdict.ok) throw Object.assign(new Error(`Команда отклонена: ${verdict.error}`), { statusCode: 403 });
+          // Долгие команды не должны упираться в серверный таймаут сокета.
+          req.socket.setTimeout((timeoutSec + 30) * 1000);
+          try {
+            const result = await run(data.command, args, {
+              timeout: timeoutSec * 1000,
+              cwd,
+              allowFailure: true,
+            });
+            return reply(200, {
+              code: result.code,
+              signal: result.signal ?? null,
+              timedOut: result.timedOut === true,
+              stdout: result.stdout,
+              stderr: result.stderr,
+            });
+          } catch (e) {
+            return reply(400, { error: `Не удалось выполнить: ${e.message}` });
+          }
+        }
+        if (url.pathname === '/schedule') {
+          if (!scheduler) return reply(503, { error: 'Планировщик не настроен' });
+          const data = await body(req);
+          const args = data?.args ?? [];
+          if (typeof data?.command !== 'string' || !data.command.trim())
+            throw Object.assign(new Error('Нужна команда'), { statusCode: 400 });
+          if (!Array.isArray(args) || args.some((a) => typeof a !== 'string') || args.length > 200)
+            throw Object.assign(new Error('args должен быть массивом строк (не более 200)'), { statusCode: 400 });
+          // at: ISO-строка или мс epoch; everyMs: интервал повторения в миллисекундах (мин. 60 с)
+          try {
+            const job = scheduler.add({
+              command: data.command,
+              args,
+              cwd: data.cwd,
+              at: data.at,
+              everyMs: data.everyMs ?? null,
+              timeoutMs: data.timeoutMs,
+            });
+            return reply(201, job);
+          } catch (e) {
+            const status = /отклонена/.test(e.message) ? 403 : 400;
+            return reply(status, { error: e.message });
+          }
+        }
         if (url.pathname === '/tasks') {
           const data = await body(req);
           if (!Object.hasOwn(config.projects, data.project ?? '')) throw new Error('Неизвестный project');
@@ -120,6 +192,49 @@ export function createApi(worker) {
           // выполняет внешний процесс, HTTP-ответ не ждёт его завершения.
           const job = await createUpdateJob({ revision: data.revision, timeout, controlDir: config.stateDir });
           return reply(202, { jobId: job.jobId, status: 'accepted', revision: job.revision, timeout: job.timeout });
+        }
+        if (url.pathname === '/admin/self-update') {
+          const data = await body(req);
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw Object.assign(new Error('Тело запроса должно быть JSON-объектом'), { statusCode: 400 });
+          }
+          if (typeof data.revision !== 'string' || !/^[0-9a-f]{40}$/i.test(data.revision)) {
+            throw Object.assign(new Error('revision должен быть полным 40-значным SHA коммита (0-9a-f)'), {
+              statusCode: 400,
+            });
+          }
+          const timeout = data.timeout ?? 60;
+          if (!Number.isInteger(timeout) || timeout <= 0) {
+            throw Object.assign(new Error('timeout должен быть целым положительным числом секунд'), {
+              statusCode: 400,
+            });
+          }
+          // Самостоятельное обновление: воркер вызывает update.sh сам,
+          // дожидается готовности API и возвращает результат.
+          const result = await selfUpdate({ revision: data.revision, timeout });
+          if (!result.ok) return reply(500, { error: result.error, revision: result.revision });
+          return reply(200, {
+            ok: true,
+            revision: result.revision,
+            revisionVerified: result.revisionVerified,
+            apiReady: result.apiReady,
+            modelUnchanged: result.modelUnchanged,
+            durationMs: result.durationMs,
+          });
+        }
+        if (parts[0] === 'schedule' && parts.length === 3 && parts[2] === 'cancel') {
+          if (!scheduler) return reply(503, { error: 'Планировщик не настроен' });
+          const job = scheduler.cancel(parts[1]);
+          if (!job) return reply(404, { error: 'Задание не найдено' });
+          return reply(200, job);
+        }
+        if (parts[0] === 'tasks' && parts.length === 2 && parts[1] === 'next') {
+          const data = await body(req);
+          const currentDevId = data?.currentDevId;
+          if (!currentDevId) throw new Error('Нужен currentDevId тела запроса');
+          const next = await worker.queueNext(currentDevId);
+          if (!next) return reply(200, { queued: false, message: 'Следующая задача не найдена или уже в очереди' });
+          return reply(200, { queued: true, ...next });
         }
         if (parts[0] === 'tasks' && parts.length === 3) {
           if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));

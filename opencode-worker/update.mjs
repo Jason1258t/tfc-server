@@ -231,6 +231,16 @@ function failureText(result) {
  * модели с ключом провайдера.
  */
 export async function update(options = {}) {
+  return selfUpdate(options);
+}
+
+/**
+ * Самостоятельное обновление worker: запускает установку обновления тем же
+ * update.sh, что и внешний координатор. Вызывается из CLI `ocw admin self-update`
+ * и HTTP `POST /admin/self-update`. Требует root/sudo для замены каталога кода;
+ * без sudo возвращает понятную ошибку, которую может исправить владелец.
+ */
+export async function selfUpdate(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Нужны параметры обновления');
   }

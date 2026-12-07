@@ -17,6 +17,9 @@ Ollama, Docker, AutoLab и разделы дисков не меняет. Тре
 `bash /opt/opencode-worker/setup-tools.sh --check`.
 Набор включает Git/SSH, curl/wget и CA, ZIP/tar/gzip/bzip2/xz/zstd/7z, ripgrep/jq, patch/diff/file/rsync,
 timeout/flock, GCC/G++/make/pkg-config, Python с venv/pip и ShellCheck; точный список — в `setup-tools.sh`.
+Дополнительные пакеты задаются в `tools.json` рядом со скриптом (или в файле из `OCW_TOOLS_CONFIG`):
+`{"packages": ["htop", {"package": "fd-find", "command": "fdfind"}]}` — устанавливаются тем же скриптом,
+пропускаются, если команда уже есть в PATH; `--check` только отчитывается. Пример — `tools.example.json`.
 Node 24+, JDK и закреплённые npm CLI настраиваются отдельно.
 
 Недостающую утилиту агент сначала ищет в PATH и зависимостях проекта, затем может установить из официального
@@ -263,7 +266,13 @@ ocw model
 ocw model --check
 ocw pause
 ocw resume
+ocw run [--timeout 120] [--cwd КАТ] [--] <команда> [аргументы…]
+ocw schedule [--at ДАТА | --every ИНТЕРВАЛ] [--timeout 60] [--cwd КАТ] [--] <команда> [аргументы…]
+ocw schedule list | show ID | cancel ID
 ocw admin update --revision <SHA> [--timeout 60] [--json]
+ocw admin self-update --revision <SHA> [--timeout 60] [--json]
+ocw add-next [--current ID]
+ocw check
 ```
 
 `--file -` читает stdin, `--json` выдаёт JSON, `--config` задаёт клиентский файл, `--url` меняет адрес.
@@ -278,11 +287,38 @@ ocw admin update --revision <SHA> [--timeout 60] [--json]
 заходить не нужно. `retry --force` нужен, если зафиксирован повтор шага без прогресса: повторять неизвестные
 побочные эффекты без явного решения нельзя.
 
+`ocw run` выполняет команду от имени воркера (через API, не от имени вызывающего): вывод возвращается в stdout/stderr,
+код выхода пробрасывается. `ocw schedule` создаёт разовое (`--at 2026-12-08T10:00`, `+30m` или мс epoch) или
+повторяющееся (`--every 15m`; минимум 1 минута) задание; задания хранятся в `schedule.json` в каталоге состояния
+и запускаются циклом самого воркера (по умолчанию раз в `schedulePollMs`, 15 с), переживают перезапуск службы.
+`schedule` без `--at`/`--every` ставит задание «как можно скорее». Вывод последнего запуска хранится в записи задания.
+
+## Защищённые пути
+
+`protected-paths.json` (рядом с кодом) перечисляет пути, в которых запрещены деструктивные действия:
+удаление и перезапись файлов, изменение владельца/прав, изменение unit-файлов systemd, закрытие портов.
+Сюда входят SDK и данные стенда (`/opt/minecraft-stand`, `/var/lib/minecraft-stand`), системные
+(`/etc/systemd/system`, `/usr/lib/systemd/system`, `/etc/systemd/user`) и пользовательские unit-файлы,
+основной clone репозитория (`/var/lib/ocworker/projects/tfc-plans`, кроме `.claude/worktrees/` — там рабочие
+копии задач), домашняя директория пользователя master, установленный воркер (`/opt/opencode-worker`) и
+скрипты установки/обновления (`server/opencode-worker/install.sh`, `update.sh`, `self-update.sh`;
+относительные пути считаются от корня checkout, где лежит код).
+
+Проверяет обе команды (`ocw run` и задания `ocw schedule`, при создании и при запуске) модуль `protected-paths.mjs`:
+прямое удаление/перезапись в защищённом пути (rm/mv/dd/tee/chmod/…), перенаправления в него, `sed -i`,
+`git reset --hard`/`clean -f` там же, изменение системных служб через `systemctl` без `--user`,
+сетевые правила хоста (nft/iptables/ufw/…) и повышение привилегий (`sudo`/`doas`) — отклоняются с понятной
+ошибкой. `systemctl --user` (свой user-менеджер воркера, включая `restart ocw`) разрешён.
+Это страховка от ошибки агента, а не граница безопасности: абсолютной защиты она не даёт.
+
 HTTP: `POST /tasks {project,text}`, `GET /tasks?status=pending,blocked,running`, `GET /tasks/:id`,
 `GET /tasks/:id/logs?attempt=1&offset=0&limit=262144&filter=&stream=output`,
 `GET /tasks/:id/diagnose`, `GET /tasks/:id/diff?attempt=`, `POST /tasks/:id/export`, `POST /tasks/:id/restore`,
 `POST /tasks/:id/cancel`, `POST /tasks/:id/retry {resume,force}`, `GET /status`, `GET /resources`,
 `GET /model`, `POST /model/check`, `POST /pause`, `POST /resume`, `POST /admin/update {revision, timeout?}`.
+`POST /run {command, args?, cwd?, timeout?}` — выполнить команду от имени воркера (проверка `protected-paths.json`,
+иначе 403); `POST /schedule {command, args?, cwd?, at?, everyMs?, timeoutMs?}` — создать задание (201),
+`GET /schedule`, `GET /schedule/:id`, `POST /schedule/:id/cancel`.
 Прогресс выполняющейся попытки runner пишет в `progress.json` каталога попытки: sessionId, шаги, токены
 из `step-finish` (вход/выход/кэш), счётчик и последние вызовы инструментов, последний текст. Рядом — `session.jsonl`,
 транскрипт v2 со стабильными id блоков: поток текста и опубликованных рассуждений, вход/вывод/ошибки инструментов,
@@ -445,6 +481,49 @@ SQLite lock запрещает второй daemon с той же БД даже 
 сбой продолжается той же сессией, прочие сбои требуют ручного retry. Ввод ключа не нужен для постановки задач: до настройки
 провайдера задачи blocked. Повтор одного и того же проваленного шага без прогресса автоматический повтор
 отменяет, а ручной требует `--force`.
+
+## Самостоятельное обновление воркера
+
+Воркер может обновить себя сам, без внешнего координатора:
+
+- `ocw admin self-update --revision <SHA> [--timeout 60]` — вызывает `update.sh` от имени владельца,
+  дожидается готовности API, проверяет ревизию и неизменность модели/ключа.
+- `POST /admin/self-update {revision, timeout?}` — тот же путь через HTTP API.
+- `server/opencode-worker/self-update.sh` — полный скрипт, применяющий все обновления последовательно:
+  1. базовые утилиты (`setup-tools.sh --install`, включая дополнительные из `tools.json`);
+  2. проверка защищённых путей (`protected-paths.json`);
+  3. обновление кода службы (`update.sh --revision <SHA>`: бэкап, замена каталога кода, рестарт API, проверка версии).
+     Скрипт идемпотентен: повторный запуск с той же ревизией не ломает состояние. `--dry-run` только проверяет,
+     без изменений. Требует sudo для замены каталога кода.
+
+HTTP `POST /admin/update` остаётся для внешнего координатора (регистрирует job, само обновление выполняет
+внешний процесс). Самообновление через `self-update` выполняется воркером самостоятельно и не требует
+внешнего координатора.
+
+## Авто-постановка следующей задачи
+
+После успешного завершения задачи воркер может поставить в очередь следующую из списка (например, пакет
+задач под EE Extras), чтобы не прокидывать 30 задач вручную:
+
+- `ocw add-next [--current ID]` — поставить следующую задачу после указанной (или текущей running).
+- `POST /tasks/next {currentDevId}` — тот же путь через HTTP API.
+- Воркер вызывает это автоматически после каждого успешного завершения задачи (в `reconcile`),
+  если трекер настроен. Задача, которая уже в очереди или выполняется, не ставится повторно.
+
+## Тестовый изолированный воркер (контейнер)
+
+Для проверки нового функционала без риска для рабочей службы есть изолированный тестовый воркер в Docker:
+
+- `server/opencode-worker/Dockerfile.test` — образ на Ubuntu 24.04 с Node 24, OpenCode CLI 2.1.4 и кодом воркера.
+- `server/opencode-worker/run-test-worker.sh` — скрипт управления: `build` (собрать образ), `start` (запустить
+  контейнер на порту 8791 с `--network none`, отдельным сокетом и каталогом состояния), `stop`, `status`, `shell`.
+- Контейнер изолирован: отдельный порт, `--network none`, ограничения памяти/CPU/PID, не пересекается с очередью
+  master и рабочей службой `ocw`.
+
+Docker требует доступа к `/var/run/docker.sock` (группа docker или sudo). Если недоступен — скрипт только
+подготовит артефакты и укажет, что требуется админ-установка. Живая приёмка через Docker недоступна от
+пользователя `ocworker` на test1a (нет прав на Docker socket); артефакты сохранены, блокировка зафиксирована
+в dev-задаче #603.
 
 ## Ресурсы и обслуживание
 
