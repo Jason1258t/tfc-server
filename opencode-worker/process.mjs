@@ -67,3 +67,19 @@ export function run(command, args, options = {}) {
   });
 }
 export const git = (repo, ...args) => run('git', ['-C', repo, ...args], { timeout: 120000 });
+
+/**
+ * Версия установленной команды: запуск с `--version` и разбор версии из вывода.
+ * Вывод Open Code CLI — просто число (например, `2.1.4`), поэтому берём первый
+ * найденный семвер. Команда не найдена или версия не распознана — version: null.
+ */
+export async function commandVersion(command, { args = ['--version'], cwd, env, timeout = 20000 } = {}) {
+  try {
+    const result = await run(command, args, { timeout, cwd, env, allowFailure: true });
+    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.trim();
+    const match = output.match(/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/);
+    return { version: match ? match[0] : null, output, code: result.code ?? null };
+  } catch (e) {
+    return { version: null, output: '', code: null, error: e.message };
+  }
+}

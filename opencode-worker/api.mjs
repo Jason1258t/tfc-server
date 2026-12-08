@@ -2,8 +2,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { parseTaskText } from './store.mjs';
-// Установку выполняет отдельная root-служба; API только передаёт узкий запрос и читает результат.
+// update() здесь больше не вызывается напрямую из HTTP-маршрута: само обновление
+// выполняет внешний процесс (или сам воркер через self-update), иначе systemctl
+// restart той же службы обрывал бы HTTP-ответ.
+import { createUpdateJob, readUpdateJob, selfUpdate } from './update.mjs';
+// Установку Open Code CLI выполняет отдельная root-служба; API только передаёт узкий запрос и читает результат.
 import { updaterRequest, validateUpdateRequest } from './updater-client.mjs';
+import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
 import { checkCommand } from './protected-paths.mjs';
 import { run } from './process.mjs';
 
@@ -28,6 +33,8 @@ async function body(req) {
 }
 export function createApi(worker, scheduler = null) {
   const { config, store } = worker;
+  // Планировщик нужен и worker'у: в нём ставятся задания обновления Open Code CLI.
+  worker.attachScheduler(scheduler);
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -85,6 +92,13 @@ export function createApi(worker, scheduler = null) {
         if (parts[0] === 'admin' && parts[1] === 'update' && parts.length === 3) {
           const job = await updaterRequest(`/jobs/${parts[2]}`, { socketPath: config.updaterSocket });
           return reply(200, job);
+        }
+        if (url.pathname === '/admin/opencode-update') {
+          // Состояние проверки версии CLI и задания обновления в очереди владельца.
+          return reply(200, {
+            ...worker.opencodeUpdateState(),
+            updates: scheduler ? scheduler.opencodeUpdates() : [],
+          });
         }
       }
       if (req.method === 'POST') {
@@ -172,6 +186,60 @@ export function createApi(worker, scheduler = null) {
           const data = validateUpdateRequest(await body(req));
           const job = await updaterRequest('/jobs', { socketPath: config.updaterSocket, method: 'POST', body: data });
           return reply(202, job);
+        }
+        if (url.pathname === '/admin/opencode-update') {
+          const data = await body(req);
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw Object.assign(new Error('Тело запроса должно быть JSON-объектом'), { statusCode: 400 });
+          }
+          if (
+            data.version !== undefined &&
+            data.version !== null &&
+            (typeof data.version !== 'string' || !data.version.trim())
+          ) {
+            throw Object.assign(new Error('version: непустая строка (например, 2.1.4) или тег latest'), {
+              statusCode: 400,
+            });
+          }
+          if (data.force !== undefined && typeof data.force !== 'boolean') {
+            throw Object.assign(new Error('force должен быть boolean'), { statusCode: 400 });
+          }
+          // Задание только ставится в очередь: npm install требует root, выполняет владелец установки.
+          const result = await worker.requestOpencodeUpdate({
+            version: data.version ? data.version.trim() : null,
+            force: data.force === true,
+          });
+          return reply(result.status === 'current' ? 200 : 202, result);
+        }
+        if (parts[0] === 'admin' && parts[1] === 'opencode-update' && parts.length === 4 && parts[3] === 'applied') {
+          const jobId = parts[2];
+          // Validate jobId: hex 32 characters
+          if (!/^[0-9a-fA-F]{32}$/.test(jobId)) {
+            return reply(400, { error: 'jobId должен быть хешем из 32-х шестнадцатеричных символов' });
+          }
+          const data = await body(req);
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw Object.assign(new Error('Тело запроса должно быть JSON-объектом'), { statusCode: 400 });
+          }
+          const version = data.version ?? null;
+          // Проверяем задание ДО применения: уже примененное — 409.
+          const existing = scheduler ? scheduler.get(jobId) : null;
+          if (!existing || existing.kind !== OPENCODE_UPDATE_KIND) return reply(404, { error: 'Задание не найдено' });
+          if (existing.status === OPENCODE_UPDATE_STATUSES.applied) return reply(409, { error: 'Уже применено' });
+          // Mark as applied in scheduler
+          const job = scheduler.markOpencodeUpdateApplied(jobId, { version });
+          if (!job) return reply(404, { error: 'Задание не найдено' });
+          // Send note to dev task #611 if tracker is configured
+          if (worker.tracker) {
+            const steps = (job.analysis?.steps ?? []).join(' || ');
+            const noteText = `Отчёт об обновлении Open Code CLI: версия ${version ?? 'обновлена'} применена владельцем. Требуется анализ агента: не требуются ли доработки OCW или инфраструктуры после обновления. Шаги: ${steps}`;
+            try {
+              await worker.noteOpencodeUpdate(noteText);
+            } catch (e) {
+              console.error('Failed to send note to tracker:', e);
+            }
+          }
+          return reply(200, { status: 'applied', jobId, version });
         }
         if (parts[0] === 'schedule' && parts.length === 3 && parts[2] === 'cancel') {
           if (!scheduler) return reply(503, { error: 'Планировщик не настроен' });

@@ -4,6 +4,7 @@
  * и размер ждущих записей режет сам воркер, сервер всё равно не доверяет размерам и форме. Публикация —
  * только ключом роли admin/worker (isWorkerKey); читают как обычные /dev-данные.
  */
+import http from 'node:http';
 import { HttpError } from './util.mjs';
 
 const SCHEMA = `create table if not exists worker_snapshot (
@@ -16,6 +17,61 @@ const SCHEMA = `create table if not exists worker_snapshot (
 const bad = (msg) => new HttpError(400, msg);
 /** Воркер приходит на сервер сборки ключом: снимок и канал — роли admin и worker (вход сайта и игрок — нет) */
 export const isWorkerKey = (who) => who.via === 'key' && (who.role === 'admin' || who.role === 'worker');
+
+/**
+ * Ручная постановка задания обновления Open Code CLI (dev #611): прокси к loopback API воркера
+ * (POST /admin/opencode-update). Тело — {version?, force?}: версия (или пусто — целевая из конфигурации
+ * воркера) и «поставить даже при выключенном автообновлении». Ответ воркера — JSON: статус, jobId,
+ * команда владельца установки (npm install требует root). Токен — WORKER_CONTROL_TOKEN в окружении
+ * сервера сборки; не задан — 503.
+ */
+export function workerOpencodeUpdate(body = {}) {
+  const token = process.env.WORKER_CONTROL_TOKEN;
+  if (!token)
+    throw new HttpError(503, 'WORKER_CONTROL_TOKEN не задан на сервере сборки — обновление Open Code CLI недоступно');
+  const payload = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  if (payload.version != null && typeof payload.version !== 'string')
+    throw new HttpError(400, 'version — непустая строка (например, 2.1.4) или тег latest');
+  if (payload.force != null && typeof payload.force !== 'boolean') throw new HttpError(400, 'force — true или false');
+  const data = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: 8790,
+        path: '/admin/opencode-update',
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(data),
+        },
+        timeout: 10_000,
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          raw += chunk;
+          if (raw.length > 1_000_000) req.destroy(new Error('ответ воркера слишком большой'));
+        });
+        res.on('end', () => {
+          let out = null;
+          try {
+            out = raw ? JSON.parse(raw) : null;
+          } catch {
+            out = null;
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300) return resolve(out ?? {});
+          reject(new HttpError(502, `Воркер ответил ${res.statusCode}${out?.error ? `: ${out.error}` : ''}`));
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('таймаут ожидания воркера')));
+    req.on('error', (e) => reject(new HttpError(502, `Воркер недостижим: ${e.message}`)));
+    req.end(data);
+  });
+}
 const MAX_STRING = 2000;
 const MAX_ARRAY = 100;
 const MAX_TOTAL = 256 * 1024;

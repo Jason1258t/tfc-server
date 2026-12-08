@@ -13,6 +13,14 @@ const MAX_JOBS = 200;
 const MAX_OUTPUT = 8000;
 const truncate = (s, n) => (typeof s === 'string' && s.length > n ? `…${s.slice(-n)}` : (s ?? ''));
 
+/** Вид задания обновления Open Code CLI: его выполняет владелец установки, не worker. */
+export const OPENCODE_UPDATE_KIND = 'opencode-update';
+/** Статусы задания обновления: ждёт владельца → версия установлена (ждёт анализа). */
+export const OPENCODE_UPDATE_STATUSES = { queued: 'queued-owner', applied: 'applied' };
+/** Цель обновления: конкретная версия (semver) или тег npm `latest`. */
+const LATEST_VERSION = 'latest';
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+
 export class Scheduler {
   constructor(config) {
     this.config = config;
@@ -43,7 +51,13 @@ export class Scheduler {
   }
 
   save() {
-    const finished = this.jobs.filter((j) => j.status === 'done' || j.status === 'failed' || j.status === 'cancelled');
+    const finished = this.jobs.filter(
+      (j) =>
+        j.status === 'done' ||
+        j.status === 'failed' ||
+        j.status === 'cancelled' ||
+        j.status === OPENCODE_UPDATE_STATUSES.applied,
+    );
     if (finished.length > MAX_JOBS) {
       const drop = new Set(finished.slice(0, finished.length - MAX_JOBS).map((j) => j.id));
       this.jobs = this.jobs.filter((j) => !drop.has(j.id));
@@ -115,8 +129,96 @@ export class Scheduler {
     const job = this.get(id);
     if (!job) return null;
     if (job.status === 'running') throw new Error('Задание уже выполняется; остановить его нельзя');
-    if (job.status !== 'scheduled') return job; // идемпотентно
+    // Задание обновления Open Code CLI ждёт владельца установки — его тоже можно отменить.
+    if (!['scheduled', OPENCODE_UPDATE_STATUSES.queued].includes(job.status)) return job; // идемпотентно
     job.status = 'cancelled';
+    job.lastError = null;
+    job.updatedAt = Date.now();
+    this.save();
+    return job;
+  }
+
+  /** Префикс установки Open Code CLI (каталог `npm --prefix`): из пути к бинарнику или запасной. */
+  toolsPrefix() {
+    const binary = this.config.opencode ?? '';
+    const dir = path.dirname(binary);
+    return path.basename(dir) === 'bin' ? path.dirname(dir) : '/opt/ocw-tools';
+  }
+
+  /**
+   * Задание обновления Open Code CLI. Его выполняет владелец установки: worker от имени ocworker
+   * не может поставить пакет в /opt/ocw-tools (нужен root), поэтому он только ставит задание в очередь.
+   */
+  addOpencodeUpdate({ targetVersion, installedVersion = null, reason = 'manual', requestedBy = 'api' } = {}) {
+    const target = String(targetVersion ?? '').trim();
+    if (!target) throw new Error('Нужна целевая версия Open Code CLI');
+    if (target !== LATEST_VERSION && !VERSION_PATTERN.test(target))
+      throw new Error('Целевая версия Open Code CLI: semver (например, 2.1.4) или тег latest');
+    const prefix = this.toolsPrefix();
+    const now = Date.now();
+    const job = {
+      id: `sch-${crypto.randomBytes(6).toString('hex')}`,
+      kind: OPENCODE_UPDATE_KIND,
+      status: OPENCODE_UPDATE_STATUSES.queued,
+      command: 'npm',
+      args: ['install', '--prefix', prefix, '--global', `@opencode/cli@${target}`],
+      cwd: this.config.stateDir,
+      createdAt: now,
+      updatedAt: now,
+      runAt: now,
+      everyMs: null,
+      timeoutMs: this.config.scheduleJobTimeoutMs ?? 1800000,
+      runs: 0,
+      lastRunAt: null,
+      lastResult: null,
+      lastError: null,
+      targetVersion: target,
+      installedVersion,
+      reason,
+      requestedBy,
+      // Требуется root: выполняет владелец установки, не worker.
+      requiresRoot: true,
+      ownerCommand: `npm install --prefix ${prefix} --global @opencode/cli@${target}`,
+      analysis: {
+        devTaskId: 611,
+        required: true,
+        steps: [
+          'Проверить совместимость обновлённого Open Code CLI с кодом OCW (runner, model, session, журналы).',
+          'Проверить, не требует ли правки закрепление версии CLI в install.sh/setup-tools.sh.',
+          'Проверить инфраструктуру: unit ocw, пути /opt/ocw-tools, права и таймеры.',
+          'Записать итог анализа в dev-задачу #611 через трекер.',
+        ],
+      },
+    };
+    this.jobs.push(job);
+    this.save();
+    return job;
+  }
+
+  /** Все задания обновления Open Code CLI (по статусу — если задан). */
+  opencodeUpdates(status = null) {
+    return this.jobs.filter((j) => j.kind === OPENCODE_UPDATE_KIND && (!status || j.status === status));
+  }
+
+  /** Ждущее задание обновления для целевой версии — чтобы не ставить одно и то же дважды. */
+  findOpencodeUpdate(targetVersion) {
+    return (
+      this.jobs.find(
+        (j) =>
+          j.kind === OPENCODE_UPDATE_KIND &&
+          j.status === OPENCODE_UPDATE_STATUSES.queued &&
+          j.targetVersion === targetVersion,
+      ) ?? null
+    );
+  }
+
+  /** Версия установлена — задание закрывается, дальше идёт анализ совместимости. */
+  markOpencodeUpdateApplied(id, { version = null } = {}) {
+    const job = this.get(id);
+    if (!job || job.kind !== OPENCODE_UPDATE_KIND) return null;
+    job.status = OPENCODE_UPDATE_STATUSES.applied;
+    job.updatedAt = Date.now();
+    job.lastResult = { at: job.updatedAt, version, note: 'версия установлена; требуется анализ совместимости' };
     job.lastError = null;
     this.save();
     return job;
@@ -135,6 +237,14 @@ export class Scheduler {
   }
 
   async runJob(job) {
+    // Задание обновления Open Code CLI выполняет владелец установки: worker от имени ocworker
+    // не может поставить пакет в /opt/ocw-tools (нужен root). Самостоятельно оно не выполняется.
+    if (job.kind === OPENCODE_UPDATE_KIND) {
+      job.lastError = 'Задание выполняет владелец установки (нужен root): npm install воркер не запускает';
+      job.updatedAt = Date.now();
+      this.save();
+      return job;
+    }
     // Повторная проверка на момент запуска: файл заданий мог измениться с момента создания.
     const verdict = checkCommand({ command: job.command, args: job.args, cwd: job.cwd });
     job.status = 'running';
