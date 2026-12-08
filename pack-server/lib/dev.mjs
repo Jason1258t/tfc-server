@@ -78,7 +78,9 @@ create index if not exists docs_task on docs(task_id);
 `;
 
 /**
- * Управление воркером (пауза/возобновление): прокси к его loopback API на 127.0.0.1:8790.
+ * Управление воркером (пауза/возобновление): прокси к его API управления. Адрес и порт воркера —
+ * WORKER_CONTROL_HOST и WORKER_CONTROL_PORT в окружении сервера сборки; по умолчанию 127.0.0.1:8790
+ * (воркер на той же машине).
  * Токен — WORKER_CONTROL_TOKEN в окружении сервера сборки; не задан — 503. Воркер отвечает JSON
  * (worker.status()), его тело и возвращаем как есть.
  */
@@ -86,11 +88,13 @@ function workerControl(action) {
   const token = process.env.WORKER_CONTROL_TOKEN;
   if (!token)
     throw new HttpError(503, 'WORKER_CONTROL_TOKEN не задан на сервере сборки — управление воркером недоступно');
+  const host = process.env.WORKER_CONTROL_HOST || '127.0.0.1';
+  const port = Number(process.env.WORKER_CONTROL_PORT || 8790);
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: '127.0.0.1',
-        port: 8790,
+        host,
+        port,
         path: `/${action}`,
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Length': 0 },

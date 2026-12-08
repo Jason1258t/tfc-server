@@ -20,8 +20,10 @@ const bad = (msg) => new HttpError(400, msg);
 export const isWorkerKey = (who) => who.via === 'key' && (who.role === 'admin' || who.role === 'worker');
 
 /**
- * Ручная постановка задания обновления Open Code CLI (dev #611): прокси к loopback API воркера
- * (POST /admin/opencode-update). Тело — {version?, force?}: версия (или пусто — целевая из конфигурации
+ * Ручная постановка задания обновления Open Code CLI (dev #611): прокси к API управления воркером
+ * (POST /admin/opencode-update). Адрес и порт воркера — WORKER_CONTROL_HOST и WORKER_CONTROL_PORT в
+ * окружении сервера сборки; по умолчанию 127.0.0.1:8790 (воркер на той же машине).
+ * Тело — {version?, force?}: версия (или пусто — целевая из конфигурации
  * воркера) и «поставить даже при выключенном автообновлении». Ответ воркера — JSON: статус, jobId,
  * команда владельца установки (npm install требует root). Токен — WORKER_CONTROL_TOKEN в окружении
  * сервера сборки; не задан — 503.
@@ -30,6 +32,8 @@ export function workerOpencodeUpdate(body = {}) {
   const token = process.env.WORKER_CONTROL_TOKEN;
   if (!token)
     throw new HttpError(503, 'WORKER_CONTROL_TOKEN не задан на сервере сборки — обновление Open Code CLI недоступно');
+  const host = process.env.WORKER_CONTROL_HOST || '127.0.0.1';
+  const port = Number(process.env.WORKER_CONTROL_PORT || 8790);
   const payload = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   if (payload.version != null && typeof payload.version !== 'string')
     throw new HttpError(400, 'version — непустая строка (например, 2.1.4) или тег latest');
@@ -38,8 +42,8 @@ export function workerOpencodeUpdate(body = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: '127.0.0.1',
-        port: 8790,
+        host,
+        port,
         path: '/admin/opencode-update',
         method: 'POST',
         headers: {
