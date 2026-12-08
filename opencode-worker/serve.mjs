@@ -16,6 +16,9 @@ try {
 } catch {
   console.error(`Нет файла окружения ${config.environmentFile}: очередь без трекера`);
 }
+// Если токенов нет в файле окружения — возьмём из переменных окружения процесса (запуск вручную без worker.env).
+if (!env.TFC_PACK_URL) env.TFC_PACK_URL = process.env.TFC_PACK_URL;
+if (!env.TFC_PACK_TOKEN) env.TFC_PACK_TOKEN = process.env.TFC_PACK_TOKEN;
 applyProxyEnv(env);
 // Очередь задач живёт в dev-трекере; без worker.env (TFC_PACK_URL/TFC_PACK_TOKEN) — только локальная очередь
 let tracker = null;
