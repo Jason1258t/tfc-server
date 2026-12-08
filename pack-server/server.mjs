@@ -496,12 +496,14 @@ async function handle(req, res) {
     }
     const who = await authorizeDev(req);
     if (await devFileRoute(req, res, parts.slice(1).map(decodeURIComponent), who)) return;
+    const devPath = parts.slice(1).map(decodeURIComponent);
+    // Пауза/возобновление, техстатус и обновление CLI — не канал сессий, идут напрямую в dev.route.
+    const skipSession =
+      devPath[0] === 'worker' &&
+      devPath[1] &&
+      ['pause', 'resume', 'maintenance', 'opencode-update'].includes(devPath[1]);
     // Канал сессий воркера держит ответ открытым (SSE) — тело читает сам и только для своих POST
-    if (
-      await dev.sessions.route(req, res, parts.slice(1).map(decodeURIComponent), url.searchParams, who, () =>
-        readJsonBody(req),
-      )
-    )
+    if (!skipSession && (await dev.sessions.route(req, res, devPath, url.searchParams, who, () => readJsonBody(req))))
       return;
     const body =
       req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' ? await readJsonBody(req) : null;
