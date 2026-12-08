@@ -1,5 +1,5 @@
 import { ensureAdvisorAgents } from './advisor.mjs';
-import { selectTierModel } from './model-tiers.mjs';
+import { selectTierModel, subscriptionModels } from './model-tiers.mjs';
 import { assessTask, eligiblePairs, selectAssignment } from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -200,6 +200,13 @@ export class Worker {
       freellmapi: this.freellmapiQuotaState(),
       opencode: this.opencodeUpdateState(),
     };
+  }
+  /**
+   * Модели подписки для сайта (виджет «Модели воркера»): тиры из статической политики,
+   * доступность — по последней проверке тиров; выбранная модель тира включена всегда.
+   */
+  modelsSnapshot() {
+    return subscriptionModels({ delegation: this.model.delegation, current: this.config.model });
   }
   modelState() {
     return {
@@ -430,6 +437,7 @@ export class Worker {
       host: os.hostname(),
       model: this.config.model || null,
       modelReady: (await this.providerReady()) || false,
+      models: this.modelsSnapshot(),
       paused: this.store.paused() || Boolean(this.model.waiting),
       error: this.error,
       syncError: this.syncError,
