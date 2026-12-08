@@ -907,11 +907,6 @@ export class Worker {
     this.scheduler = scheduler ?? null;
     return this.scheduler;
   }
-  /** Отправить заметку в dev-задачу #611 через трекер (отчёт об обновлении Open Code CLI). */
-  async noteOpencodeUpdate(text) {
-    if (!this.tracker) throw new Error('Трекер не настроен');
-    await this.tracker.note(OPENCODE_UPDATE_DEV_TASK, text);
-  }
 
   /** Состояние проверки версии Open Code CLI — для /status и снимка воркера. */
   opencodeUpdateState() {
