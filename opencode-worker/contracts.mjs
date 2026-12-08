@@ -716,6 +716,73 @@ try {
     return `попытка ${attempt.number} повторится как ${attempt.number + 1} в лимите maxAttempts`;
   });
 
+  await step(
+    'Сбой сети',
+    'Сетевой сбой без сессии ждёт сеть, а при возврате сети — возвращает задачу в «Надо»',
+    async () => {
+      const tracker = makeFakeTracker();
+      tracker.seed(90, 'doing', 'OpenCode');
+      const nw = makeWorker(path.join(temp, 'net-noresume'), { repo, tracker });
+      const task = nw.worker.store.add('tfc-plans', 'Dev-задача #90 «Сеть без сессии» — dev_get id=90');
+      await nw.worker.launch(nw.worker.store.get(task.id));
+      const attempt = nw.worker.store.get(task.id).attempts.at(-1);
+      nw.executor.state[attempt.unit] = {
+        LoadState: 'loaded',
+        ActiveState: 'inactive',
+        SubState: 'dead',
+        Result: 'failed',
+      };
+      const failure = {
+        operation: 'model',
+        endpoint: '',
+        status: null,
+        cause: { code: 'ENETUNREACH', message: 'ENETUNREACH' },
+      };
+      fs.writeFileSync(
+        path.join(attempt.dir, 'result.json'),
+        JSON.stringify({
+          ok: false,
+          error: 'ENETUNREACH: Was there a typo in the url or port?',
+          retryable: false,
+          resumeable: false,
+          agentStarted: true,
+          toolUsed: true,
+          sessionId: null,
+          network: failure,
+          finishedAt: Date.now(),
+          result: '',
+        }),
+        { mode: 0o600 },
+      );
+      nw.worker.networkUp = async () => false;
+      await nw.worker.reconcile(nw.worker.store.get(task.id));
+      const waiting = nw.worker.store.get(task.id);
+      assert.equal(waiting.status, 'blocked', 'сетевой сбой без сессии ждёт сеть, а не падает в failed');
+      assert.equal(waiting.waitNetwork, true);
+      assert.equal(waiting.retryCount, 0, 'ожидание сети не расходует лимит попыток');
+      assert.match(waiting.error ?? '', /Ожидание сети/);
+      // Сеть вернулась — задача не может быть продолжена (нет сессии, нет ретрая), возвращаем в «Надо»
+      nw.worker.networkUp = async () => true;
+      nw.worker.store.update(task.id, { notBefore: 0 });
+      nw.worker.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+      nw.worker.providerReady = async () => true;
+      nw.worker.ensureModel = async () => ({ ok: true });
+      nw.worker.normalSince = Date.now() - 60000;
+      await nw.worker.tick();
+      const back = nw.worker.store.get(task.id);
+      assert.equal(back.status, 'pending', 'при возврате сети задача без продолжения возвращается в «Надо»');
+      assert.equal(back.waitNetwork, false);
+      assert.equal(back.trackerOutcome, 'release', 'итог ждёт доставки в трекер');
+      await nw.worker.flushTracker();
+      const patch = tracker.calls.find((c) => c[0] === 'patch-todo');
+      assert.ok(patch, 'должен быть вызов возврата в «Надо»');
+      assert.equal(tracker.tasks.get(90).status, 'todo', 'статус в трекере — «Надо»');
+      assert.equal(tracker.tasks.get(90).assignee, null, 'исполнитель снят');
+      nw.worker.store.close();
+      return 'сетевой сбой без сессии: ждал сеть, при возврате — в «Надо»';
+    },
+  );
+
   await step('Трекер', 'Дроп после ошибки возвращает свою задачу в «Надо», даже если агент начал работу', async () => {
     const tracker = makeFakeTracker();
     const dp = makeWorker(path.join(temp, 'drop'), { repo, tracker });

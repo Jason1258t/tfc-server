@@ -15,7 +15,7 @@ import { recoverAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
 import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
 import { detectLoop } from './loop.mjs';
-import { failureText, probeNetwork } from './net.mjs';
+import { failureText, probeNetwork, isNetworkFailure } from './net.mjs';
 import {
   applyProxyEnv,
   catalogId as nvidiaCatalogId,
@@ -1905,7 +1905,15 @@ export class Worker {
     const retry = !result.ok && !resume && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
     // Сеть недоступна: повтор не назначается сразу — задача ждёт возврата сети, счётчик попыток не растёт.
     // Сеть на стенде пропадает и возвращается: её надо дождаться, а не сжигать лимит попыток впустую.
-    const waitNetwork = !result.ok && !loop.detected && (resume || retry) && !(await this.networkUp());
+    // Сетевой сбой ждёт сеть даже когда продолжение сессии невозможно (нет сессии) и автоповтор не применим —
+    // иначе задача падает в failed вместо ожидания возврата сети. Но если попыток больше нет — окончательный сбой.
+    const networkError = !result.ok && result.network && isNetworkFailure(result.network);
+    const canAttemptMore = retries + 1 < this.config.maxAttempts;
+    const waitNetwork =
+      !result.ok &&
+      !loop.detected &&
+      (resume || retry || (networkError && canAttemptMore)) &&
+      !(await this.networkUp());
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
     // Ожидание сети: пауза растёт с числом погасших попыток (счётчик retryCount при ожидании заморожен)
     const waitDelay = retryDelay(this.config, Math.min(task.attempts.length, 10), 0);
@@ -2433,6 +2441,23 @@ export class Worker {
             this.store.update(next.id, { modelNotice: detail });
           }
         }
+        // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
+        // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
+        if (next.waitNetwork) {
+          const lastAttempt = next.attempts.at(-1);
+          const lastResult = lastAttempt ? (this.store.attemptResult(next.id, lastAttempt.number)?.result ?? {}) : {};
+          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canRetry = lastResult.retryable === true && next.retryCount < this.config.maxAttempts;
+          if (!canResume && !canRetry) {
+            const released = this.store.update(next.id, {
+              status: 'pending',
+              waitNetwork: false,
+              notBefore: 0,
+            });
+            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            return;
+          }
+        }
         await this.launch(next);
         return;
       }
@@ -2481,6 +2506,25 @@ export class Worker {
           if (next.task.status !== 'blocked' || next.task.error !== reason)
             this.store.update(next.task.id, { status: 'blocked', error: reason });
           continue;
+        }
+        // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
+        // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
+        if (next.task.waitNetwork) {
+          const lastAttempt = next.task.attempts.at(-1);
+          const lastResult = lastAttempt
+            ? (this.store.attemptResult(next.task.id, lastAttempt.number)?.result ?? {})
+            : {};
+          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canRetry = lastResult.retryable === true && next.task.retryCount < this.config.maxAttempts;
+          if (!canResume && !canRetry) {
+            const released = this.store.update(next.task.id, {
+              status: 'pending',
+              waitNetwork: false,
+              notBefore: 0,
+            });
+            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            continue;
+          }
         }
         await this.launch(next.task, provider.name, { reason: next.pair?.reason ?? null });
       }
