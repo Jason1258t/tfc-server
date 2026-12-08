@@ -2,10 +2,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { parseTaskText } from './store.mjs';
-// update() здесь больше не вызывается напрямую из HTTP-маршрута: само обновление
-// выполняет внешний процесс (или сам воркер через self-update), иначе systemctl
-// restart той же службы обрывал бы HTTP-ответ.
-import { createUpdateJob, readUpdateJob, selfUpdate } from './update.mjs';
+// Само обновление выполняет внешний процесс или привилегированная служба: вызов update()
+// из HTTP-маршрута обрывал бы ответ, потому что systemctl restart гасит саму службу API.
 // Установку Open Code CLI выполняет отдельная root-служба; API только передаёт узкий запрос и читает результат.
 import { updaterRequest, validateUpdateRequest } from './updater-client.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';

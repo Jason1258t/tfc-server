@@ -237,6 +237,13 @@ try {
   const repo = makeRepo(temp);
   const { worker, config, executor } = makeWorker(temp, { repo });
 
+  // api.mjs поднимает HTTP-службу: мёртвый импорт роняет её ещё до listen, а проверки этого не видели
+  await step('Модули', 'API воркера загружается и отдаёт createApi', async () => {
+    const api = await import('./api.mjs');
+    assert.equal(typeof api.createApi, 'function');
+    return 'api.mjs разобран';
+  });
+
   await step('Зависимости', 'Worktree загружает пакеты своей ветки и восстанавливает ссылки', async () => {
     const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/worktree-workspaces.mjs');
     const fixture = path.join(temp, 'workspace-fixture');
