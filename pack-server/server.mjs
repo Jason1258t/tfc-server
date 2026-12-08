@@ -53,7 +53,7 @@
  *     GET /dev/tasks?order=queue — порядок очереди воркера (queued_at), POST /dev/queue {ids} — пересортировать,
  *     PUT /dev/worker — снимок состояния воркера (публикует сам воркер ключом admin/worker),
  *     GET /dev/worker — снимок для сайта (null, воркер ещё не публиковал),
- *     POST /dev/worker/pause — поставить воркера на паузу (прокси к 127.0.0.1:8790, ключ WORKER_CONTROL_TOKEN; admin/worker-ключ),
+ *     POST /dev/worker/pause — поставить воркера на паузу (прокси к API воркера: WORKER_CONTROL_HOST:WORKER_CONTROL_PORT, по умолчанию 127.0.0.1:8790; ключ WORKER_CONTROL_TOKEN, admin/worker-ключ),
  *     POST /dev/worker/resume — снять с паузы (то же; ответ — worker.status() воркера),
  *     сообщения сессии воркера (lib/dev-session.mjs) — канал по запросу:
  *     GET /dev/worker/stream — SSE воркеру: кто смотрит задачу, запросы «отдай лог» (ключ admin/worker),
