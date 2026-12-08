@@ -67,6 +67,16 @@ export class TfcPlansTracker extends TrackerClient {
     return (await this.request('GET', 'tasks?status=queued&order=queue')).tasks;
   }
 
+  /** Создать dev-задачу в трекере: title, body, kind, area, status, priority, assignee, branch, note, by */
+  async create(devTask) {
+    return this.request('POST', 'tasks', devTask);
+  }
+
+  /** Завершить dev-задачу с отчётом: report обязателен, status done|dropped, takeover */
+  async finish(devId, report, { status = 'done', takeover = false, by } = {}) {
+    return this.request('POST', `tasks/${devId}/finish`, { report, status, takeover, by });
+  }
+
   async queue(devId, note) {
     return this.request('PATCH', `tasks/${devId}`, { status: 'queued', ...(note && { note }) });
   }

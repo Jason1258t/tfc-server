@@ -2079,6 +2079,38 @@ export class Worker {
     return { devId: nextDevId, queueId: created.id, title: next.title ?? null };
   }
   /**
+   * Создать задачу-продолжение после родительской, закрытой с оговоркой (действие должен выполнить хост
+   * или другой более уполномоченный исполнитель). Исходная задача считается выполненной; продолжение —
+   * без исполнителя, статус «Надо», высокий приоритет. Обязательно создаётся при закрытии с оговоркой,
+   * иначе работа считается недоделанной.
+   */
+  async createContinuation(parentDevId, followup) {
+    if (!this.tracker) throw new Error('Трекер не настроен');
+    const { task: parent } = await this.tracker.request('GET', `tasks/${parentDevId}`);
+    if (!parent) throw new Error(`Не удалось прочитать родительскую задачу #${parentDevId}`);
+    const title = `Продолжение #${parentDevId} «${parent.title || ''}»`;
+    const body =
+      (followup || 'Требуется действие хоста или другого более уполномоченного исполнителя.') +
+      `\n\nИсходная задача #${parentDevId} считается выполненной. Продолжение создано по инструкции #650 «Воркер: инструкции».`;
+    const created = await this.tracker.create({
+      title,
+      body,
+      kind: parent.kind ?? 'feature',
+      area: parent.area ?? null,
+      status: 'todo',
+      priority: 3,
+      assignee: null,
+      branch: null,
+      note: `Продолжение задачи #${parentDevId} — исполнитель пустой, статус «Надо», приоритет высокий`,
+      by: this.config.agentName,
+    });
+    const contId = created.task?.id ?? created.id ?? null;
+    if (contId) {
+      await this.tracker.note(parentDevId, `Создано продолжение задачи #${contId} — ${title}`);
+    }
+    return { parentDevId, continuation: contId, title };
+  }
+  /**
    * Общая последовательная стадия выпуска (doc:90, «Изоляция, захват и выпуск»).
    * Принимает результат попытки, сверяет свежий main, проверяет, что работа ведётся
    * поверх свежего main, повторяет затронутые проверки в основном клоне и формирует

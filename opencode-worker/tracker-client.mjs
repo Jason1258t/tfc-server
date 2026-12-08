@@ -18,8 +18,18 @@ export class TrackerClient {
     return [];
   }
 
+  /** Создать dev-задачу в трекере: title, body, kind, area, status, priority, assignee, branch, note, by */
+  async create(_devTask) {
+    return null;
+  }
+
   /** Поставить задачу в очередь воркера; уже queued — без изменений */
-  async queue(devId, note) {
+  async queue(_devId, _note) {
+    return null;
+  }
+
+  /** Завершить dev-задачу с отчётом: report обязателен, status done|dropped, takeover */
+  async finish(_devId, _report, _options = {}) {
     return null;
   }
 
@@ -27,22 +37,22 @@ export class TrackerClient {
    * Вернуть задачу в общий список: из queued — todo без исполнителя; из doing под этим же воркером —
    * тоже todo.
    */
-  async release(devId, note, { unlessQueuedAfter = 0 } = {}) {
+  async release(_devId, _note, { unlessQueuedAfter = 0 } = {}) {
     return null;
   }
 
   /** Запись в журнал задачи без смены статуса */
-  async note(devId, text) {
+  async note(_devId, _text) {
     return null;
   }
 
   /** Взять задачу в работу: статус doing, исполнитель, ветка */
-  async start(devId, branch, note) {
+  async start(_devId, _branch, _note) {
     return null;
   }
 
   /** Опубликовать живой снимок воркера */
-  async publish(snapshot) {
+  async publish(_snapshot) {
     return null;
   }
 
@@ -50,7 +60,7 @@ export class TrackerClient {
    * SSE-канал сервера (GET /dev/<endpoint>).
    * onEvent(name, data) — каждое событие; сигнал signal прерывает соединение.
    */
-  async stream(endpoint, onEvent, signal) {
+  async stream(_endpoint, _onEvent, _signal) {
     return null;
   }
 
