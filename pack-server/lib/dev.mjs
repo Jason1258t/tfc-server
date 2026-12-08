@@ -743,6 +743,20 @@ export function openDev(
       }
       if (id && sub === 'start' && method === 'POST') return [200, taskFull(startTask(id, b, by), 20)];
       if (id && sub === 'finish' && method === 'POST') return [200, taskFull(finishTask(id, b, by), 20)];
+      /** Вернуть задачу в очередь воркера после сбоя: из любого состояния (кроме уже в очереди) */
+      if (id && sub === 'requeue' && method === 'POST') {
+        const t = getTask(id);
+        if (t.status === 'queued') throw new HttpError(409, `Задача #${t.id} уже в очереди`);
+        rejectUnknown(b, ['by']);
+        const now = Date.now();
+        tx(() => {
+          q.addNote.run(t.id, by, 'status', `${t.status} → queued`, now);
+          db.prepare(
+            `update tasks set status = 'queued', assignee = ?, queued_at = ?, queue_generation = queue_generation + 1, done_at = null, updated_at = ?, rev = rev + 1 where id = ?`,
+          ).run(workerNick, now, now, t.id);
+        });
+        return [200, taskFull(getTask(id), 20)];
+      }
       if (id && !sub && method === 'DELETE') {
         const cur = getTask(id);
         checkRev(cur, Number(params.get('baseRev')), `Задача #${cur.id}`);
