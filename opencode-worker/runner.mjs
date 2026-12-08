@@ -455,6 +455,9 @@ async function main() {
         appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
       },
       {
+        // Под тем же замоком идёт подготовка выпуска (worker.mjs, releaseStage): её проверки
+        // длятся минутами, поэтому ждать замок можно час — иначе запуск слота сорвётся.
+        timeoutMs: 3600000,
         onWait: () =>
           appendJournal(attempt.dir, {
             stage: 'git',

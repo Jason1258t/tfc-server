@@ -40,8 +40,14 @@ export async function prepareWorkspaces(repo, worktree, { workspacesHelperPath }
  * Замок на общую основную копию: её готовят оба слота (NVIDIA и FreeLLMAPI), поэтому fetch, merge и
  * npm ci нельзя выполнять одновременно — второй слот ждёт первый. Замок — каталог в общем git-каталоге
  * копии: mkdir атомарен, а путь видят оба слота (в PrivateTmp у каждого unit свой /tmp, там не видно).
+ * Под тем же замоком проходит подготовка выпуска (worker.mjs, releaseStage): её проверки тоже идут
+ * по общей копии, а npm ci раннера выбивает node_modules под lint/prettier/tsc.
  */
-export async function withMainCloneLock(repo, fn, { timeoutMs = 1200000, staleMs = 1800000, onWait } = {}) {
+export async function withMainCloneLock(
+  repo,
+  fn,
+  { timeoutMs = 1200000, staleMs = 1800000, heartbeatMs = 60000, onWait } = {},
+) {
   const lock = path.join(await commonGitDir(repo), 'ocw-main.lock');
   const deadline = Date.now() + timeoutMs;
   let waited = false;
@@ -72,7 +78,25 @@ export async function withMainCloneLock(repo, fn, { timeoutMs = 1200000, staleMs
   }
   try {
     fs.writeFileSync(path.join(lock, 'owner'), `pid ${process.pid}\n`, { mode: 0o600 });
-    return await fn();
+    // Долгая работа под замком (npm ci, lint+prettier+tsc) не должна выглядеть брошенной:
+    // время замка обновляется, иначе ожидающий снимет его как устаревший и пойдёт готовить копию сам.
+    const heartbeat =
+      heartbeatMs > 0
+        ? setInterval(() => {
+            try {
+              const now = new Date();
+              fs.utimesSync(lock, now, now);
+            } catch {
+              /* Замок могли снять как устаревший — работа продолжится, но без защиты. */
+            }
+          }, heartbeatMs)
+        : null;
+    heartbeat?.unref?.();
+    try {
+      return await fn();
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+    }
   } finally {
     fs.rmSync(lock, { recursive: true, force: true });
   }

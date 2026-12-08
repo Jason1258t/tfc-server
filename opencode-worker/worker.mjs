@@ -37,6 +37,7 @@ import {
 } from './freellmapi.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
+import { withMainCloneLock } from './workspaces.mjs';
 
 /** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
 function readProgress(dir) {
@@ -120,6 +121,8 @@ export class Worker {
     this.syncError = null;
     this.stopping = false;
     this.mutating = Promise.resolve();
+    /** Очередь подготовки выпуска: оба слота готовят release-пакет по очереди, не одновременно. */
+    this.releaseChain = Promise.resolve();
     this.normalSince = 0;
     this.criticalSince = 0;
     this.environmentCache = null;
@@ -181,6 +184,15 @@ export class Worker {
   serial(operation) {
     const result = this.mutating.then(operation);
     this.mutating = result.catch(() => {});
+    return result;
+  }
+  /**
+   * Последовательная подготовка выпуска: два слота не пишут в общую основную копию одновременно.
+   * Своя очередь, а не serial(): тик уже идёт в serial() и ждал бы сам себя.
+   */
+  serialRelease(operation) {
+    const result = this.releaseChain.then(operation);
+    this.releaseChain = result.catch(() => {});
     return result;
   }
   resources() {
@@ -1974,6 +1986,9 @@ export class Worker {
    * Принимает результат попытки, сверяет свежий main, проверяет, что работа ведётся
    * поверх свежего main, повторяет затронутые проверки в основном клоне и формирует
    * release-пакет. Фактические merge/deploy/push выполняет ведущий через skill ship.
+   * Основная копия общая у обоих слотов, поэтому стадия идёт под тем же замком, что и
+   * подготовка запуска в раннере (workspaces.mjs): иначе npm ci одного слота выбивает
+   * node_modules под lint/prettier/tsc другого, а два git fetch делят один ref.
    */
   async releaseStage({ task, attempt, provider }) {
     const result = attempt.result ?? {};
@@ -1985,50 +2000,91 @@ export class Worker {
     const worktree = attempt.worktree;
     const branch = attempt.branch ?? result.branch ?? null;
     const commits = Array.isArray(result.commits) ? result.commits : [];
-    // Свежий main: обновить origin/main и взять его базовый SHA.
-    await git(repo, 'fetch', 'origin', 'main');
-    const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
-    // Проверка, что основной клон находится на main.
-    const current = (await git(repo, 'branch', '--show-current')).stdout.trim();
-    if (current !== 'main') {
-      return { ready: false, reason: 'Основной клон не на main; ведущий должен привести к main' };
-    }
-    // Работа поверх свежего main: base должен быть предком HEAD worktree.
-    const isAncestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
-      cwd: worktree,
-      allowFailure: true,
-    });
-    if (isAncestor.code !== 0) {
-      return {
-        ready: false,
-        reason: 'Работа не поверх свежего main: задача требует перебазирования',
-      };
-    }
-    // Изменённые файлы работы, выраженные относительно основного клона.
-    const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((f) => path.relative(repo, path.join(worktree, f)))
-      .filter(Boolean);
-    // Повтор затронутых проверок в основном клоне после merge (запуск через run с cwd проекта).
-    try {
-      await run('npm', ['run', 'lint'], { cwd: repo, timeout: 600000 });
-      if (changed.length) {
-        await run('npx', ['prettier', '--check', ...changed], { cwd: repo, timeout: 300000 });
-      }
-      await run('npx', ['tsc', '-b'], { cwd: repo, timeout: 600000 });
-    } catch (e) {
-      return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
-    }
-    return {
-      ready: true,
-      commits,
-      branch,
-      base,
-      provider,
-      checkedAt: Date.now(),
-    };
+    return this.serialRelease(() =>
+      withMainCloneLock(
+        repo,
+        async () => {
+          // Свежий main: обновить origin/main и взять его базовый SHA.
+          await git(repo, 'fetch', 'origin', 'main');
+          const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
+          // Проверка, что основной клон находится на main.
+          const current = (await git(repo, 'branch', '--show-current')).stdout.trim();
+          if (current !== 'main') {
+            return { ready: false, reason: 'Основной клон не на main; ведущий должен привести к main' };
+          }
+          // Работа поверх свежего main: base должен быть предком HEAD worktree.
+          const isAncestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
+            cwd: worktree,
+            allowFailure: true,
+          });
+          if (isAncestor.code !== 0) {
+            return {
+              ready: false,
+              reason: 'Работа не поверх свежего main: задача требует перебазирования',
+            };
+          }
+          // Изменённые файлы работы, выраженные относительно основного клона.
+          const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((f) => path.relative(repo, path.join(worktree, f)))
+            .filter(Boolean);
+          // Повтор затронутых проверок в основном клоне после merge (запуск через run с cwd проекта).
+          try {
+            await run('npm', ['run', 'lint'], { cwd: repo, timeout: 600000 });
+            if (changed.length) {
+              await run('npx', ['prettier', '--check', ...changed], { cwd: repo, timeout: 300000 });
+            }
+            await run('npx', ['tsc', '-b'], { cwd: repo, timeout: 600000 });
+          } catch (e) {
+            return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
+          }
+          // Если в работе есть коммиты — влить ветку задачи в main, запушить и обновить сайт.
+          // Всё под тем же замком основной копии: другой слот не начнёт свой выпуск, пока этот не закончится.
+          if (commits.length) {
+            try {
+              await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
+              await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
+              await run('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
+              appendJournal(attempt.dir, {
+                stage: 'release',
+                event: 'deploy',
+                status: 'ok',
+                detail: `ветка ${branch} влита в main и сайт обновлён`,
+              });
+            } catch (e) {
+              appendJournal(attempt.dir, {
+                stage: 'release',
+                event: 'deploy',
+                status: 'error',
+                detail: `авто-обновление сайта не удалось: ${e.message}`,
+              });
+            }
+          }
+          return {
+            ready: true,
+            commits,
+            branch,
+            base,
+            provider,
+            checkedAt: Date.now(),
+          };
+        },
+        {
+          // Ждать можно долго: под замком идёт npm ci или проверки выпуска.
+          timeoutMs: 3600000,
+          onWait: () =>
+            appendJournal(attempt.dir, {
+              stage: 'release',
+              event: 'lock',
+              status: 'info',
+              detail: 'основная копия занята другим слотом или подготовкой запуска — жду',
+              attempt: attempt.number,
+            }),
+        },
+      ),
+    );
   }
   /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
   async afterFailure(task, attempt) {
@@ -2360,6 +2416,7 @@ export class Worker {
     this.stopping = true;
     this.sessions?.stop();
     await this.mutating;
+    await this.releaseChain;
     // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
     this.store.close();
   }
