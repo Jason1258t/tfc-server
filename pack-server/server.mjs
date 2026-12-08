@@ -201,7 +201,9 @@ async function authorizeDev(req) {
   if (m && m[1].split('.').length === 3) {
     const c = await siteClaims(req, m[1]);
     if (c.player !== true) throw new HttpError(403, 'Нужен ключ игрока: войдите на сайте с ключом');
-    return { id: c.sub, name: c.keyName ?? 'сайт', role: 'site', via: 'site' };
+    // Роль берётся из отметки ключа (устанавливается при входе ключом, POST /site/login):
+    // игрок — 'site'/'player', хост — 'admin', иначе Firebase-вход без ключа не проходит паузу/управление.
+    return { id: c.sub, name: c.keyName ?? 'сайт', role: c.role ?? 'site', via: 'site' };
   }
   return { ...(await authorize(req, 'player')), via: 'key' };
 }
