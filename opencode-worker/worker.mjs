@@ -7,7 +7,8 @@ import { Store } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
 import { retryDelay } from './retry.mjs';
-import { run } from './process.mjs';
+import { commandVersion, run } from './process.mjs';
+import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
 import { readEnvironment, saveModelChoice } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
@@ -67,6 +68,36 @@ export const REASONS = {
   start: 'start-failure',
 };
 
+/** Dev-задача, куда уходит отчёт об анализе после обновления Open Code CLI. */
+export const OPENCODE_UPDATE_DEV_TASK = 611;
+
+/** Цель обновления: конкретная версия (semver) или тег npm `latest`. */
+const LATEST_VERSION = 'latest';
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+
+/** Цель обновления подходит для установки: версия или тег latest. */
+function isUpdateTarget(value) {
+  const target = String(value ?? '').trim();
+  return target === LATEST_VERSION || VERSION_PATTERN.test(target);
+}
+
+/** Сравнение семверов: -1 — первая старше, 1 — новее, 0 — равны. */
+function compareVersions(left, right) {
+  const parse = (value) =>
+    String(value ?? '')
+      .replace(/^v/i, '')
+      .split(/[-+]/)[0]
+      .split('.')
+      .map((part) => Number(part) || 0);
+  const a = parse(left);
+  const b = parse(right);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
 export class Worker {
   constructor(config, executor = new Executor(config), sensor = () => readResources(config), tracker = null) {
     this.config = config;
@@ -94,6 +125,21 @@ export class Worker {
     };
     this.snapshotFingerprint = null;
     this.snapshotPublishedAt = 0;
+    /** Планировщик заданий: в нём worker ставит задание обновления Open Code CLI */
+    this.scheduler = null;
+    /** Состояние проверки версии Open Code CLI: до первой проверки — «неизвестно» */
+    this.opencodeUpdate = {
+      enabled: Boolean(config.openCodeAutoUpdate?.enabled),
+      targetVersion: config.openCodeAutoUpdate?.targetVersion ?? null,
+      intervalMs: Number(config.openCodeAutoUpdate?.intervalMs) || 0,
+      checkedAt: null,
+      installedVersion: null,
+      status: 'unknown',
+      error: null,
+      noteError: null,
+      jobId: null,
+      checking: false,
+    };
     /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
     this.networkCheckedAt = 0;
     this.networkAvailable = true;
@@ -125,6 +171,7 @@ export class Worker {
       waiting: tasks.filter((t) => ['pending', 'blocked'].includes(t.status)).length,
       stopping: this.stopping,
       model: this.modelState(),
+      opencode: this.opencodeUpdateState(),
     };
   }
   modelState() {
@@ -207,6 +254,7 @@ export class Worker {
       waiting: tasks
         .filter((t) => ['pending', 'blocked'].includes(t.status))
         .map((t) => ({ ...entry(t), status: t.status, ...(t.status === 'blocked' && { reason: t.error ?? null }) })),
+      opencode: this.opencodeUpdateState(),
       history: tasks
         .flatMap((t) =>
           t.attempts
@@ -851,6 +899,315 @@ export class Worker {
     console.log(`Модель worker: ${previous ? `${previous} → ` : ''}${model} (${decision.reason})`);
     return { ok: true, model, changed: true };
   }
+  /**
+   * Планировщик заданий: worker ставит в него задание обновления Open Code CLI.
+   * Подключается при создании HTTP API — там же, где планировщик уже создан.
+   */
+  attachScheduler(scheduler) {
+    this.scheduler = scheduler ?? null;
+    return this.scheduler;
+  }
+  /** Отправить заметку в dev-задачу #611 через трекер (отчёт об обновлении Open Code CLI). */
+  async noteOpencodeUpdate(text) {
+    if (!this.tracker) throw new Error('Трекер не настроен');
+    await this.tracker.note(OPENCODE_UPDATE_DEV_TASK, text);
+  }
+
+  /** Состояние проверки версии Open Code CLI — для /status и снимка воркера. */
+  opencodeUpdateState() {
+    const state = this.opencodeUpdate;
+    return {
+      enabled: state.enabled,
+      targetVersion: state.targetVersion,
+      intervalMs: state.intervalMs,
+      checkedAt: state.checkedAt,
+      installedVersion: state.installedVersion,
+      status: state.status,
+      error: state.error,
+      noteError: state.noteError,
+      jobId: state.jobId,
+      checking: state.checking,
+      pending: this.scheduler ? this.scheduler.opencodeUpdates(OPENCODE_UPDATE_STATUSES.queued).length : 0,
+    };
+  }
+  /** Каталог журнала и снимка обновления CLI: отдельный от каталогов попыток очереди. */
+  opencodeUpdateDir() {
+    const dir = path.join(this.config.stateDir, 'opencode-update');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+  /**
+   * Запись в журнал и снимок обновления CLI: что увидели, что поставили в очередь,
+   * что требует анализа. Журнал и снимок — наблюдение: их отсутствие не мешает работе.
+   */
+  recordOpencodeUpdate(entry) {
+    const dir = this.opencodeUpdateDir();
+    const at = Date.now();
+    appendJournal(dir, { stage: 'worker', event: 'opencode-update', at, ...entry });
+    const file = path.join(dir, 'state.json');
+    let history = [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      history = Array.isArray(raw?.history) ? raw.history : [];
+    } catch {
+      history = [];
+    }
+    const snapshot = {
+      ...this.opencodeUpdateState(),
+      updatedAt: at,
+      history: [...history, { at, ...entry }].slice(-50),
+    };
+    try {
+      fs.writeFileSync(file, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+    } catch {
+      /* Снимок — наблюдение: его отсутствие не меняет исход проверки. */
+    }
+    return file;
+  }
+  /** Версия установленного Open Code CLI: запуск `--version` и разбор семвера. */
+  async installedOpencodeVersion() {
+    const home = this.config.agentHome;
+    const env = home
+      ? {
+          ...process.env,
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(home, '.config'),
+          XDG_DATA_HOME: path.join(home, '.local/share'),
+        }
+      : undefined;
+    return commandVersion(this.config.opencode, { cwd: home, env, timeout: 20000 });
+  }
+  /** Заметка в dev-задачу обновления CLI: туда уходит отчёт об анализе. */
+  async noteOpencodeUpdate(text) {
+    if (!this.tracker) return false;
+    try {
+      await this.tracker.note(OPENCODE_UPDATE_DEV_TASK, text);
+      this.opencodeUpdate = { ...this.opencodeUpdate, noteError: null };
+      return true;
+    } catch (e) {
+      this.opencodeUpdate = { ...this.opencodeUpdate, noteError: e.message };
+      this.recordOpencodeUpdate({
+        status: 'error',
+        detail: `Заметка в dev-задачу #${OPENCODE_UPDATE_DEV_TASK} не доставлена: ${e.message}`,
+      });
+      return false;
+    }
+  }
+  /**
+   * Задание обновления Open Code CLI в планировщике. Worker от имени ocworker не может
+   * поставить пакет в /opt/ocw-tools (нужен root) — поэтому задание ждёт владельца установки.
+   * Дубль не создаётся: то же задание уже в очереди — возвращаем его.
+   */
+  async queueOpencodeUpdate({ targetVersion, installedVersion = null, reason = 'auto', requestedBy = 'worker' }) {
+    if (!this.scheduler) {
+      this.recordOpencodeUpdate({
+        status: 'error',
+        detail: `Обновление Open Code CLI до ${targetVersion} не поставлено: планировщик не настроен`,
+        targetVersion,
+        installedVersion,
+      });
+      return null;
+    }
+    const existing = this.scheduler.findOpencodeUpdate(targetVersion);
+    if (existing) return existing;
+    const job = this.scheduler.addOpencodeUpdate({ targetVersion, installedVersion, reason, requestedBy });
+    this.recordOpencodeUpdate({
+      status: 'info',
+      detail: `Задание обновления Open Code CLI в очереди: ${job.ownerCommand}`,
+      jobId: job.id,
+      targetVersion: job.targetVersion,
+      installedVersion,
+      requiresRoot: true,
+    });
+    await this.noteOpencodeUpdate(
+      `Open Code CLI: установлена ${installedVersion ?? 'версия неизвестна'}, цель ${job.targetVersion}. ` +
+        `Задание обновления в очереди владельцу (${job.id}): ${job.ownerCommand}. Worker сам npm не запускает — нужен root. ` +
+        `После установки нужен анализ совместимости OCW и инфраструктуры: ${(job.analysis?.steps ?? []).join(' ')} ` +
+        `Отчёт — здесь, в #${OPENCODE_UPDATE_DEV_TASK}.`,
+    );
+    return job;
+  }
+  /**
+   * Задание обновления применено: версия изменилась — помечаем задание выполненным
+   * и просим в dev-задаче анализ совместимости (шаги задания).
+   */
+  async reconcileOpencodeUpdates(installedVersion) {
+    if (!this.scheduler || !installedVersion) return [];
+    const applied = [];
+    for (const job of this.scheduler.opencodeUpdates(OPENCODE_UPDATE_STATUSES.queued)) {
+      const target = String(job.targetVersion ?? '').trim();
+      const satisfied =
+        target && target !== LATEST_VERSION
+          ? compareVersions(installedVersion, target) >= 0
+          : !job.installedVersion || installedVersion !== job.installedVersion;
+      if (!satisfied) continue;
+      this.scheduler.markOpencodeUpdateApplied(job.id, { version: installedVersion });
+      applied.push(job);
+      this.recordOpencodeUpdate({
+        status: 'info',
+        detail: `Open Code CLI обновлён до ${installedVersion} — задание ${job.id} применено, требуется анализ совместимости`,
+        jobId: job.id,
+        targetVersion: job.targetVersion,
+        installedVersion,
+      });
+      await this.noteOpencodeUpdate(
+        `Open Code CLI обновлён до ${installedVersion} (задание ${job.id}). Нужен анализ агента: ` +
+          `${(job.analysis?.steps ?? []).join(' ')} Отчёт — здесь, в #${OPENCODE_UPDATE_DEV_TASK}.`,
+      );
+    }
+    return applied;
+  }
+  /**
+   * Проверка версии Open Code CLI: не чаще интервала из openCodeAutoUpdate.
+   * Устаревшая версия → задание обновления в планировщике (выполняет владелец установки).
+   * targetVersion null — «latest»: установленная версия считается актуальной.
+   */
+  async checkOpencodeVersion({ force = false } = {}) {
+    const auto = this.config.openCodeAutoUpdate ?? {};
+    if (!auto.enabled && !force) return { skipped: 'disabled' };
+    const interval = Math.max(60000, Number(auto.intervalMs) || 86400000);
+    const now = Date.now();
+    if (!force && this.opencodeUpdate.checkedAt && now - this.opencodeUpdate.checkedAt < interval)
+      return { skipped: 'interval' };
+    if (this.opencodeUpdate.checking) return { skipped: 'checking' };
+    this.opencodeUpdate = {
+      ...this.opencodeUpdate,
+      enabled: Boolean(auto.enabled),
+      targetVersion: auto.targetVersion ?? null,
+      intervalMs: interval,
+      checking: true,
+      error: null,
+    };
+    try {
+      const installed = await this.installedOpencodeVersion();
+      const target = String(auto.targetVersion ?? '').trim();
+      const goal = target || LATEST_VERSION;
+      if (!installed.version) {
+        // Версию прочитать не удалось — актуальной считать нечего: задание на установку цели.
+        const error = installed.error ?? installed.output ?? 'версия не определена';
+        const job = await this.queueOpencodeUpdate({
+          targetVersion: goal,
+          installedVersion: null,
+          reason: 'auto',
+          requestedBy: 'worker',
+        });
+        this.opencodeUpdate = {
+          ...this.opencodeUpdate,
+          checkedAt: Date.now(),
+          installedVersion: null,
+          status: job ? job.status : 'error',
+          error,
+          jobId: job?.id ?? null,
+          checking: false,
+        };
+        this.recordOpencodeUpdate({
+          status: 'error',
+          detail: `Версия Open Code CLI не определена (${error}) — задание на установку ${goal}`,
+          targetVersion: goal,
+          jobId: job?.id ?? null,
+        });
+        return { ok: false, error, status: 'outdated', jobId: job?.id ?? null };
+      }
+      this.opencodeUpdate = {
+        ...this.opencodeUpdate,
+        checkedAt: Date.now(),
+        installedVersion: installed.version,
+        checking: false,
+      };
+      // Применённое задание отмечается раньше сравнения: версия могла обновиться до целевой.
+      await this.reconcileOpencodeUpdates(installed.version);
+      if (!target) {
+        this.opencodeUpdate = { ...this.opencodeUpdate, status: 'current' };
+        this.recordOpencodeUpdate({
+          status: 'info',
+          detail: `Open Code CLI ${installed.version}: целевая версия не задана (latest) — установленная считается актуальной`,
+          installedVersion: installed.version,
+        });
+        return { ok: true, installedVersion: installed.version, status: 'current' };
+      }
+      if (compareVersions(installed.version, target) >= 0) {
+        this.opencodeUpdate = { ...this.opencodeUpdate, status: 'current' };
+        this.recordOpencodeUpdate({
+          status: 'info',
+          detail: `Open Code CLI ${installed.version}: цель ${target} — установленная версия актуальна`,
+          installedVersion: installed.version,
+          targetVersion: target,
+        });
+        return { ok: true, installedVersion: installed.version, status: 'current' };
+      }
+      const job = await this.queueOpencodeUpdate({
+        targetVersion: target,
+        installedVersion: installed.version,
+        reason: 'auto',
+        requestedBy: 'worker',
+      });
+      this.opencodeUpdate = { ...this.opencodeUpdate, status: job ? job.status : 'error', jobId: job?.id ?? null };
+      return { ok: true, installedVersion: installed.version, status: 'outdated', jobId: job?.id ?? null };
+    } catch (e) {
+      this.opencodeUpdate = { ...this.opencodeUpdate, status: 'error', error: e.message, checking: false };
+      this.recordOpencodeUpdate({ status: 'error', detail: `Проверка версии Open Code CLI не удалась: ${e.message}` });
+      return { ok: false, error: e.message };
+    }
+  }
+  /**
+   * Ручная постановка задания обновления Open Code CLI (HTTP POST /admin/opencode-update).
+   * Цель: версия из запроса, иначе целевая из openCodeAutoUpdate, иначе тег latest.
+   */
+  async requestOpencodeUpdate({ version = null, force = false } = {}) {
+    if (!this.scheduler) throw Object.assign(new Error('Планировщик не настроен'), { statusCode: 503 });
+    const auto = this.config.openCodeAutoUpdate ?? {};
+    const target = String(version ?? auto.targetVersion ?? '').trim() || LATEST_VERSION;
+    if (!isUpdateTarget(target))
+      throw Object.assign(new Error('version: нужна версия (например, 2.1.4) или тег latest'), { statusCode: 400 });
+    const installed = await this.installedOpencodeVersion();
+    const installedVersion = installed.version ?? null;
+    if (!force && target !== LATEST_VERSION && installedVersion && compareVersions(installedVersion, target) >= 0) {
+      this.opencodeUpdate = {
+        ...this.opencodeUpdate,
+        checkedAt: Date.now(),
+        installedVersion,
+        status: 'current',
+      };
+      this.recordOpencodeUpdate({
+        status: 'info',
+        detail: `Open Code CLI ${installedVersion}: обновление до ${target} не требуется`,
+        installedVersion,
+        targetVersion: target,
+      });
+      return {
+        status: 'current',
+        jobId: null,
+        kind: OPENCODE_UPDATE_KIND,
+        targetVersion: target,
+        installedVersion,
+        message: `Open Code CLI ${installedVersion} — обновление до ${target} не требуется`,
+      };
+    }
+    const job = await this.queueOpencodeUpdate({
+      targetVersion: target,
+      installedVersion,
+      reason: force ? 'manual-force' : 'manual',
+      requestedBy: 'api',
+    });
+    this.opencodeUpdate = {
+      ...this.opencodeUpdate,
+      checkedAt: Date.now(),
+      installedVersion,
+      status: job?.status ?? OPENCODE_UPDATE_STATUSES.queued,
+      jobId: job?.id ?? null,
+    };
+    return {
+      status: job?.status ?? OPENCODE_UPDATE_STATUSES.queued,
+      jobId: job?.id ?? null,
+      kind: OPENCODE_UPDATE_KIND,
+      targetVersion: target,
+      installedVersion,
+      requiresRoot: true,
+      ownerCommand: job?.ownerCommand ?? null,
+      devTaskId: OPENCODE_UPDATE_DEV_TASK,
+      message: 'Задание обновления в очереди: выполняет владелец установки (нужен root)',
+    };
+  }
   async launch(task) {
     if (this.config.modelTier) {
       for (const selection of Object.values(this.model.delegation)) {
@@ -1409,6 +1766,8 @@ export class Worker {
     return { attempt: attempt.number, ...restored };
   }
   tick() {
+    // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
+    this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
     return this.serial(async () => {
       if (this.stopping) return;
       try {

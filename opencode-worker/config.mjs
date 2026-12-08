@@ -127,6 +127,15 @@ export function loadConfig(file = defaultConfigPath()) {
     throw new Error('maxAttempts: 1–10, pollMs: от 250');
   if (config.criticalAvailableMiB >= config.minAvailableMiB || config.minAvailableMiB > config.resumeAvailableMiB)
     throw new Error('Пороги памяти: critical < min <= resume');
+  // Валидация openCodeAutoUpdate (если секция присутствует — проверяем поля; absent — старый config пропускаем)
+  if (config.openCodeAutoUpdate) {
+    const auto = config.openCodeAutoUpdate;
+    if (typeof auto.enabled !== 'boolean') throw new Error('openCodeAutoUpdate.enabled: boolean');
+    if (!Number.isInteger(auto.intervalMs) || auto.intervalMs <= 0)
+      throw new Error('openCodeAutoUpdate.intervalMs: целое число > 0');
+    if (auto.targetVersion !== null && typeof auto.targetVersion !== 'string')
+      throw new Error('openCodeAutoUpdate.targetVersion: string или null');
+  }
   new RegExp(config.minecraftPattern, 'i');
   config.file = path.resolve(file);
   config.stateDir = path.resolve(config.stateDir);

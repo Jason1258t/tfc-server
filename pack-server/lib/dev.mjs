@@ -15,7 +15,7 @@ import { devLogRoutes } from './dev-log.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
-import { isWorkerKey, openWorkerSnapshot } from './dev-worker.mjs';
+import { isWorkerKey, openWorkerSnapshot, workerOpencodeUpdate } from './dev-worker.mjs';
 import { openSessionChannel } from './dev-session.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
@@ -656,6 +656,17 @@ export function openDev(
       if (!(who.role === 'admin' || isWorkerKey(who)))
         throw new HttpError(403, 'Управление воркером — только админ или ключ воркера (admin/worker)');
       return [200, await workerControl(id)];
+    }
+
+    /**
+     * Ручная постановка задания обновления Open Code CLI (dev #611): прокси к loopback API воркера
+     * (POST /admin/opencode-update). Тело — {version?, force?}; ответ — JSON воркера (статус, jobId, команда владельца).
+     * Работает и при выключенном автообновлении: force=true ставит задание в очередь вручную.
+     */
+    if (res === 'worker' && id === 'opencode-update' && !sub && method === 'POST') {
+      if (!(who.role === 'admin' || isWorkerKey(who)))
+        throw new HttpError(403, 'Обновление Open Code CLI — только админ или ключ воркера (admin/worker)');
+      return [200, await workerOpencodeUpdate(b)];
     }
 
     /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
