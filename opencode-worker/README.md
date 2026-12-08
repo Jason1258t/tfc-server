@@ -29,9 +29,11 @@ Node 24+, JDK и закреплённые npm CLI настраиваются о�
 
 Секреты и файлы настройки с правами 0600:
 
-- `agent/.config/ocw/config.json`: адрес, случайный token, projects (allowlist), модель, лимиты;
+- `agent/.config/ocw/config.json`: адрес, случайный token, projects (allowlist), модель, лимиты; при включённом
+  втором слоте — `freellmapiKey` (client-profile inference ключ исполнителя FreeLLMAPI, не unified key);
 - `agent/.config/tfc/worker.env`: `TFC_PACK_URL`, `TFC_PACK_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`,
-  `TFC_FIRESTORE_KEY`, `TFC_HOSTING_KEY` и при необходимости PATH. Формат `KEY=value`, без shell expansion;
+  `TFC_FIRESTORE_KEY`, `TFC_HOSTING_KEY`, при втором слоте — `FREELLMAPI_API_KEY` и при необходимости PATH.
+  Формат `KEY=value`, без shell expansion;
 - `agent/.config/tfc/mcp-firestore.json`: ключ для работы MCP с Firestore;
 - `agent/.config/tfc/site-deploy.json`: отдельный service account с Firebase Hosting Admin для деплоя сайта;
 - `agent/.local/share/opencode/opencode.db`: учётные данные OpenCode 2, ключ NVIDIA вводится владельцем через CLI;
@@ -612,6 +614,46 @@ Node читаются при старте процесса, поэтому оч�
 Ключ берётся из `NVIDIA_API_KEY` в `worker.env` или учётных данных OpenCode; в журнал он не попадает.
 Прокси — `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из `worker.env`.
 Проверки без сети: `node server/opencode-worker/smoke.mjs`, `node server/opencode-worker/contracts.mjs`.
+
+## Второй слот FreeLLMAPI
+
+Второй провайдер — FreeLLMAPI: отдельный слот со своей моделью, ключом и сессией. По умолчанию он выключен
+(`freellmapiEnabled: false`), поэтому worker работает как раньше: только NVIDIA, один слот. Старый конфиг без
+этого поля остаётся только-NVIDIA — обратная совместимость, правки на существующих хостах не нужны. Все поля
+конфига опциональны:
+
+| Поле                         | По умолчанию            | Назначение                                                                              |
+| ---------------------------- | ----------------------- | --------------------------------------------------------------------------------------- |
+| `freellmapiEnabled`          | `false`                 | Включение второго слота                                                                 |
+| `freellmapiUrl`              | `http://127.0.0.1:3001` | Базовый URL FreeLLMAPI: https или http на loopback                                      |
+| `freellmapiKey`              | `''`                    | Client-profile inference ключ исполнителя: при включённом слоте — не короче 16 символов |
+| `freellmapiCatalogTimeoutMs` | `45000`                 | Таймаут каталога моделей                                                                |
+| `freellmapiControlTimeoutMs` | `120000`                | Таймаут контрольного запроса                                                            |
+| `freellmapiCheckMs`          | `900000`                | Период перепроверки каталога и модели                                                   |
+| `freellmapiCooldownMs`       | `60000`                 | Пауза между попытками после сбоя: защита от повторного расхода своего бюджета           |
+| `freellmapiModelTier`        | `A`                     | Тир слота: только A, B или C                                                            |
+
+Ключи. Исполнителю FreeLLMAPI выдаётся отдельный client-profile inference ключ (`sk-cp-…`): он работает только на
+инференс-эндпоинтах и не видит чужой расход. Unified key (с доступом к `GET /v1/usage`) остаётся только у
+диспетчера — в worker, в окружении исполнителя и в снимках состояния его быть не должно. Ключ исполнителя живёт
+вне Git: `FREELLMAPI_API_KEY` в `worker.env` (0600) и/или `freellmapiKey` в `config.json` (0600); в журналы,
+снимки и отчёты он не попадает.
+
+Порядок включения. Второй слот включают только после живой приёмки, отдельной dev-задачей: сначала развёрнутый
+FreeLLMAPI и выданные ключи, затем проверка каталога и контрольного запроса, затем `freellmapiEnabled: true`.
+Живой приёмки сейчас нет — ни FreeLLMAPI, ни ключей; до неё флаг остаётся `false`, и заявлений о том, что слот
+работает или что он выгоднее NVIDIA, делать нельзя.
+
+Изоляция. Условие включения слота — отдельное окружение исполнителя: своя `agentHome` (по умолчанию
+`<agentHome>/freellmapi`, переопределяется `freellmapiAgentHome`) со своими `HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME`,
+свой набор секретов (только client-profile ключ) и своя сессия OpenCode; ключ NVIDIA и unified key в окружение
+слота FreeLLMAPI не должны попадать. Общими с NVIDIA остаются только код воркера и его очередь.
+
+Тиры. Слот FreeLLMAPI получает тиры A, B и C; обязательный S остаётся у NVIDIA — FreeLLMAPI не претендует на
+S-задачи (см. [MODEL-TIERS.md](MODEL-TIERS.md)).
+
+Выгода не объявляется. Скорость, качество и стоимость второго слота не измерены: любое сравнение с NVIDIA —
+гипотеза до измерений на одинаковых задачах.
 
 ## Задачи по стенду на этом же сервере
 

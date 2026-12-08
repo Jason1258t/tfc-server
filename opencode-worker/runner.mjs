@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { prepareMain, prepareTools, prepareWorkspaces } from './workspaces.mjs';
+import { prepareMain, prepareTools, prepareWorkspaces, withMainCloneLock } from './workspaces.mjs';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
@@ -13,13 +13,15 @@ import { startOpenCodeSession } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
-import { verifyRecovery, confirmSession } from './recovery.mjs';
+import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './recovery.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
 import { errorStatus, isNetworkFailure, networkFailure, retrySafety } from './net.mjs';
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const { task, attempt, project, config } = input;
+const { task, attempt, project, config, provider, model } = input;
+/** Провайдер слота: NVIDIA по умолчанию, FreeLLMAPI — второй слот со своим окружением. */
+const slot = provider ?? config.provider ?? 'nvidia';
 const resultFile = path.join(attempt.dir, 'result.json');
 const logFile = path.join(attempt.dir, 'output.log');
 let secrets = [];
@@ -255,9 +257,21 @@ function save(result) {
   fs.writeFileSync(resultFile + '.tmp', JSON.stringify(out, null, 2), { mode: 0o600 });
   fs.renameSync(resultFile + '.tmp', resultFile);
 }
+/** Разбор вывода auth export: в слоте без своего хранилища вывод бывает пустым — это не сбой. */
+function parseCredentials(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
 async function main() {
+  // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
+  const agentHome = slotAgentHome(config, slot);
+  // Каталог слота приватный: в нём ключ, сессии OpenCode и .ssh.
+  fs.mkdirSync(agentHome, { recursive: true, mode: 0o700 });
   // В private user namespace системный root не отображается: OpenSSH отклоняет его конфиги по владельцу.
-  const sshDir = path.join(config.agentHome, '.ssh');
+  const sshDir = path.join(agentHome, '.ssh');
   const sshConfig = path.join(sshDir, 'config');
   fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
   if (!fs.existsSync(sshConfig)) fs.writeFileSync(sshConfig, '', { mode: 0o600 });
@@ -267,13 +281,19 @@ async function main() {
     ...process.env,
     ...readEnvironment(config.environmentFile),
     TFC_AGENT_NICK: config.agentName,
-    HOME: config.agentHome,
-    XDG_CONFIG_HOME: path.join(config.agentHome, '.config'),
-    XDG_DATA_HOME: path.join(config.agentHome, '.local/share'),
-    XDG_CACHE_HOME: path.join(config.agentHome, '.cache'),
+    HOME: agentHome,
+    XDG_CONFIG_HOME: path.join(agentHome, '.config'),
+    XDG_DATA_HOME: path.join(agentHome, '.local/share'),
+    XDG_CACHE_HOME: path.join(agentHome, '.cache'),
     GIT_TERMINAL_PROMPT: '0',
     CI: '1',
   };
+  if (slot === SLOT_FREELLM) {
+    // Слот FreeLLMAPI изолирован: в его окружении только его ключ — ключ NVIDIA остаётся у NVIDIA-слота.
+    delete env.NVIDIA_API_KEY;
+    const key = config.freellmapiKey || env.FREELLMAPI_API_KEY;
+    if (key) env.FREELLMAPI_API_KEY = key;
+  }
   secrets = Object.entries(env)
     .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD|PROXY/.test(k))
     .map(([, v]) => v);
@@ -326,19 +346,28 @@ async function main() {
     return tracker.request(method, endpoint, body);
   };
   // OpenCode 2 хранит ключи в собственной БД; получаем их через штатный CLI только для редактирования логов.
-  const credentials = await run(config.opencode, ['auth', 'export', '--standalone'], {
-    cwd: config.agentHome,
-    env,
-    timeout: 20000,
-  });
+  // В слоте FreeLLMAPI своего auth-хранилища может не быть: ключ приходит из env, пустой вывод — не сбой.
+  const exported =
+    slot === SLOT_FREELLM
+      ? await run(config.opencode, ['auth', 'export', '--standalone'], {
+          cwd: agentHome,
+          env,
+          timeout: 20000,
+          allowFailure: true,
+        })
+      : await run(config.opencode, ['auth', 'export', '--standalone'], {
+          cwd: agentHome,
+          env,
+          timeout: 20000,
+        });
   function collectCredentials(value) {
     if (typeof value === 'string' && value.length >= 8) secrets.push(value, JSON.stringify(value).slice(1, -1));
     else if (value && typeof value === 'object') Object.values(value).forEach(collectCredentials);
   }
-  collectCredentials(JSON.parse(credentials.stdout));
+  collectCredentials(slot === SLOT_FREELLM ? parseCredentials(exported.stdout) : JSON.parse(exported.stdout));
   if (attempt.recovery) {
     appendJournal(attempt.dir, { stage: 'resume', event: 'verify', status: 'info', detail: attempt.recovery.from });
-    await verifyRecovery(project, attempt.recovery);
+    await verifyRecovery(project, attempt.recovery, slot);
     await confirmSession(config, attempt.recovery, env);
     appendJournal(attempt.dir, {
       stage: 'resume',
@@ -348,66 +377,92 @@ async function main() {
     });
   } else {
     preparingGit = true;
-    appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
-    await git(project.repo, 'fetch', 'origin', 'main');
-    appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
-    if ((await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main')
-      throw new Error('Основной clone должен быть на main');
-    const merge = await run('git', ['-C', project.repo, 'merge', '--ff-only', 'origin/main'], {
-      allowFailure: true,
-      timeout: 120000,
-    });
-    if (merge.code !== 0) {
-      // После неудачной сдачи main расходится с origin/main: в нём остаётся локальное слияние, а сама работа — в
-      // ветках. Если все коммиты, которых нет в origin/main, есть в какой-то ветке, main можно вернуть к
-      // origin/main; иначе это чужая работа и трогать нельзя. Без этого каждая попытка умирает на merge --ff-only.
-      const base = 'origin/main';
-      const refs = await run('git', ['-C', project.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads'], {
-        allowFailure: true,
-        timeout: 120000,
-      });
-      const others = refs.stdout
-        .split('\n')
-        .map((x) => x.trim())
-        .filter((x) => x && x !== 'refs/heads/main');
-      const localOnly = await run(
-        'git',
-        ['-C', project.repo, 'rev-list', `${base}..HEAD`, ...(others.length ? ['--not', ...others] : [])],
-        { allowFailure: true, timeout: 120000 },
-      );
-      const stray = localOnly.stdout.trim().split('\n').filter(Boolean);
-      if (refs.code !== 0 || localOnly.code !== 0 || stray.length)
-        throw new Error(
-          `Основной clone не догоняет origin/main, а коммиты ${
-            stray
-              .slice(0, 5)
-              .map((x) => x.slice(0, 8))
-              .join(', ') || '(нет)'
-          } ` + `не принадлежат ни одной ветке — не трогаю: ${(merge.stderr || merge.stdout).trim().slice(-500)}`,
-        );
-      const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules')).stdout.trim();
-      if (dirty)
-        throw new Error(
-          `Основной clone разошёлся с origin/main, но в нём есть незакоммиченное — не трогаю: ${dirty.slice(0, 300)}`,
-        );
-      appendJournal(attempt.dir, {
-        stage: 'git',
-        event: 'merge',
-        status: 'info',
-        detail: 'main расходился с origin/main после неудачной сдачи — возвращаю к origin/main (работа в ветках)',
-      });
-      await git(project.repo, 'reset', '--hard', base);
-    }
-    appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
-    // Слияние двигает указатель tools: сначала догоняем его рабочую копию, затем ставим зависимости.
-    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'info', detail: 'tools (основной clone)' });
-    await prepareTools(project.repo);
-    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools (основной clone)' });
-    const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
-    if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
-    preparingGit = false;
-    await prepareMain(project.repo, env);
-    appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
+    // Основная копия общая для обоих слотов: fetch, merge и npm ci нельзя выполнять одновременно —
+    // второй слот ждёт первый под замком (иначе npm ci двух слотов ломает общий node_modules).
+    await withMainCloneLock(
+      project.repo,
+      async () => {
+        appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
+        await git(project.repo, 'fetch', 'origin', 'main');
+        appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
+        if ((await git(project.repo, 'branch', '--show-current')).stdout.trim() !== 'main')
+          throw new Error('Основной clone должен быть на main');
+        const merge = await run('git', ['-C', project.repo, 'merge', '--ff-only', 'origin/main'], {
+          allowFailure: true,
+          timeout: 120000,
+        });
+        if (merge.code !== 0) {
+          // После неудачной сдачи main расходится с origin/main: в нём остаётся локальное слияние, а сама работа — в
+          // ветках. Если все коммиты, которых нет в origin/main, есть в какой-то ветке, main можно вернуть к
+          // origin/main; иначе это чужая работа и трогать нельзя. Без этого каждая попытка умирает на merge --ff-only.
+          const base = 'origin/main';
+          const refs = await run('git', ['-C', project.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads'], {
+            allowFailure: true,
+            timeout: 120000,
+          });
+          const others = refs.stdout
+            .split('\n')
+            .map((x) => x.trim())
+            .filter((x) => x && x !== 'refs/heads/main');
+          const localOnly = await run(
+            'git',
+            ['-C', project.repo, 'rev-list', `${base}..HEAD`, ...(others.length ? ['--not', ...others] : [])],
+            { allowFailure: true, timeout: 120000 },
+          );
+          const stray = localOnly.stdout.trim().split('\n').filter(Boolean);
+          if (refs.code !== 0 || localOnly.code !== 0 || stray.length)
+            throw new Error(
+              `Основной clone не догоняет origin/main, а коммиты ${
+                stray
+                  .slice(0, 5)
+                  .map((x) => x.slice(0, 8))
+                  .join(', ') || '(нет)'
+              } ` + `не принадлежат ни одной ветке — не трогаю: ${(merge.stderr || merge.stdout).trim().slice(-500)}`,
+            );
+          const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules')).stdout.trim();
+          if (dirty)
+            throw new Error(
+              `Основной clone разошёлся с origin/main, но в нём есть незакоммиченное — не трогаю: ${dirty.slice(0, 300)}`,
+            );
+          appendJournal(attempt.dir, {
+            stage: 'git',
+            event: 'merge',
+            status: 'info',
+            detail: 'main расходился с origin/main после неудачной сдачи — возвращаю к origin/main (работа в ветках)',
+          });
+          await git(project.repo, 'reset', '--hard', base);
+        }
+        appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
+        // Слияние двигает указатель tools: сначала догоняем его рабочую копию, затем ставим зависимости.
+        appendJournal(attempt.dir, {
+          stage: 'git',
+          event: 'submodule',
+          status: 'info',
+          detail: 'tools (основной clone)',
+        });
+        await prepareTools(project.repo);
+        appendJournal(attempt.dir, {
+          stage: 'git',
+          event: 'submodule',
+          status: 'ok',
+          detail: 'tools (основной clone)',
+        });
+        const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
+        if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
+        preparingGit = false;
+        await prepareMain(project.repo, env);
+        appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
+      },
+      {
+        onWait: () =>
+          appendJournal(attempt.dir, {
+            stage: 'git',
+            event: 'lock',
+            status: 'info',
+            detail: 'основная копия готовится другим слотом — жду',
+          }),
+      },
+    );
   }
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   await dev('POST', `tasks/${task.devId}/start`, {
@@ -523,7 +578,7 @@ ${JSON.stringify(detail, null, 2)}
     sessionId: attempt.recovery?.sessionId,
     identity: {
       agent: config.modelTier ? 'ocw-advisor' : undefined,
-      model: config.model,
+      model: model ?? config.model,
       tierNotice: config.modelDelegation?.[config.modelTier]?.detail,
     },
     delegation: config.modelDelegation ?? {},
@@ -558,7 +613,7 @@ ${JSON.stringify(detail, null, 2)}
     stage: 'model',
     event: 'spawn',
     status: 'info',
-    detail: `${config.model}${attempt.recovery ? `, продолжение ${attempt.recovery.sessionId}` : ''}`,
+    detail: `${slot}:${model ?? config.model}${attempt.recovery ? `, продолжение ${attempt.recovery.sessionId}` : ''}`,
   });
   const child = spawn(
     config.opencode,
@@ -572,7 +627,7 @@ ${JSON.stringify(detail, null, 2)}
       '--session',
       sessionId,
       '--model',
-      config.model,
+      model ?? config.model,
       ...(config.modelTier ? ['--agent', 'ocw-advisor'] : []),
       '--title',
       `Dev #${task.devId} / ${task.id}`,

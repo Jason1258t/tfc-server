@@ -2,9 +2,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { assessTask, eligiblePairs, FREE_LLM_QUOTA_RESERVE } from './assessment.mjs';
 
 export const ACTIVE = ['pending', 'blocked', 'running'];
 export const TERMINAL = ['completed', 'failed', 'cancelled'];
+
+export const SLOT_NVIDIA = 'nvidia';
+export const SLOT_FREELLM = 'freellmapi';
+
+/** Порог «высокого бюджета» для консервативной политики при неизвестном остатке квоты FreeLLMAPI. */
+const HIGH_BUDGET_TOKENS = 60000;
 
 export function parseTaskText(text) {
   if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 65536)
@@ -16,7 +23,7 @@ export function parseTaskText(text) {
 }
 
 export class Store {
-  constructor(file) {
+  constructor(file, opts = {}) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
@@ -37,7 +44,246 @@ export class Store {
     )
       this.db.exec('alter table tasks add column queue_at integer');
     this.file = file;
+    this.freellmapiEnabled = Boolean(opts.freellmapiEnabled);
+    this._nvidiaKey = opts.nvidiaKey ?? null;
+    this._freellmapiKey = opts.freellmapiKey ?? null;
+    // Локальный учёт зарезервированного бюджета FreeLLMAPI (токены). Не складывается с NVIDIA.
+    this._freellmapiReservedTokens = 0;
+    this._quotas = opts.quotas ?? {};
+    this._readiness = opts.readiness ?? {};
+    this._providers = opts.providers ?? null;
+    this._loadSettings();
   }
+
+  /** Прочитать флаги и ключи из таблицы настроек (переопределяют opts). */
+  _loadSettings() {
+    const get = (key, def) => {
+      const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+      return row ? row.value : def;
+    };
+    const enabled = get('freellmapiEnabled', null);
+    if (enabled !== null) this.freellmapiEnabled = enabled === 'true';
+    const nvidiaKey = get('nvidiaKey', null);
+    if (nvidiaKey) this._nvidiaKey = nvidiaKey;
+    const freellmapiKey = get('freellmapiKey', null);
+    if (freellmapiKey) this._freellmapiKey = freellmapiKey;
+  }
+
+  /** Записать флаг/ключ в настройки. */
+  setSetting(key, value) {
+    this.db
+      .prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(key, String(value));
+    if (key === 'freellmapiEnabled') this.freellmapiEnabled = String(value) === 'true';
+    else if (key === 'nvidiaKey') this._nvidiaKey = String(value);
+    else if (key === 'freellmapiKey') this._freellmapiKey = String(value);
+  }
+
+  /** Текущий набор провайдеров для eligiblePairs (по умолчанию — один NVIDIA-слот). */
+  _defaultProviders() {
+    const providers = [
+      {
+        name: SLOT_NVIDIA,
+        enabled: true,
+        key: Boolean(this._nvidiaKey),
+        ready: Boolean(this._readiness.nvidia ?? true),
+        slot: 0,
+        catalog: [],
+      },
+    ];
+    if (this.freellmapiEnabled) {
+      providers.push({
+        name: SLOT_FREELLM,
+        enabled: true,
+        key: Boolean(this._freellmapiKey),
+        ready: Boolean(this._readiness.freellmapi ?? true),
+        slot: 0,
+        catalog: [],
+      });
+    }
+    return providers;
+  }
+
+  /** Провайдеры, у которых есть задача в статусе running (занятые слоты). */
+  _busyProviders() {
+    const busy = new Set();
+    for (const t of this.list()) {
+      if (t.status === 'running' && t.slot) busy.add(t.slot);
+    }
+    return busy;
+  }
+
+  /** Оценённый резерв квоты FreeLLMAPI с запасом FREE_LLM_QUOTA_RESERVE. */
+  _freellmapiReserve(tokens) {
+    return Math.max(1, Math.round(tokens * FREE_LLM_QUOTA_RESERVE));
+  }
+
+  /**
+   * Выбрать задачу для слота.
+   * Без аргументов — старая логика: первая pending/blocked с notBefore <= now (обратная совместимость).
+   * С provider — выбирает задачу для конкретного свободного слота/провайдера через eligiblePairs.
+   * Возвращает { task, pair } или null.
+   */
+  next(options = {}) {
+    const { provider, providers, quotas, readiness } = options;
+    const now = Date.now();
+    const candidates = this.list().filter(
+      (t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= now,
+    );
+    if (!provider) return candidates[0] ?? null;
+
+    const effProviders = providers ?? this._defaultProviders();
+    const effQuotas = quotas ?? this._quotas;
+    const effReadiness = readiness ?? this._readiness;
+    const busy = this._busyProviders();
+
+    for (const task of candidates) {
+      let assessment;
+      try {
+        assessment = assessTask({ task });
+      } catch {
+        // Ошибка оценщика не блокирует запуск — безопасный отказ с высоким бюджетом.
+        assessment = {
+          ok: false,
+          taskId: String(task.id ?? task.devId ?? ''),
+          revision: '',
+          tier: 'S',
+          requiresS: true,
+          noCloseWatch: false,
+          reason: 'Ошибка оценщика: не удалось оценить задачу',
+          confidence: 0,
+          budget: { tokens: [100000, 400000], timeMs: [600000, 1200000] },
+          deps: [],
+          components: [],
+          complexity: 5,
+          assessedAt: Date.now(),
+          depsHash: '',
+          error: 'ошибка оценки',
+        };
+      }
+      const pairs = eligiblePairs({
+        task,
+        assessment,
+        providers: effProviders,
+        quotas: effQuotas,
+        readiness: effReadiness,
+      });
+      const pair = pairs.find((p) => p.provider === provider && p.eligible && p.quotaOk !== false && !busy.has(p.slot));
+      if (pair) return { task, pair };
+    }
+    return null;
+  }
+
+  /**
+   * Атомарно закрепить задачу за слотом и бюджетом ДО запуска.
+   * Поля: slot, assignedAt, reservedBudget, attemptNumber. Статус → running.
+   * Бросает 409, если задача не в очереди или слот занят / квота FreeLLMAPI исчерпана.
+   */
+  assign(id, { provider, slot, reservedBudget, attemptNumber } = {}) {
+    const task = this.get(id);
+    if (!['pending', 'blocked'].includes(task.status)) {
+      throw Object.assign(new Error('Задача не в очереди для назначения'), { statusCode: 409 });
+    }
+    const busy = this._busyProviders();
+    if (busy.has(slot)) {
+      throw Object.assign(new Error(`Слот ${slot} занят`), { statusCode: 409 });
+    }
+
+    // Учёт бюджета FreeLLMAPI: зарезервировать оценённый бюджет с запасом.
+    if (provider === SLOT_FREELLM) {
+      const need = typeof reservedBudget === 'number' ? reservedBudget : 0;
+      const q = this._quotas.freellmapi ?? {};
+      if (typeof q.estimatedRemainingTokens === 'number') {
+        if (this._freellmapiReservedTokens + this._freellmapiReserve(need) > q.estimatedRemainingTokens) {
+          throw Object.assign(new Error('Недостаточно квоты FreeLLMAPI'), { statusCode: 409 });
+        }
+      } else if (need > HIGH_BUDGET_TOKENS) {
+        // Неизвестный остаток — консервативная политика: не брать задачи с высоким бюджетом.
+        throw Object.assign(new Error('Высокий бюджет при неизвестной квоте FreeLLMAPI'), { statusCode: 409 });
+      }
+      this._freellmapiReservedTokens += this._freellmapiReserve(need);
+    }
+
+    const updated = {
+      ...task,
+      slot,
+      assignedAt: Date.now(),
+      reservedBudget,
+      attemptNumber,
+      status: 'running',
+      updatedAt: Date.now(),
+    };
+    this.db.prepare('UPDATE tasks SET status=?,data=? WHERE id=?').run(updated.status, JSON.stringify(updated), id);
+    return updated;
+  }
+
+  /** Освободить назначение задачи (вернуть в pending, сбросить слот/бюджет). */
+  release(id) {
+    const task = this.get(id);
+    if (task.status !== 'running') return task;
+    if (task.slot === SLOT_FREELLM && typeof task.reservedBudget === 'number') {
+      this._freellmapiReservedTokens = Math.max(
+        0,
+        this._freellmapiReservedTokens - this._freellmapiReserve(task.reservedBudget),
+      );
+    }
+    const updated = {
+      ...task,
+      status: 'pending',
+      slot: null,
+      assignedAt: null,
+      reservedBudget: null,
+      attemptNumber: null,
+      updatedAt: Date.now(),
+    };
+    this.db.prepare('UPDATE tasks SET status=?,data=? WHERE id=?').run(updated.status, JSON.stringify(updated), id);
+    return updated;
+  }
+
+  /**
+   * Восстановление без дублей после падения.
+   * Сверяет живые процессы (liveUnits) и результаты попыток, освобождает
+   * зависшие назначения/резервы. Рестарт не запускает дубль running-задачи.
+   * liveUnits — идентификаторы systemd unit, которые ещё активны.
+   */
+  reconcileAssignments({ liveUnits = [] } = {}) {
+    const released = [];
+    for (const task of this.list().filter((t) => t.status === 'running')) {
+      const attempt = task.attempts.at(-1);
+      const unit = attempt?.unit;
+      const hasResult = attempt ? this.attemptResult(task.id, attempt.number) !== null : false;
+      // Живой процесс или уже финализированный результат — не трогаем.
+      if (liveUnits.includes(unit) || hasResult) continue;
+      released.push(this.release(task.id));
+    }
+    return released;
+  }
+
+  /** Кэшировать квоты провайдеров (FreeLLMAPI / NVIDIA) для локального учёта. */
+  setQuotas(quotas) {
+    this._quotas = quotas ?? {};
+  }
+
+  /** Кэшировать готовность провайдеров. */
+  setReadiness(readiness) {
+    this._readiness = readiness ?? {};
+  }
+
+  /** Задать список провайдеров явно (переопределяет _defaultProviders). */
+  setProviders(providers) {
+    this._providers = providers;
+  }
+
+  /** Текущий зарезервированный бюджет FreeLLMAPI (токены). */
+  freellmapiReservedTokens() {
+    return this._freellmapiReservedTokens;
+  }
+
+  /** Включён ли второй слот FreeLLMAPI. */
+  isFreellmapiEnabled() {
+    return this.freellmapiEnabled;
+  }
+
   lock() {
     this.mutex = new DatabaseSync(`${this.file}.lock`);
     this.mutex.exec('PRAGMA busy_timeout=0; CREATE TABLE IF NOT EXISTS mutex (id); BEGIN EXCLUSIVE;');
@@ -60,9 +306,6 @@ export class Store {
       .prepare('SELECT data FROM tasks ORDER BY COALESCE(queue_at, created), rowid')
       .all()
       .map((r) => JSON.parse(r.data));
-  }
-  next() {
-    return this.list().find((t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= Date.now());
   }
   add(project, text, queueAt = null, queueGeneration = null) {
     const devId = parseTaskText(text);

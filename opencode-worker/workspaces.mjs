@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { git, run } from './process.mjs';
 
 /** Не скачиваем историю tools заново для каждой задачи; клон остаётся независимым от основной копии. */
 export async function prepareTools(repo, worktree = repo) {
   const args = ['-C', worktree, 'submodule', 'update', '--init'];
   const reference = path.join(repo, 'tools');
+  // Второй worktree того же клона (другой слот) берёт объекты tools из основной копии: сети не нужно,
+  // а после --dissociate клон не зависит от её object store.
   if (worktree !== repo && fs.existsSync(path.join(reference, '.git')))
     args.push('--reference', reference, '--dissociate');
   args.push('--', 'tools');
@@ -26,5 +29,56 @@ export async function prepareWorkspaces(repo, worktree) {
   const helper = path.join(repo, 'scripts', 'worktree-workspaces.mjs');
   if (!fs.existsSync(helper)) return ''; // Другие проекты используют собственные правила зависимостей.
   const { linkWorkspaces } = await import(pathToFileURL(helper).href);
+  // Ссылки @tfc/* создаются в своём node_modules worktree: у двух worktree одного клона они разные,
+  // поэтому слоты не подменяют друг другу пакеты своей ветки.
   return linkWorkspaces(worktree);
+}
+
+/**
+ * Замок на общую основную копию: её готовят оба слота (NVIDIA и FreeLLMAPI), поэтому fetch, merge и
+ * npm ci нельзя выполнять одновременно — второй слот ждёт первый. Замок — каталог в общем git-каталоге
+ * копии: mkdir атомарен, а путь видят оба слота (в PrivateTmp у каждого unit свой /tmp, там не видно).
+ */
+export async function withMainCloneLock(repo, fn, { timeoutMs = 1200000, staleMs = 1800000, onWait } = {}) {
+  const lock = path.join(await commonGitDir(repo), 'ocw-main.lock');
+  const deadline = Date.now() + timeoutMs;
+  let waited = false;
+  for (;;) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      // Замок владельца, который не вышел: снимаем только по возрасту, свежий замок ждём.
+      let age = 0;
+      try {
+        age = Date.now() - fs.statSync(lock).mtimeMs;
+      } catch {
+        age = 0;
+      }
+      if (age > staleMs) {
+        fs.rmSync(lock, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error('Основная копия занята другой подготовкой — повторите запуск позже');
+      if (!waited) {
+        waited = true;
+        onWait?.();
+      }
+      await delay(1000);
+    }
+  }
+  try {
+    fs.writeFileSync(path.join(lock, 'owner'), `pid ${process.pid}\n`, { mode: 0o600 });
+    return await fn();
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+/** Общий git-каталог копии: у worktree это каталог основной копии — замок один на клон. */
+async function commonGitDir(repo) {
+  const { stdout } = await git(repo, 'rev-parse', '--git-common-dir');
+  const dir = stdout.trim();
+  return path.isAbsolute(dir) ? dir : path.join(repo, dir);
 }
