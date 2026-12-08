@@ -37,6 +37,28 @@ import {
 } from './freellmapi.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
+import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
+
+/** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
+let versionCache;
+/** Прочитать версию из package.json рядом с этим файлом (null — файла нет или он битый). */
+function readVersion() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+    const version = typeof parsed.version === 'string' ? parsed.version.trim() : '';
+    return version || null;
+  } catch {
+    return null;
+  }
+}
+/**
+ * Версия воркера: семвер из package.json рядом с кодом (например, 0.4.1), без SHA.
+ * Читается в рантайме один раз и отдаётся в /status и в снимок.
+ */
+export function workerVersion() {
+  if (versionCache === undefined) versionCache = readVersion();
+  return versionCache;
+}
 
 /** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
 function readProgress(dir) {
@@ -81,31 +103,10 @@ export const REASONS = {
 /** Dev-задача, куда уходит отчёт об анализе после обновления Open Code CLI. */
 export const OPENCODE_UPDATE_DEV_TASK = 611;
 
-/** Цель обновления: конкретная версия (semver) или тег npm `latest`. */
-const LATEST_VERSION = 'latest';
-const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
-
 /** Цель обновления подходит для установки: версия или тег latest. */
 function isUpdateTarget(value) {
   const target = String(value ?? '').trim();
   return target === LATEST_VERSION || VERSION_PATTERN.test(target);
-}
-
-/** Сравнение семверов: -1 — первая старше, 1 — новее, 0 — равны. */
-function compareVersions(left, right) {
-  const parse = (value) =>
-    String(value ?? '')
-      .replace(/^v/i, '')
-      .split(/[-+]/)[0]
-      .split('.')
-      .map((part) => Number(part) || 0);
-  const a = parse(left);
-  const b = parse(right);
-  for (let i = 0; i < 3; i += 1) {
-    const diff = (a[i] ?? 0) - (b[i] ?? 0);
-    if (diff) return diff > 0 ? 1 : -1;
-  }
-  return 0;
 }
 
 export class Worker {
@@ -165,6 +166,20 @@ export class Worker {
       jobId: null,
       checking: false,
     };
+    /**
+     * Проверка обновления самого воркера: сравнение своей версии с целевой (semver) из конфига.
+     * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
+     */
+    this.workerUpdate = {
+      enabled: Boolean(config.workerUpdate?.enabled),
+      targetVersion: config.workerUpdate?.targetVersion ?? null,
+      checkedAt: null,
+      current: null,
+      latest: null,
+      available: false,
+      message: null,
+      error: null,
+    };
     /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
     this.networkCheckedAt = 0;
     this.networkAvailable = true;
@@ -189,6 +204,8 @@ export class Worker {
   status() {
     const tasks = this.store.list();
     return {
+      version: workerVersion(),
+      update: this.workerUpdateState(),
       paused: this.store.paused() || Boolean(this.model.waiting),
       resources: this.sample,
       error: this.error,
@@ -435,6 +452,8 @@ export class Worker {
     const activeByProvider = this.activeByProvider(tasks);
     return {
       host: os.hostname(),
+      version: workerVersion(),
+      update: this.workerUpdateState(),
       model: this.config.model || null,
       modelReady: (await this.providerReady()) || false,
       models: this.modelsSnapshot(),
@@ -1244,6 +1263,59 @@ export class Worker {
       checking: state.checking,
       pending: this.scheduler ? this.scheduler.opencodeUpdates(OPENCODE_UPDATE_STATUSES.queued).length : 0,
     };
+  }
+  /**
+   * Состояние проверки обновления самого воркера — для /status и снимка.
+   * Показывает, что воркер отстаёт от целевой версии: само обновление выполняет владелец установки.
+   */
+  workerUpdateState() {
+    const state = this.workerUpdate;
+    return {
+      enabled: state.enabled,
+      targetVersion: state.targetVersion,
+      checkedAt: state.checkedAt,
+      current: state.current,
+      latest: state.latest,
+      available: state.available,
+      message: state.message,
+      error: state.error,
+    };
+  }
+  /**
+   * Проверка обновления самого воркера: сравнение текущей версии с целевой (семвер) из конфига.
+   * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
+   * Ошибка не роняет воркер — она попадает в состояние (error), доступность обновления — false.
+   */
+  async checkWorkerUpdate() {
+    const state = this.workerUpdate;
+    if (!state.enabled) return { skipped: 'disabled' };
+    const now = Date.now();
+    try {
+      const current = workerVersion();
+      if (!current) throw new Error('Не удалось прочитать версию воркера');
+      const target = state.targetVersion ?? null;
+      const latest = target ? String(target).trim() : null;
+      const available = latest ? compareVersions(latest, current) > 0 : false;
+      this.workerUpdate = {
+        ...this.workerUpdate,
+        checkedAt: now,
+        current,
+        latest,
+        available,
+        message: available ? `Доступно обновление до ${latest}` : null,
+        error: null,
+      };
+      return { ok: true, available, current, latest };
+    } catch (e) {
+      this.workerUpdate = {
+        ...this.workerUpdate,
+        checkedAt: now,
+        available: false,
+        message: null,
+        error: e.message,
+      };
+      return { ok: false, error: e.message };
+    }
   }
   /** Каталог журнала и снимка обновления CLI: отдельный от каталогов попыток очереди. */
   opencodeUpdateDir() {

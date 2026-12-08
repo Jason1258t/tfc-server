@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { run } from './process.mjs';
 import { checkCommand } from './protected-paths.mjs';
+import { LATEST_VERSION, VERSION_PATTERN } from './version.mjs';
 
 const STORE_VERSION = 1;
 const MAX_JOBS = 200;
@@ -17,9 +18,6 @@ const truncate = (s, n) => (typeof s === 'string' && s.length > n ? `…${s.slic
 export const OPENCODE_UPDATE_KIND = 'opencode-update';
 /** Статусы задания обновления: ждёт владельца → версия установлена (ждёт анализа). */
 export const OPENCODE_UPDATE_STATUSES = { queued: 'queued-owner', applied: 'applied' };
-/** Цель обновления: конкретная версия (semver) или тег npm `latest`. */
-const LATEST_VERSION = 'latest';
-const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
 export class Scheduler {
   constructor(config) {

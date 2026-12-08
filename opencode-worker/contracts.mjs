@@ -14,7 +14,7 @@ import { execFileSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
 import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
-import { Worker } from './worker.mjs';
+import { Worker, workerVersion } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { detectLoop } from './loop.mjs';
 import { safeEndpoint, networkFailure, isNetworkFailure, probeNetwork, retrySafety } from './net.mjs';
@@ -85,7 +85,7 @@ function makeOpencode(root, session) {
 }
 
 /** Изолированный worker: своя очередь, свой каталог, свой проект. */
-function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000, tracker = null } = {}) {
+function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000, tracker = null, extra = {} } = {}) {
   const stateDir = path.join(temp, 'control');
   const agentHome = path.join(temp, 'agent');
   fs.mkdirSync(path.join(agentHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
@@ -107,6 +107,7 @@ function makeWorker(temp, { repo, opencode = 'opencode', timeoutMs = 1000, track
         timeoutMs,
         idleTimeoutMs: 3600000,
         pollMs: 250,
+        ...extra,
       },
       null,
       2,
@@ -242,6 +243,49 @@ try {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');
     return 'api.mjs разобран';
+  });
+
+  await step('Обновление', 'Проверка обновления воркера сравнивает версии, сеть не нужна', async () => {
+    const current = workerVersion();
+    assert.ok(current, 'версия воркера должна читаться из package.json рядом с кодом');
+    // Старый конфиг без раздела workerUpdate: проверка выключена, ничего не ломается
+    const old = makeWorker(path.join(temp, 'update-off'), { repo });
+    assert.equal(old.config.workerUpdate.enabled, false, 'по умолчанию проверка выключена');
+    assert.equal(old.config.workerUpdate.checkMs, 3600000, 'интервал проверки по умолчанию — час');
+    await old.worker.checkWorkerUpdate();
+    const off = old.worker.status().update;
+    assert.equal(off.enabled, false);
+    assert.equal(off.available, false, 'выключенная проверка не обещает обновление');
+    assert.equal(off.message, null);
+    old.worker.store.close();
+    // Цель новее текущей версии: обновление доступно, в сообщении — целевая версия
+    const next = makeWorker(path.join(temp, 'update-on'), {
+      repo,
+      extra: { workerUpdate: { enabled: true, targetVersion: '99.0.0', checkMs: 3600000 } },
+    });
+    await next.worker.checkWorkerUpdate();
+    const on = next.worker.status().update;
+    assert.equal(on.enabled, true);
+    assert.equal(on.current, current, 'текущая версия — из package.json');
+    assert.equal(on.latest, '99.0.0');
+    assert.equal(on.available, true, 'целевая версия новее текущей — обновление доступно');
+    assert.match(on.message ?? '', /99\.0\.0/, 'в сообщении видна целевая версия');
+    assert.ok(on.checkedAt > 0, 'момент проверки записан');
+    // Снимок воркера отдаёт то же состояние
+    const shot = await next.worker.snapshot();
+    assert.deepEqual(shot.update, on, 'снимок отдаёт то же состояние проверки');
+    next.worker.store.close();
+    // Без цели обновление не предлагается
+    const noTarget = makeWorker(path.join(temp, 'update-notarget'), {
+      repo,
+      extra: { workerUpdate: { enabled: true, targetVersion: null, checkMs: 3600000 } },
+    });
+    await noTarget.worker.checkWorkerUpdate();
+    const none = noTarget.worker.status().update;
+    assert.equal(none.available, false, 'без целевой версии обновление не предлагается');
+    assert.equal(none.message, null);
+    noTarget.worker.store.close();
+    return `версия ${current}, цель 99.0.0 — обновление доступно; без цели и без флага — не предлагается`;
   });
 
   await step('Зависимости', 'Worktree загружает пакеты своей ветки и восстанавливает ссылки', async () => {

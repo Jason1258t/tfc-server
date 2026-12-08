@@ -52,5 +52,10 @@
     "enabled": false,
     "intervalMs": 86400000,
     "targetVersion": null
+  },
+  "workerUpdate": {
+    "enabled": false,
+    "targetVersion": null,
+    "checkMs": 3600000
   }
 }

@@ -73,6 +73,18 @@ function snapshotCycle() {
     });
 }
 snapshotCycle();
+// Проверка обновления самого воркера: сравнение версий, без сети — свой цикл, тик ресурсов не ждёт
+let updateTimer;
+const updateCheckMs = config.workerUpdate?.checkMs ?? 3600000;
+function updateCycle() {
+  worker
+    .checkWorkerUpdate()
+    .catch((e) => console.error(`Ошибка проверки обновления воркера: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) updateTimer = setTimeout(updateCycle, updateCheckMs);
+    });
+}
+updateCycle();
 // Планировщик заданий (ocw schedule): локальный цикл, без сети
 let scheduleTimer;
 function scheduleCycle() {
@@ -96,6 +108,7 @@ async function shutdown() {
   clearTimeout(trackerTimer);
   clearTimeout(snapshotTimer);
   clearTimeout(scheduleTimer);
+  clearTimeout(updateTimer);
   server.close();
   server.closeIdleConnections();
   await worker.shutdown();

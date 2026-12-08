@@ -35,6 +35,7 @@ const REQUIRED = [
   'protected-paths.json',
   'protected-paths.mjs',
   'scheduler.mjs',
+  'version.mjs',
   'update.sh',
   'setup-tools.sh',
   'self-update.sh',

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { catalogUrl, chatUrl } from './model.mjs';
+import { VERSION_PATTERN } from './version.mjs';
 
 export const defaultConfigPath = () => process.env.OCW_CONFIG ?? path.join(os.homedir(), '.config/ocw/config.json');
 export function loadConfig(file = defaultConfigPath()) {
@@ -164,6 +165,31 @@ export function loadConfig(file = defaultConfigPath()) {
     if (auto.targetVersion !== null && typeof auto.targetVersion !== 'string')
       throw new Error('openCodeAutoUpdate.targetVersion: string или null');
   }
+  // Валидация workerUpdate (опциональная секция): без неё проверка обновлений выключена,
+  // старый конфиг работает как раньше. Поля с умолчаниями: enabled false, targetVersion null, checkMs 1 час.
+  const workerUpdateRaw = raw.workerUpdate;
+  if (workerUpdateRaw !== undefined) {
+    if (!workerUpdateRaw || typeof workerUpdateRaw !== 'object' || Array.isArray(workerUpdateRaw))
+      throw new Error('workerUpdate: объект');
+    if (workerUpdateRaw.enabled !== undefined && typeof workerUpdateRaw.enabled !== 'boolean')
+      throw new Error('workerUpdate.enabled: boolean');
+    if (
+      workerUpdateRaw.checkMs !== undefined &&
+      (!Number.isInteger(workerUpdateRaw.checkMs) || workerUpdateRaw.checkMs <= 0)
+    )
+      throw new Error('workerUpdate.checkMs: целое число > 0');
+    if (workerUpdateRaw.targetVersion !== undefined && workerUpdateRaw.targetVersion !== null) {
+      if (typeof workerUpdateRaw.targetVersion !== 'string')
+        throw new Error('workerUpdate.targetVersion: string или null');
+      if (!VERSION_PATTERN.test(workerUpdateRaw.targetVersion.trim()))
+        throw new Error('workerUpdate.targetVersion: semver (например, 0.5.0)');
+    }
+  }
+  config.workerUpdate = {
+    enabled: workerUpdateRaw?.enabled ?? false,
+    targetVersion: workerUpdateRaw?.targetVersion ?? null,
+    checkMs: workerUpdateRaw?.checkMs ?? 3600000,
+  };
   new RegExp(config.minecraftPattern, 'i');
   config.file = path.resolve(file);
   config.stateDir = path.resolve(config.stateDir);
