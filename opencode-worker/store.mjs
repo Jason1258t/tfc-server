@@ -35,6 +35,29 @@ export class Store {
       CREATE TABLE IF NOT EXISTS attempt_results (task_id TEXT NOT NULL, number INTEGER NOT NULL,
         outcome TEXT NOT NULL, reason TEXT, result TEXT NOT NULL, finalized_at INTEGER NOT NULL,
         PRIMARY KEY (task_id, number));`);
+    // Агрегированная статистика по моделям: собрана обёрткой воркера (не агентскими инструкциями).
+    // Одна запись на завершённую попытку; ключ агрегации — модель.
+    if (
+      !this.db
+        .prepare('pragma table_info(model_stats)')
+        .all()
+        .some((c) => c.name === 'model')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS model_stats (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          model TEXT NOT NULL,
+          tokens TEXT,
+          tool_calls INTEGER DEFAULT 0,
+          errors INTEGER DEFAULT 0,
+          tool_errors INTEGER DEFAULT 0,
+          delays INTEGER DEFAULT 0,
+          duration_ms INTEGER DEFAULT 0,
+          outcome TEXT NOT NULL,
+          recorded_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_stats_model ON model_stats(model);`,
+      );
     // Порядок очереди — queued_at из трекера; колонка добавляется базам, созданным до синхронизации порядка
     if (
       !this.db
@@ -404,5 +427,65 @@ export class Store {
           finalizedAt: row.finalized_at,
         };
       });
+  }
+  /** Записать статистику одной завершённой попытки модели (собранную обёрткой воркера). */
+  recordModelStats({ model, tokens, toolCalls, errors, toolErrors, delays, durationMs, outcome } = {}) {
+    if (!model) return;
+    this.db
+      .prepare(
+        'INSERT INTO model_stats (model,tokens,tool_calls,errors,tool_errors,delays,duration_ms,outcome,recorded_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      )
+      .run(
+        model,
+        tokens ? JSON.stringify(tokens) : null,
+        typeof toolCalls === 'number' ? toolCalls : 0,
+        typeof errors === 'number' ? errors : 0,
+        typeof toolErrors === 'number' ? toolErrors : 0,
+        typeof delays === 'number' ? delays : 0,
+        typeof durationMs === 'number' ? durationMs : 0,
+        outcome,
+        Date.now(),
+      );
+  }
+  /** Агрегированная статистика по моделям: попытки, токены, ошибки, задержки, время. */
+  modelStats() {
+    const rows = this.db
+      .prepare(
+        `SELECT model,
+          COUNT(*) AS attempts,
+          SUM(CASE WHEN outcome='completed' THEN 1 ELSE 0 END) AS completed,
+          SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END) AS failed,
+          SUM(tool_calls) AS tool_calls,
+          SUM(errors) AS errors,
+          SUM(tool_errors) AS tool_errors,
+          SUM(delays) AS delays,
+          SUM(duration_ms) AS duration_ms,
+          MAX(recorded_at) AS last_at
+        FROM model_stats
+        GROUP BY model
+        ORDER BY attempts DESC`,
+      )
+      .all();
+    return rows.map((row) => {
+      let tokens = null;
+      try {
+        tokens = JSON.parse(row.tokens);
+      } catch {
+        tokens = null;
+      }
+      return {
+        model: row.model,
+        attempts: row.attempts,
+        completed: row.completed,
+        failed: row.failed,
+        tokens,
+        toolCalls: row.tool_calls || 0,
+        errors: row.errors || 0,
+        toolErrors: row.tool_errors || 0,
+        delays: row.delays || 0,
+        durationMs: row.duration_ms || 0,
+        lastAt: row.last_at,
+      };
+    });
   }
 }

@@ -50,6 +50,7 @@ export function createApi(worker, scheduler = null) {
         if (url.pathname === '/status') return reply(200, worker.status());
         if (url.pathname === '/resources') return reply(200, worker.resources());
         if (url.pathname === '/model') return reply(200, worker.modelState());
+        if (url.pathname === '/stats') return reply(200, worker.store.modelStats());
         if (url.pathname === '/tasks') {
           const status = url.searchParams.get('status');
           return reply(

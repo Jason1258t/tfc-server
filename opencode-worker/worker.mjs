@@ -519,6 +519,7 @@ export class Worker {
           };
         }),
       opencode: this.opencodeUpdateState(),
+      stats: this.store.modelStats(),
       history: tasks
         .flatMap((t) =>
           t.attempts
@@ -1825,6 +1826,20 @@ export class Worker {
         error: `Попытка прервана без результата (systemd: ${state.Result ?? 'неизвестно'})`,
         retryable: false,
       };
+    }
+    // Статистика модели, собранная обёрткой воркера за эту попытку (токены, ошибки, задержки, время).
+    const modelStats = result?.modelStats;
+    if (modelStats) {
+      this.store.recordModelStats({
+        model: `${attempt.provider}:${attempt.model}`,
+        tokens: modelStats.tokens,
+        toolCalls: modelStats.toolCalls,
+        errors: modelStats.errors,
+        toolErrors: modelStats.toolErrors,
+        delays: modelStats.delays,
+        durationMs: modelStats.durationMs,
+        outcome: result.ok ? 'completed' : 'failed',
+      });
     }
     const unitResult = state.Result ?? '';
     const outcome = result.ok ? 'completed' : 'failed';
