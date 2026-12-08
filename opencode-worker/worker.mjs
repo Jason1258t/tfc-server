@@ -1809,7 +1809,8 @@ export class Worker {
         });
         this.finalizeAttempt(failed, attempt, { outcome: 'failed', reason, error: message });
         this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
-        this.trackOutcome(failed, this.agentStarted(attempt));
+        // Упавшая задача возвращается в «Надо», даже если агент уже начал работу — иначе она остаётся «В работе»
+        this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
         await this.afterFailure(failed, attempt);
       } else this.store.update(task.id, { attempts: task.attempts });
       return;
