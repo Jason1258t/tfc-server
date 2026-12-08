@@ -23,9 +23,13 @@
 set -Eeuo pipefail
 shopt -s inherit_errexit
 umask 077
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 
 CODE_DIR="${CODE_DIR:-/opt/opencode-worker}"
 CONTROL_DIR="${CONTROL_DIR:-/var/lib/ocworker/control}"
+# Root никогда не пишет служебные файлы в каталог, которым управляет агент.
+UPDATE_STATE_DIR="${UPDATE_STATE_DIR:-/var/lib/ocw-updater}"
+UPDATER_CODE_DIR="${UPDATER_CODE_DIR:-/opt/ocw-updater}"
 WORKER_USER="${WORKER_USER:-ocworker}"
 WORKER_HOME="${WORKER_HOME:-/var/lib/ocworker/agent}"
 API_URL="${API_URL:-http://127.0.0.1:8790}"
@@ -43,7 +47,18 @@ require_root() { [[ $(id -u) -eq 0 ]] || fail "скрипт требует root 
 
 api_token() {
   [[ -f "$TOKEN_FILE" ]] || fail "токен API не найден: $TOKEN_FILE"
-  node -e 'const p=process.argv[1];const fs=require("fs");console.log(JSON.parse(fs.readFileSync(p,"utf8")).token)' "$TOKEN_FILE"
+  node --input-type=module - "$TOKEN_FILE" "$WORKER_HOME" "$SCRIPT_DIR" <<'JS'
+import { pathToFileURL } from 'node:url';
+try {
+  const { readWorkerJson } = await import(pathToFileURL(process.argv[4] + '/worker-files.mjs'));
+  const client = readWorkerJson(process.argv[2], 'клиентский файл', process.argv[3]);
+  if (typeof client.token !== 'string' || !client.token) throw new Error('Нет токена');
+  process.stdout.write(client.token);
+} catch {
+  console.error('Не удалось безопасно прочитать токен API внутри HOME worker');
+  process.exitCode = 1;
+}
+JS
 }
 
 # Доступен ли API (HTTP 2xx), без прерывания скрипта.
@@ -161,7 +176,7 @@ BACKUP_DIR=""
 
 backup_state() {
   local stamp; stamp="$(date +%Y%m%d-%H%M%S-%N)"
-  BACKUP_DIR="$CONTROL_DIR/backups/update-$stamp"
+  BACKUP_DIR="$UPDATE_STATE_DIR/backups/update-$stamp"
   mkdir -p "$BACKUP_DIR"
   log "бэкап в $BACKUP_DIR"
   # Код службы
@@ -178,18 +193,37 @@ backup_state() {
 # Онлайн-снимок SQLite учитывает WAL; копирование отдельных db/wal/shm небезопасно.
 backup_database() {
   [[ -f "$CONTROL_DIR/queue.db" ]] || return 0
-  node --input-type=module - "$CONTROL_DIR/queue.db" "$BACKUP_DIR/queue.db" <<'JS'
+  # SQLite открывает WAL/SHM рядом с базой; чтение идёт с правами worker, не root.
+  run_as_worker node --input-type=module - "$CONTROL_DIR/queue.db" > "$BACKUP_DIR/queue.db" <<'JS'
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-const db = new DatabaseSync(process.argv[2]);
+const file = process.argv[2];
+const control = path.dirname(file);
+if (fs.realpathSync(control) !== path.resolve(control) || !fs.lstatSync(control).isDirectory() ||
+    !fs.lstatSync(file).isFile() || fs.realpathSync(file) !== path.resolve(file))
+  throw new Error('База очереди должна быть обычным файлом без ссылок в controlDir');
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-db-backup-'));
+const destination = path.join(temporary, 'queue.db');
+const db = new DatabaseSync(file, { readOnly: true });
 try {
   db.exec('PRAGMA busy_timeout=10000');
-  db.exec("VACUUM INTO '" + process.argv[3].replaceAll("'", "''") + "'");
-} finally { db.close(); }
+  db.exec("VACUUM INTO '" + destination.replaceAll("'", "''") + "'");
+  process.stdout.write(fs.readFileSync(destination));
+} finally { db.close(); fs.rmSync(temporary, { recursive: true, force: true }); }
 JS
 }
 
 # Живая очередь продолжает получать результаты; откат кода не откатывает её данные.
 rollback() {
+  if [[ "${UPDATER_MOVED:-0}" == 1 ]]; then
+    log "откат кода обновляющего сервиса: $OLD_UPDATER_DIR"
+    if [[ -d "$UPDATER_CODE_DIR" ]]; then
+      mv "$UPDATER_CODE_DIR" "$UPDATER_CODE_DIR.failed-$(date +%s)-$$" || return 1
+    fi
+    mv "$OLD_UPDATER_DIR" "$UPDATER_CODE_DIR" || return 1
+  fi
   if [[ "${CODE_MOVED:-0}" == 1 ]]; then
     log "откат кода: $OLD_DIR"
     if [[ -d "$CODE_DIR" ]]; then
@@ -214,6 +248,7 @@ finish_update() {
     if [[ $? != 0 ]]; then log "ОШИБКА ОТКАТА: требуется проверка владельцем; очередь оставлена в паузе"; fi
   fi
   if [[ -n "${WORK_DIR:-}" ]]; then rm -rf "$WORK_DIR"; fi
+  if [[ -n "${UPDATER_STAGING_DIR:-}" && -d "$UPDATER_STAGING_DIR" ]]; then rm -rf "$UPDATER_STAGING_DIR"; fi
   if [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then rm -rf "$STAGING_DIR"; fi
   exit "$status"
 }
@@ -231,8 +266,8 @@ prepare_code() {
   # Копируем только код службы (как install.sh копирует *.mjs)
   local staging="$STAGING_DIR"
   cp "$work/repo/server/opencode-worker/"*.mjs "$staging/"
-  cp "$work/repo/server/opencode-worker/update.sh" "$work/repo/server/opencode-worker/setup-tools.sh" "$work/repo/server/opencode-worker/self-update.sh" "$staging/"
-  chmod 755 "$staging/update.sh" "$staging/setup-tools.sh" "$staging/self-update.sh"
+  cp "$work/repo/server/opencode-worker/update.sh" "$work/repo/server/opencode-worker/setup-tools.sh" "$work/repo/server/opencode-worker/self-update.sh" "$work/repo/server/opencode-worker/updater-install.sh" "$staging/"
+  chmod 755 "$staging/update.sh" "$staging/setup-tools.sh" "$staging/self-update.sh" "$staging/updater-install.sh"
   cp "$work/repo/server/opencode-worker/README.md" "$staging/"
   cp "$work/repo/server/opencode-worker/config.example.json" "$work/repo/server/opencode-worker/package.json" "$staging/"
   cp "$work/repo/server/opencode-worker/protected-paths.json" "$work/repo/server/opencode-worker/tools.json" "$work/repo/server/opencode-worker/tools.example.json" "$staging/"
@@ -245,7 +280,7 @@ prepare_code() {
 # ---------- SHA manifest обновления ----------
 
 write_manifest() {
-  local manifest_dir="$CONTROL_DIR/updates"
+  local manifest_dir="$UPDATE_STATE_DIR/updates"
   mkdir -p "$manifest_dir"
   local file="$manifest_dir/update-$(date +%Y%m%d-%H%M%S-%N).json"
   cat > "$file" <<EOF
@@ -320,13 +355,14 @@ EOF
   fi
 
   # Один координатор на каталог состояния; fd остаётся открыт до выхода.
-  mkdir -p "$CONTROL_DIR"
-  exec 9>"$CONTROL_DIR/update.lock"
+  install -d -o root -g root -m 700 "$UPDATE_STATE_DIR"
+  exec 9>"$UPDATE_STATE_DIR/update.lock"
   flock -n 9 || fail "другое обновление уже выполняется"
   local status_body; status_body="$(api_status_safe)"
   PAUSED_BEFORE="$(api_paused "$status_body")" || fail "не удалось определить исходную паузу"
   PAUSED_SET=0
   CODE_MOVED=0
+  UPDATER_MOVED=0
   COMMITTED=0
   trap finish_update EXIT
   trap 'exit 130' INT
@@ -372,9 +408,21 @@ EOF
     log "пауза снята (до обновления не была в паузе)"
   fi
 
+  # Новый updater готовится из того же проверенного root-выпуска. Текущий процесс
+  # не перезапускаем: он сначала должен сохранить terminal job, потом загрузит новый код.
+  if [[ -d "$UPDATER_CODE_DIR" ]]; then
+    UPDATER_STAGING_DIR="$(mktemp -d "$(dirname "$UPDATER_CODE_DIR")/.ocw-updater.XXXXXX")"
+    bash "$CODE_DIR/updater-install.sh" --stage "$UPDATER_STAGING_DIR"
+    OLD_UPDATER_DIR="$UPDATER_CODE_DIR.pre-update-$(date +%s)-$$"
+    mv "$UPDATER_CODE_DIR" "$OLD_UPDATER_DIR"
+    UPDATER_MOVED=1
+    mv "$UPDATER_STAGING_DIR" "$UPDATER_CODE_DIR"
+  fi
+
   write_manifest "успешно"
   COMMITTED=1
   rm -rf "$OLD_DIR"
+  if [[ "${UPDATER_MOVED:-0}" == 1 ]]; then rm -rf "$OLD_UPDATER_DIR"; fi
   log "Обновление службы завершено успешно: ревизия $REVISION, API готов, пауза восстановлена."
 }
 

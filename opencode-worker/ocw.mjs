@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { update, selfUpdate } from './update.mjs';
+import { updaterRequest, updaterSocket, validateUpdateRequest, waitUpdateJob } from './updater-client.mjs';
 
 /** Клиент к API воркера: общая проверка URL и токена. */
 function clientConfig(flags) {
@@ -63,8 +63,8 @@ const help = `Очередь OpenCode Worker
   ocw export ID [--attempt N] [--out FILE] [--include-archive] — архив артефактов попытки
   ocw restore ID [--attempt N] — восстановить worktree отменённой попытки из её архива
   ocw model [--check] — модель NVIDIA и каталог провайдера; --check — обновить сейчас
-  ocw admin update --revision SHA [--timeout N] — обновить worker через внешний процесс и дождаться готовности API
-  ocw admin self-update --revision SHA [--timeout N] — обновить worker самостоятельно (вызывает update.sh)
+  ocw admin update --revision SHA [--timeout N] — обновить worker отдельной службой и дождаться результата
+  ocw admin self-update --revision SHA [--timeout N] — то же обновление через привилегированный сервис
   ocw add-next [--current ID] — поставить следующую задачу из очереди после указанной (или текущей running)
   ocw check — проверить подключение к API воркера (GET /status)
   ocw run [--timeout СЕК] [--cwd КАТ] [--] <команда> [аргументы…] — выполнить команду от имени воркера (защищённые пути запрещены)
@@ -120,6 +120,7 @@ async function main() {
         '--stream',
         '--out',
         '--revision',
+        '--socket',
         '--timeout',
         '--cwd',
         '--at',
@@ -151,16 +152,31 @@ async function main() {
     if (id !== 'update' && id !== 'self-update') {
       throw new Error('Подкоманды admin: update, self-update');
     }
-    const revision = flags.revision;
-    if (!revision) throw new Error('Нужна ревизия: --revision <40-значный SHA>');
-    if (!/^[0-9a-f]{40}$/i.test(revision)) {
-      throw new Error('Неверная ревизия: ожидается полный 40-значный SHA (0-9a-f)');
+    const request = validateUpdateRequest({
+      revision: flags.revision,
+      timeout: flags.timeout === undefined ? 60 : Number(flags.timeout),
+    });
+    let read;
+    let job;
+    const local =
+      flags.socket || (!flags.url && !process.env.OCW_URL && !flags.config && !process.env.OCW_CLIENT_CONFIG);
+    if (local) {
+      const socketPath = flags.socket ?? updaterSocket;
+      try {
+        job = await updaterRequest('/jobs', { socketPath, method: 'POST', body: request });
+        read = (jobId) => updaterRequest(`/jobs/${jobId}`, { socketPath });
+      } catch (error) {
+        // Эти ошибки соединения означают, что сервер не мог принять запрос; прочие POST не повторяем.
+        if (flags.socket || !['ENOENT', 'EACCES', 'ECONNREFUSED'].includes(error.code)) throw error;
+      }
     }
-    const timeout = flags.timeout === undefined ? 60 : Number(flags.timeout);
-    if (!Number.isInteger(timeout) || timeout <= 0) {
-      throw new Error('Неверный timeout: ожидается положительное целое число секунд');
+    if (!job) {
+      job = await apiRequest(flags, '/admin/self-update', { method: 'POST', body: request, timeoutMs: 15000 });
+      read = (jobId) => apiRequest(flags, `/admin/update/${jobId}`, { timeoutMs: 10000 });
     }
-    const result = id === 'self-update' ? await selfUpdate({ revision, timeout }) : await update({ revision, timeout });
+    if (!flags.json) console.error(`Обновление принято: ${job.jobId}. Ожидаю завершения…`);
+    const completed = await waitUpdateJob(job, read);
+    const result = { ...completed.result, jobId: completed.jobId, status: completed.status };
     if (flags.json) console.log(JSON.stringify(result, null, 2));
     else if (result.ok) {
       console.log(`Обновление завершено: ревизия ${result.revision}, API готов, ревизия подтверждена`);

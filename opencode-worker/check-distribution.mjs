@@ -38,11 +38,15 @@ const REQUIRED = [
   'update.sh',
   'setup-tools.sh',
   'self-update.sh',
+  'updater.mjs',
+  'worker-files.mjs',
+  'updater-client.mjs',
+  'updater-install.sh',
   'tools.json',
 ];
 // Root-установщик запускается владельцем вручную, а не воркером; его обращения к системным
 // путям — часть штатной установки, поэтому из деструктивного скана он исключён (bash -n всё равно проверяется).
-const SCAN_EXCLUDE = new Set(['install.sh', 'protected-paths.json', 'check-distribution.mjs']);
+const SCAN_EXCLUDE = new Set(['install.sh', 'updater-install.sh', 'protected-paths.json', 'check-distribution.mjs']);
 
 const problems = [];
 const warnings = [];
