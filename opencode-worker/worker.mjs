@@ -874,8 +874,11 @@ export class Worker {
       for (const t of queued) {
         const mine = this.store.list().filter((x) => x.devId === t.id);
         if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
-        if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) continue;
         const lastGeneration = Math.max(0, ...mine.map((x) => x.queueGeneration ?? 0));
+        // Повторная постановка с сайта (вырос queueGeneration) важнее отложенного итога прошлой попытки:
+        // даже если release/note ещё не доставлен в трекер, такую задачу берём снова (#557).
+        const requeued = mine.length && (t.queueGeneration ?? 0) > lastGeneration;
+        if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note') && !requeued) continue;
         if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
         try {
           const created = this.store.add(
