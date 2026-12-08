@@ -20,6 +20,40 @@ export class OpenCodeTree {
     this.onStalled = onStalled;
     this.replayStalls = new Map();
     this.replaying = false;
+    /** Лимит контекста модели, полученный от OpenCode API /api/model, ключ — "providerID/modelId". */
+    this.contextLimitByModel = new Map();
+    /** Ключ текущей моделиleading сессии, чтобы не запрашивать лимит повторно. */
+    this.currentModelKey = null;
+  }
+
+  /** Лимит контекста текущей модели из данных OpenCode (не дублируем свою таблицу лимитов). */
+  async contextLimitFor(model) {
+    if (!model || typeof model.id !== 'string') return null;
+    const key = `${model.providerID ?? ''}/${model.id}`;
+    if (this.contextLimitByModel.has(key)) return this.contextLimitByModel.get(key);
+    let limit = null;
+    try {
+      const { data } = await this.request('/api/model');
+      const entry = Array.isArray(data)
+        ? data.find((m) => String(m.id ?? '') === model.id && String(m.providerID ?? '') === (model.providerID ?? ''))
+        : null;
+      limit = entry?.limit?.context ?? null;
+    } catch {
+      /* OpenCode не отдал каталог моделей — лимит остаётся неизвестным. */
+    }
+    this.contextLimitByModel.set(key, limit);
+    return limit;
+  }
+
+  /** При смене моделиleading сессии запрашиваем у OpenCode её лимит контекста. */
+  noteModel(model) {
+    if (!model || typeof model.id !== 'string') return;
+    const key = `${model.providerID ?? ''}/${model.id}`;
+    if (key === this.currentModelKey) return;
+    this.currentModelKey = key;
+    void this.contextLimitFor(model).then((limit) => {
+      if (!this.closed) this.usage.setContextLimit(limit);
+    });
   }
 
   register(info) {
@@ -54,6 +88,7 @@ export class OpenCodeTree {
     const d = event?.data;
     if (!d) return;
     if (event.type === 'session.created' && this.register({ ...d, id: d.sessionID })) this.seedable.add(d.sessionID);
+    if (d.model) this.noteModel(d.model);
     if (!this.projection.sessions.has(d.sessionID)) return;
     const seq = event?.durable?.seq;
     // До первого обрыва видим самое начало новой работы: этот настоящий seq безопасно пропускает старый журнал.

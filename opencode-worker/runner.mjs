@@ -67,6 +67,7 @@ const progress = {
   steps: 0,
   tokens: null,
   contextTokens: null,
+  contextLimit: null,
   tokenUsageScope: 'session',
   toolCalls: 0,
   lastTools: [],
