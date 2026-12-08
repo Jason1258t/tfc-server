@@ -19,7 +19,7 @@
 #
 #   sudo bash update.sh --revision <полный SHA коммита в main> [--dry-run] [--timeout 60]
 #
-# Код берется из репозитория tfc-plans (как в разделе «Обновление» README).
+# Код берется из репозитория opencode-worker (параметр --repo-url или OCW_WORKER_REPO).
 set -Eeuo pipefail
 shopt -s inherit_errexit
 umask 077
@@ -37,7 +37,7 @@ TOKEN_FILE="${TOKEN_FILE:-$WORKER_HOME/.config/ocw/client.json}"
 TIMEOUT="${TIMEOUT:-60}"
 DRY_RUN=0
 REVISION=""
-REPO_URL="https://github.com/Jason1258t/tfc-plans.git"
+REPO_URL="${OCW_WORKER_REPO:-https://github.com/Jason1258t/opencode-worker.git}"
 
 log() { printf '[ocw-update] %s\n' "$*" >&2; }
 fail() { log "Ошибка: $*"; exit 1; }
@@ -263,14 +263,14 @@ prepare_code() {
   git -C "$work/repo" checkout --detach -q "$REVISION"
   REVISION="$(git -C "$work/repo" rev-parse HEAD)"
   log "выпуск закреплён: $REVISION"
-  # Копируем только код службы (как install.sh копирует *.mjs)
+  # Копируем только код службы из корня клона (как install.sh копирует из корня релиза)
   local staging="$STAGING_DIR"
-  cp "$work/repo/server/opencode-worker/"*.mjs "$staging/"
-  cp "$work/repo/server/opencode-worker/update.sh" "$work/repo/server/opencode-worker/setup-tools.sh" "$work/repo/server/opencode-worker/self-update.sh" "$work/repo/server/opencode-worker/updater-install.sh" "$staging/"
+  cp "$work/repo/"*.mjs "$staging/"
+  cp "$work/repo/update.sh" "$work/repo/setup-tools.sh" "$work/repo/self-update.sh" "$work/repo/updater-install.sh" "$staging/"
   chmod 755 "$staging/update.sh" "$staging/setup-tools.sh" "$staging/self-update.sh" "$staging/updater-install.sh"
-  cp "$work/repo/server/opencode-worker/README.md" "$staging/"
-  cp "$work/repo/server/opencode-worker/config.example.json" "$work/repo/server/opencode-worker/package.json" "$staging/"
-  cp "$work/repo/server/opencode-worker/protected-paths.json" "$work/repo/server/opencode-worker/tools.json" "$work/repo/server/opencode-worker/tools.example.json" "$staging/"
+  cp "$work/repo/README.md" "$staging/"
+  cp "$work/repo/config.example.json" "$work/repo/package.json" "$staging/"
+  cp "$work/repo/protected-paths.json" "$work/repo/tools.json" "$work/repo/tools.example.json" "$staging/"
   printf '%s\n' "$REVISION" > "$staging/REVISION"
   chmod -R a+rX,a-w "$staging"
   printf '%s\n' "$staging"
@@ -307,6 +307,7 @@ main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --revision) REVISION="$2"; shift 2 ;;
+      --repo-url) REPO_URL="$2"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       --timeout) TIMEOUT="$2"; shift 2 ;;
       --code-dir) CODE_DIR="$2"; shift 2 ;;
@@ -317,8 +318,9 @@ main() {
       --token-file) TOKEN_FILE="$2"; shift 2 ;;
       --help|-h)
         cat <<EOF
-Использование: sudo bash $0 --revision <SHA> [--dry-run] [--timeout СЕК]
-  --revision SHA   полный SHA коммита выпуска в главной ветке tfc-plans (обязательно)
+Использование: sudo bash $0 --revision <SHA> [--dry-run] [--timeout СЕК] [--repo-url URL]
+  --revision SHA   полный SHA коммита выпуска в главной ветке opencode-worker (обязательно)
+  --repo-url URL   URL репозитория opencode-worker (по умолчанию OCW_WORKER_REPO или https://github.com/Jason1258t/opencode-worker.git)
   --dry-run        только проверка: репозиторий, SHA, состояние API, без изменений
   --timeout СЕК    таймаут ожидания готовности API (по умолчанию 60)
   --code-dir       каталог кода службы (по умолчанию /opt/opencode-worker)

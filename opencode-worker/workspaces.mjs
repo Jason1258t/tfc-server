@@ -24,9 +24,11 @@ export async function prepareMain(repo, env) {
     throw new Error('npm ci оставил изменения в основной копии — запуск остановлен');
 }
 
-/** Общая с MCP подготовка TFC worktree, в том числе при продолжении старой попытки. */
-export async function prepareWorkspaces(repo, worktree) {
-  const helper = path.join(repo, 'scripts', 'worktree-workspaces.mjs');
+/** Общая с MCP подготовка TFC worktree, в том числе при продолжении старой попытки.
+ * workspacesHelperPath — опциональный путь к вспомогательному скрипту из конфига.
+ * Если файла нет — возвращает '' (как для чужих проектов). */
+export async function prepareWorkspaces(repo, worktree, { workspacesHelperPath } = {}) {
+  const helper = workspacesHelperPath ?? path.join(repo, 'scripts', 'worktree-workspaces.mjs');
   if (!fs.existsSync(helper)) return ''; // Другие проекты используют собственные правила зависимостей.
   const { linkWorkspaces } = await import(pathToFileURL(helper).href);
   // Ссылки @tfc/* создаются в своём node_modules worktree: у двух worktree одного клона они разные,

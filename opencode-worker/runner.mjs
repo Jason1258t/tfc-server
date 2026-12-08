@@ -14,7 +14,7 @@ import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
 import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './recovery.mjs';
-import { createTrackerClient } from './tracker.mjs';
+import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
 import { errorStatus, isNetworkFailure, networkFailure, retrySafety } from './net.mjs';
 
@@ -336,10 +336,11 @@ async function main() {
     }
   }
   // Тот же клиент трекера, что у очереди: запуск отмечает doing, отчёты и журнал идут туда же
-  const tracker = createTrackerClient({
+  const tracker = createTfcPlansTracker({
     url: env.TFC_PACK_URL,
     token: env.TFC_PACK_TOKEN,
     agentName: config.agentName,
+    siteUrl: config.trackerSiteUrl,
   });
   const dev = (method, endpoint, body) => {
     if (!tracker) throw new Error('Не настроен dev tracker');

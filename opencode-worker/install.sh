@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Установка независимого worker; чужие службы и диски не меняются.
+# Установка независимого worker из репозитория opencode-worker; чужие службы и диски не меняются.
 set -euo pipefail
 if [[ $(id -u) != 0 ]]; then echo 'Запустите через sudo bash install.sh' >&2; exit 1; fi
-source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-bash "$source_dir/setup-tools.sh" --install
+
+REPO_URL="${OCW_WORKER_REPO:-${REPO_URL:-https://github.com/Jason1258t/opencode-worker.git}}"
+
 worker_user=ocworker
 worker_root=/var/lib/ocworker
 worker_home=$worker_root/agent
@@ -13,18 +14,27 @@ if ! id "$worker_user" >/dev/null 2>&1; then
   useradd --create-home --home-dir "$worker_home" --shell /bin/bash "$worker_user"
 fi
 worker_uid=$(id -u "$worker_user")
+
+# Клонируем репозиторий opencode-worker и берём код из его корня.
 install -d -m 755 "$worker_code"
-install -m 644 "$source_dir/"*.mjs "$worker_code/"
-install -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" "$source_dir/self-update.sh" "$source_dir/updater-install.sh" "$worker_code/"
-install -m 644 "$source_dir/README.md" "$worker_code/README.md"
-install -m 644 "$source_dir/config.example.json" "$source_dir/package.json" "$worker_code/"
-install -m 644 "$source_dir/protected-paths.json" "$source_dir/tools.json" "$source_dir/tools.example.json" "$worker_code/"
-# Метка установленного выпуска: коммит исходников, а без копии репозитория — версия.
-if git -C "$source_dir" rev-parse HEAD >/dev/null 2>&1; then
-  printf '%s\n' "$(git -C "$source_dir" rev-parse HEAD)" > "$worker_code/REVISION"
+WORKER_CLONE="$(mktemp -d /tmp/ocw-install-clone.XXXXXX)"
+git clone -q "$REPO_URL" "$WORKER_CLONE/repo"
+cp "$WORKER_CLONE/repo/"*.mjs "$worker_code/"
+cp "$WORKER_CLONE/repo/update.sh" "$WORKER_CLONE/repo/setup-tools.sh" "$WORKER_CLONE/repo/self-update.sh" "$WORKER_CLONE/repo/updater-install.sh" "$worker_code/"
+chmod 755 "$worker_code/update.sh" "$worker_code/setup-tools.sh" "$worker_code/self-update.sh" "$worker_code/updater-install.sh"
+cp "$WORKER_CLONE/repo/README.md" "$worker_code/README.md"
+cp "$WORKER_CLONE/repo/config.example.json" "$WORKER_CLONE/repo/package.json" "$worker_code/"
+cp "$WORKER_CLONE/repo/protected-paths.json" "$WORKER_CLONE/repo/tools.json" "$WORKER_CLONE/repo/tools.example.json" "$worker_code/"
+# Установка базовых утилит из настроенных репозиториев (требует root).
+bash "$worker_code/setup-tools.sh --install"
+if [[ -f "$WORKER_CLONE/repo/REVISION" ]]; then
+  cp "$WORKER_CLONE/repo/REVISION" "$worker_code/REVISION"
 else
-  /usr/bin/node -e "const p=require('$worker_code/package.json');process.stdout.write(p.version+'\n')" > "$worker_code/REVISION"
+  git -C "$WORKER_CLONE/repo" rev-parse HEAD > "$worker_code/REVISION" 2>/dev/null || \
+    /usr/bin/node -e "const p=require('$worker_code/package.json');process.stdout.write(p.version+'\n')" > "$worker_code/REVISION"
 fi
+rm -rf "$WORKER_CLONE"
+
 install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_root/control" "$worker_root/projects" "$worker_home"
 install -d -o "$worker_user" -g "$worker_user" -m 700 "$worker_home/.config" "$worker_home/.local" \
   "$worker_home/.local/share" "$worker_home/.local/state" "$worker_home/.cache"
@@ -48,11 +58,7 @@ WRAPPER
 chmod 755 /usr/local/bin/ocw
 as_worker() { runuser -u "$worker_user" -- env HOME="$worker_home" XDG_RUNTIME_DIR="/run/user/$worker_uid" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$worker_uid/bus" PATH="/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin" "$@"; }
-if [[ ! -d "$worker_root/projects/tfc-plans/.git" ]]; then
-  as_worker git clone https://github.com/Jason1258t/tfc-plans.git "$worker_root/projects/tfc-plans"
-fi
-as_worker git -C "$worker_root/projects/tfc-plans" config user.name 'OpenCode Worker'
-as_worker git -C "$worker_root/projects/tfc-plans" config user.email 'opencode-worker@tfc-plans.local'
+# Конфиг воркера: проекты и pullProject заполняются владельцем в config.example.json, примеры — без жёстких путей.
 if [[ ! -f "$worker_home/.config/tfc/worker.env" ]]; then
   install -o "$worker_user" -g "$worker_user" -m 600 /dev/null "$worker_home/.config/tfc/worker.env"
 fi
@@ -63,9 +69,8 @@ const [home,root]=process.argv.slice(2);
 const token=randomBytes(32).toString('hex');
 fs.writeFileSync(home+'/.config/ocw/config.json',JSON.stringify({token,stateDir:root+'/control',agentHome:home,
  environmentFile:home+'/.config/tfc/worker.env',opencode:'/opt/ocw-tools/bin/opencode',
- model:'',modelSource:'auto',workflowRepo:root+'/projects/tfc-plans',
- hostContext:'Minecraft Stand установлен на том же test1a под пользователем master. Не меняй его службы и очереди; доступ для живой приёмки отслеживается в #468.',projects:{'tfc-plans':{repo:root+'/projects/tfc-plans'}}},null,2),{mode:0o600});
-fs.writeFileSync(home+'/.config/ocw/client.json',JSON.stringify({url:'http://127.0.0.1:8790',token,project:'tfc-plans'},null,2),{mode:0o600});
+ model:'',modelSource:'auto',projects:{},pullProject:'',hostContext:''},null,2),{mode:0o600});
+fs.writeFileSync(home+'/.config/ocw/client.json',JSON.stringify({url:'http://127.0.0.1:8790',token,project:''},null,2),{mode:0o600});
 JS
   chown "$worker_user:$worker_user" "$worker_home/.config/ocw/"*.json
 fi
@@ -120,7 +125,8 @@ chown "$worker_user:$worker_user" "$worker_home/.config/systemd/user/ocw.service
 as_worker systemctl --user daemon-reload
 as_worker systemctl --user enable --now ocw.service
 # Root-служба находится вне пользовательского ocw.service и переживает его перезапуск.
-bash "$source_dir/updater-install.sh"
+# Код службы обновления скопирован в $worker_code строкой 23.
+bash "$worker_code/updater-install.sh"
 # Клиент владельца: ключ очереди недоступен агенту через sandbox исполнения.
 install -d -o master -g master -m 700 /home/master/.config/ocw
 install -o master -g master -m 600 "$worker_home/.config/ocw/client.json" /home/master/.config/ocw/client.json

@@ -4,16 +4,21 @@
 Minecraft Stand. Управление и исполнение находятся в разных systemd units: перезапуск API не прерывает агента.
 Постоянные данные — SQLite, логи и артефакты на диске. npm-зависимостей у самого worker нет.
 
+Репозиторий воркера — отдельный проект [opencode-worker](https://github.com/Jason1258t/opencode-worker); этот файл —
+его README. Пути ниже — от корня репозитория воркера. Пока репозиторий не создан, README и код лежат копией
+исходников в `server/opencode-worker/` репозитория tfc-plans (в нём пути к скриптам — с этим префиксом).
+
 ## Установка
 
-Скопировать эту папку в отдельный каталог сервера и выполнить `sudo bash install.sh`. Установка создаёт пользователя
-`ocworker`, код `/opt/opencode-worker`, runtime `/opt/ocw-tools`, собственный clone
-`/var/lib/ocworker/projects/tfc-plans`, состояние `/var/lib/ocworker/control`, home `/var/lib/ocworker/agent`.
-Включает linger и user service `ocw`. Для выделенного пользователя делегирует cpu/io/memory/pids; конфиги стенда,
-Ollama, Docker, AutoLab и разделы дисков не меняет. Требуется доступ к npm и GitHub.
+Установка: `sudo bash install.sh` — установщик сам клонирует репозиторий воркера (`OCW_WORKER_REPO`, по умолчанию
+`https://github.com/Jason1258t/opencode-worker.git`) и раскладывает код в `/opt/opencode-worker`. Установка создаёт
+пользователя `ocworker`, runtime `/opt/ocw-tools`, состояние `/var/lib/ocworker/control`, home
+`/var/lib/ocworker/agent`. Клоны рабочих проектов и `pullProject` задаёт владелец в `config.json` (`projects`) —
+установщик проекты не клонирует. Включает linger и user service `ocw`. Для выделенного пользователя делегирует
+cpu/io/memory/pids; конфиги стенда, Ollama, Docker, AutoLab и разделы дисков не меняет. Требуется доступ к npm и GitHub.
 
-Установщик и безопасное обновление вызывают `setup-tools.sh --install`: ставят только недостающие базовые
-пакеты из настроенных репозиториев Ubuntu, без общего upgrade. Проверка без изменений:
+Безопасное обновление (`update.sh`) и самообновление вызывают `setup-tools.sh --install`: ставят только недостающие
+базовые пакеты из настроенных репозиториев Ubuntu, без общего upgrade. Проверка без изменений:
 `bash /opt/opencode-worker/setup-tools.sh --check`.
 Набор включает Git/SSH, curl/wget и CA, ZIP/tar/gzip/bzip2/xz/zstd/7z, ripgrep/jq, patch/diff/file/rsync,
 timeout/flock, GCC/G++/make/pkg-config, Python с venv/pip и ShellCheck; точный список — в `setup-tools.sh`.
@@ -38,7 +43,7 @@ Node 24+, JDK и закреплённые npm CLI настраиваются о�
 - `agent/.config/tfc/site-deploy.json`: отдельный service account с Firebase Hosting Admin для деплоя сайта;
 - `agent/.local/share/opencode/opencode.db`: учётные данные OpenCode 2, ключ NVIDIA вводится владельцем через CLI;
 - `agent/.ssh/`: отдельный Git deploy key с записью в целевой репозиторий;
-- `projects/tfc-plans/.env.local`: настройки сборки сайта.
+- `projects/<проект>/.env.local`: настройки сборки сайта.
 
 Ключ NVIDIA вводится без аргумента с секретом и без записи в историю shell:
 
@@ -101,19 +106,19 @@ git@github-addons`, затем `git -C <клон>/tools push --dry-run origin HE
 
 ## Обновление
 
-На `test1a` обновление выполняется тем же установщиком из временного клона, закреплённого на нужном коммите.
-Подключиться: `ssh master@test1a`. Нужны sudo и доступ к GitHub/npm. В команде ниже заменить
-`<полный SHA коммита>` на SHA выпуска, уже влитого в `main`:
+На `test1a` обновление выполняется установщиком воркера из репозитория opencode-worker, закреплённого на нужном
+коммите. Подключиться: `ssh master@test1a`. Нужны sudo и доступ к GitHub/npm. В команде ниже заменить
+`<полный SHA коммита>` на SHA выпуска, уже влитого в `main` репозитория opencode-worker:
 
 ```bash
 (
   set -euo pipefail
   worker_revision='<полный SHA коммита>'
   worker_source=$(mktemp -d /tmp/ocw-update.XXXXXX)
-  git clone https://github.com/Jason1258t/tfc-plans.git "$worker_source"
+  git clone https://github.com/Jason1258t/opencode-worker.git "$worker_source"
   git -C "$worker_source" checkout --detach "$worker_revision"
   worker_revision=$(git -C "$worker_source" rev-parse HEAD)
-  sudo bash "$worker_source/server/opencode-worker/install.sh"
+  sudo bash "$worker_source/install.sh"
 
   worker_uid=$(id -u ocworker)
   worker_systemctl() {
@@ -145,16 +150,18 @@ OpenCode и ключ NVIDIA в его базе учётных данных. Оч
 
 ### Безопасное обновление (`update.sh`)
 
-Для повторяемых обновлений используйте `server/opencode-worker/update.sh` — он делает то же, что ручная
+Для повторяемых обновлений используйте `update.sh` — он делает то же, что ручная
 процедура выше, но безопасно: бэкап кода и SQLite, паузу с сохранением исходного состояния, замену
 каталога кода на той же файловой системе, перезапуск только API, bounded ожидание готовности, проверку версии и rollback при сбое.
 Агент не получает root: скрипт запускается владельцем установки (`sudo bash update.sh ...`).
 
 ```bash
-sudo bash server/opencode-worker/update.sh --revision <полный SHA коммита в main> [--timeout 60]
+sudo bash update.sh --revision <полный SHA коммита в main opencode-worker> [--timeout 60]
 ```
 
-- `--revision SHA` — обязателен, полный 40-значный SHA выпуска, уже влитого в `main`.
+- `--revision SHA` — обязателен, полный 40-значный SHA выпуска, уже влитого в `main` репозитория opencode-worker.
+- `--repo-url URL` — репозиторий воркера (по умолчанию `OCW_WORKER_REPO` или
+  `https://github.com/Jason1258t/opencode-worker.git`); скрипт клонирует его сам и берёт код из корня клона.
 - `--dry-run` — только проверка (репозиторий, SHA, состояние API), без изменений.
 - `--timeout СЕК` — bounded ожидание готовности API после рестарта (по умолчанию 60 с).
 - `--code-dir`, `--control-dir`, `--worker-user`, `--worker-home`, `--api-url`, `--token-file` — переопределение путей.
@@ -164,7 +171,8 @@ sudo bash server/opencode-worker/update.sh --revision <полный SHA комм
 1. бэкап каталога кода (`/opt/opencode-worker`) и SQLite состояния (`/var/lib/ocworker/control`) в
    `/var/lib/ocworker/control/backups/update-<timestamp>/`;
 2. запоминает исходное состояние паузы и ставит паузу новых задач, если она не была включена;
-3. клонирует репозиторий, закрепляет указанный SHA, копирует код службы в отдельный каталог;
+3. клонирует репозиторий opencode-worker (`--repo-url`/`OCW_WORKER_REPO`), закрепляет указанный SHA, копирует код
+   службы из корня клона в отдельный каталог;
 4. атомарно заменяет каталог кода (`mv` на одной файловой системе);
 5. перезапускает только API (`systemctl --user restart ocw` от `ocworker`) — выполнение агента в отдельном
    unit не прерывается, активная попытка продолжает работу;
@@ -185,10 +193,10 @@ sudo bash server/opencode-worker/update.sh --revision <полный SHA комм
 Команда запускается владельцем установки вне `ocw.service` (из SSH/терминала), через общий модуль `update.mjs`:
 
 ```bash
-ocw admin update --revision <полный SHA коммита в main> [--timeout 60]
+ocw admin update --revision <полный SHA коммита в main opencode-worker> [--timeout 60]
 ```
 
-- `--revision SHA` — обязателен, полный 40-значный SHA выпуска, уже влитого в `main`.
+- `--revision SHA` — обязателен, полный 40-значный SHA выпуска, уже влитого в `main` репозитория opencode-worker.
 - `--timeout СЕК` — bounded ожидание готовности API после рестарта (по умолчанию 60 с).
 - `--json` — вывод полного структурированного результата.
 
@@ -206,12 +214,12 @@ ocw admin update --revision <полный SHA коммита в main> [--timeout
 ### Привилегированная служба обновления
 
 Первичную установку выполняет владелец из закреплённого клона нужного коммита:
-`sudo bash server/opencode-worker/updater-install.sh`. Полная `install.sh` тоже устанавливает эту службу.
+`sudo bash updater-install.sh`. Полная `install.sh` тоже устанавливает эту службу.
 Повторная полная установка для обновления worker не нужна: bootstrap не меняет версию OpenCode и настройки очереди.
 Если установленный worker ещё старый, после bootstrap используйте **новый CLI из того же клона**:
 
 ```bash
-node server/opencode-worker/ocw.mjs admin self-update --revision <полный SHA этого клона> --socket /run/ocw-updater/updater.sock --json
+node ocw.mjs admin self-update --revision <полный SHA этого клона> --socket /run/ocw-updater/updater.sock --json
 ```
 
 Системная `ocw-updater.service` работает отдельно от пользовательской `ocw.service` и агента. Код находится
@@ -225,7 +233,7 @@ node server/opencode-worker/ocw.mjs admin self-update --revision <полный S
 ожидания готовности API. Команды, пути и окружение в запросе запрещены. Вид задания отделён от транспорта,
 но обновление `kind=opencode` пока отклоняется: закреплённая версия CLI сама по себе не меняется.
 Один updater выполняет одно задание; пересечение с ручным `update.sh` защищено общей блокировкой.
-Перед установкой SHA проверяется как предок свежего `origin/main` доверенного репозитория tfc-plans.
+Перед установкой SHA проверяется как предок свежего `origin/main` доверенного репозитория opencode-worker.
 Пауза, замена выпуска, проверка API/REVISION и rollback выполняются существующим `update.sh`.
 Вместе с worker из того же закреплённого выпуска обновляется код updater. Старый процесс сохраняет terminal
 результат задания, затем выходит; systemd загружает новый код. Ошибка до завершения установки откатывает оба
@@ -302,10 +310,10 @@ ocw check
 удаление и перезапись файлов, изменение владельца/прав, изменение unit-файлов systemd, закрытие портов.
 Сюда входят SDK и данные стенда (`/opt/minecraft-stand`, `/var/lib/minecraft-stand`), системные
 (`/etc/systemd/system`, `/usr/lib/systemd/system`, `/etc/systemd/user`) и пользовательские unit-файлы,
-основной clone репозитория (`/var/lib/ocworker/projects/tfc-plans`, кроме `.claude/worktrees/` — там рабочие
-копии задач), домашняя директория пользователя master, установленный воркер (`/opt/opencode-worker`) и
-скрипты установки/обновления (`server/opencode-worker/install.sh`, `update.sh`, `self-update.sh`;
-относительные пути считаются от корня checkout, где лежит код).
+установленный воркер (`/opt/opencode-worker`), код и состояние службы обновления (`/opt/ocw-updater`,
+`/var/lib/ocw-updater`, `/run/ocw-updater`) и скрипты установки/обновления (`install.sh`, `update.sh`,
+`self-update.sh`, `updater-install.sh`; относительные пути считаются от корня checkout, где лежит код — в копии
+исходников в tfc-plans это `server/opencode-worker/…`).
 
 Проверяет обе команды (`ocw run` и задания `ocw schedule`, при создании и при запуске) модуль `protected-paths.mjs`:
 прямое удаление/перезапись в защищённом пути (rm/mv/dd/tee/chmod/…), перенаправления в него, `sed -i`,
@@ -521,8 +529,8 @@ SQLite lock запрещает второй daemon с той же БД даже 
 
 Для проверки нового функционала без риска для рабочей службы есть изолированный тестовый воркер в Docker:
 
-- `server/opencode-worker/Dockerfile.test` — образ на Ubuntu 24.04 с Node 24, OpenCode CLI 2.1.4 и кодом воркера.
-- `server/opencode-worker/run-test-worker.sh` — скрипт управления: `build` (собрать образ), `start` (запустить
+- `Dockerfile.test` — образ на Ubuntu 24.04 с Node 24, OpenCode CLI 2.1.4 и кодом воркера.
+- `run-test-worker.sh` — скрипт управления: `build` (собрать образ), `start` (запустить
   контейнер на порту 8791 с `--network none`, отдельным сокетом и каталогом состояния), `stop`, `status`, `shell`.
 - Контейнер изолирован: отдельный порт, `--network none`, ограничения памяти/CPU/PID, не пересекается с очередью
   master и рабочей службой `ocw`.
@@ -612,7 +620,8 @@ Node читаются при старте процесса, поэтому оч�
 
 Ключ берётся из `NVIDIA_API_KEY` в `worker.env` или учётных данных OpenCode; в журнал он не попадает.
 Прокси — `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из `worker.env`.
-Проверки без сети: `node server/opencode-worker/smoke.mjs`, `node server/opencode-worker/contracts.mjs`.
+Проверки без сети: `node smoke.mjs`, `node contracts.mjs` (в копии исходников в tfc-plans —
+`node server/opencode-worker/smoke.mjs`, `node server/opencode-worker/contracts.mjs`).
 
 ## Второй слот FreeLLMAPI
 

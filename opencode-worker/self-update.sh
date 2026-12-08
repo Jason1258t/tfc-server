@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
     --help|-h)
       cat <<EOF
 Использование: sudo bash $0 --revision <SHA> [--timeout СЕК] [--dry-run]
-  --revision SHA   полный SHA коммита выпуска в главной ветке tfc-plans (обязательно)
+  --revision SHA   полный SHA коммита выпуска в главной ветке opencode-worker (обязательно)
   --timeout СЕК    таймаут ожидания готовности API (по умолчанию 60)
   --dry-run        только проверка (репозиторий, SHA, защищённые пути, утилиты), без изменений
 EOF

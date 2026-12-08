@@ -68,7 +68,7 @@ export function loadConfig(file = defaultConfigPath()) {
     scheduleJobTimeoutMs: 1800000,
     /** Свежесть порядка очереди при выборе следующей задачи: старше — запрос к трекеру перед запуском */
     queueOrderTtlMs: 5000,
-    trackerSiteUrl: 'https://tfc-plans-fd2c.web.app/dev',
+    trackerSiteUrl: '',
     /** Ожидание сети: чем проверять связь (пусто — адрес трекера), и таймаут проверки */
     networkProbeUrl: '',
     networkProbeTimeoutMs: 10000,

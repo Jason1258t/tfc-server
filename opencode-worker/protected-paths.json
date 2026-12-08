@@ -7,12 +7,6 @@
     { "path": "/etc/systemd/system", "reason": "системные unit-файлы systemd" },
     { "path": "/usr/lib/systemd/system", "reason": "unit-файлы, поставляемые пакетами systemd" },
     { "path": "/etc/systemd/user", "reason": "системные drop-in для пользовательских unit-файлов" },
-    {
-      "path": "/var/lib/ocworker/projects/tfc-plans",
-      "reason": "основной clone репозитория (должен оставаться на main)",
-      "except": [".claude/worktrees"]
-    },
-    { "path": "/home/master", "reason": "домашняя директория пользователя master" },
     { "path": "/opt/opencode-worker", "reason": "установленный код и конфигурация воркера" },
     { "path": "/opt/ocw-updater", "reason": "root-код службы обновления" },
     { "path": "/var/lib/ocw-updater", "reason": "root-состояние, блокировки и резервные копии обновлений" },

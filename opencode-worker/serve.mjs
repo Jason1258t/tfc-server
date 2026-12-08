@@ -3,7 +3,7 @@ import { loadConfig, readEnvironment } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
 import { applyProxyEnv } from './model.mjs';
-import { createTrackerClient } from './tracker.mjs';
+import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { Scheduler } from './scheduler.mjs';
 
 process.umask(0o077);
@@ -20,7 +20,7 @@ applyProxyEnv(env);
 // Очередь задач живёт в dev-трекере; без worker.env (TFC_PACK_URL/TFC_PACK_TOKEN) — только локальная очередь
 let tracker = null;
 try {
-  tracker = createTrackerClient({
+  tracker = createTfcPlansTracker({
     url: env.TFC_PACK_URL,
     token: env.TFC_PACK_TOKEN,
     agentName: config.agentName,

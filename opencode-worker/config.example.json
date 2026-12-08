@@ -13,8 +13,8 @@
   "modelCatalogTimeoutMs": 45000,
   "modelControlTimeoutMs": 120000,
   "projects": {
-    "tfc-plans": {
-      "repo": "/var/lib/ocworker/projects/tfc-plans"
+    "<проект>": {
+      "repo": "<путь к клону проекта, например /var/lib/ocworker/projects/<проект>>"
     }
   },
   "memoryIdleTimeoutMs": 300000,
@@ -33,10 +33,10 @@
   "retryMaxMs": 900000,
   "networkProbeUrl": "",
   "networkProbeTimeoutMs": 10000,
-  "workflowRepo": "/var/lib/ocworker/projects/tfc-plans",
+  "workflowRepo": "<путь к клону workflow-проекта, например /var/lib/ocworker/projects/<проект>>",
   "trackerPollMs": 15000,
-  "pullProject": "tfc-plans",
-  "hostContext": "Minecraft Stand уже установлен на этом же test1a под пользователем master. Не меняй его очередь и службы; доступ для живой приёмки отслеживается в #468.",
+  "pullProject": "<имя проекта из списка projects, если нужен>",
+  "hostContext": "",
   "timeoutMs": 43200000,
   "idleTimeoutMs": 3600000,
   "modelTier": "S",

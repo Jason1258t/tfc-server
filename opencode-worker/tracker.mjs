@@ -1,18 +1,19 @@
 /**
- * Клиент dev-трекера на сервере сборки (server/pack-server/lib/dev.mjs). Очередь воркера живёт в трекере:
+ * Клиент dev-трекера на сервере сборки. Очередь воркера живёт в трекере:
  * задача в статусе queued («В очереди воркера») ждёт воркер, он сам её забирает (pull — у воркера нет
  * входящего адреса) и сам возвращает статус. Одним клиентом пользуются очередь (worker.mjs, serve.mjs)
  * и запуск попытки (runner.mjs). Задачи в трекере показываются на сайте /dev.
+ *
+ * siteUrl передаётся из конфига (trackerSiteUrl) — нет жёсткой привязки к сайту tfc-plans.
  */
 import { retryAfter } from './retry.mjs';
 import { networkFailure } from './net.mjs';
 
-export const TRACKER_SITE = 'https://tfc-plans-fd2c.web.app/dev';
 /** Сервер шлёт keepalive каждые 20 с; дольше тишины соединение считается мёртвым */
 const IDLE_MS = 90_000;
 
 /** null — трекер не настроен (нет TFC_PACK_URL/TFC_PACK_TOKEN): очередь работает локально без него */
-export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_SITE }) {
+export function createTrackerClient({ url, token, agentName, siteUrl }) {
   if (!url || !token) return null;
   async function request(method, endpoint, body) {
     const target = url.replace(/\/$/, '') + '/dev/' + endpoint;
@@ -142,6 +143,6 @@ export function createTrackerClient({ url, token, agentName, siteUrl = TRACKER_S
 }
 
 /** Текст задачи очереди из карточки трекера — тем же видом, что и ручная постановка */
-export function taskText(task, siteUrl = TRACKER_SITE) {
+export function taskText(task, siteUrl) {
   return `Dev-задача #${task.id} «${task.title}» — dev_get id=${task.id} — ${siteUrl}?task=${task.id}`;
 }

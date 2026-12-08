@@ -35,7 +35,7 @@ import {
   candidates as freellmCandidates,
   freellmapiCooldownMs,
 } from './freellmapi.mjs';
-import { taskText } from './tracker.mjs';
+import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 
 /** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
@@ -872,7 +872,7 @@ export class Worker {
         try {
           const created = this.store.add(
             this.pullProjectName(),
-            taskText(t, this.tracker.siteUrl),
+            TrackerClient.taskText(t, this.tracker.siteUrl),
             t.queuedAt ?? null,
             t.queueGeneration ?? null,
           );
@@ -1945,7 +1945,7 @@ export class Worker {
     if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) return null;
     const created = this.store.add(
       this.pullProjectName(),
-      taskText(next, this.tracker.siteUrl),
+      TrackerClient.taskText(next, this.tracker.siteUrl),
       next.queuedAt ?? null,
       next.queueGeneration ?? null,
     );
