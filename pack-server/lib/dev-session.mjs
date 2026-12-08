@@ -439,12 +439,15 @@ export function openSessionChannel(db, { getTask }) {
    */
   async function route(req, res, [name, id, sub], params, who, readBody) {
     if (name === 'worker' && id) {
+      // Канал сессий (/dev/worker/stream, /dev/worker/session) обрабатывается здесь.
+      // Пауза/возобновление, техстатус и обновление CLI идут в dev.route (достаточно валидного ключа).
+      if (!['stream', 'session'].includes(id)) return false;
       if (who.via !== 'key' || (who.role !== 'admin' && who.role !== 'worker'))
         throw new HttpError(
           403,
           'Адреса воркера — ключом администратора или исполнителя (admin/worker), не входом сайта',
         );
-      if (sub || !['stream', 'session'].includes(id)) throw new HttpError(404, 'Нет такого адреса');
+      if (sub) throw new HttpError(404, 'Нет такого адреса');
       if (id === 'stream' && req.method === 'GET') return (workerStream(res), true);
       if (id === 'session' && req.method === 'POST') {
         if (Number(req.headers['content-length']) > LIMITS.body) throw new HttpError(413, 'Слишком большая пачка');
