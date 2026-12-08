@@ -669,6 +669,16 @@ export function openDev(
       return [200, await workerOpencodeUpdate(b)];
     }
 
+    /**
+     * Статус техработ: админ может поставить/снять «Тех работы» или «Обновление» даже
+     * во время ребута воркера, когда снимок не публикуется.
+     */
+    if (res === 'worker' && id === 'maintenance' && !sub && method === 'PUT') {
+      if (!(who.role === 'admin' || isWorkerKey(who)))
+        throw new HttpError(403, 'Статус техработ может установить только админ или ключ воркера (admin/worker)');
+      return [200, await workerSnapshot.putMaintenance(b, who)];
+    }
+
     /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
     function reorderQueue() {
       rejectUnknown(b, ['ids', 'by']);

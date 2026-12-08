@@ -11,7 +11,8 @@ const SCHEMA = `create table if not exists worker_snapshot (
   id integer primary key check (id = 1),
   data text not null,
   author text not null,
-  updated_at integer not null
+  updated_at integer not null,
+  maintenance text
 );`;
 
 const bad = (msg) => new HttpError(400, msg);
@@ -76,6 +77,17 @@ const MAX_STRING = 2000;
 const MAX_ARRAY = 100;
 const MAX_TOTAL = 256 * 1024;
 
+/** Статусы техработ, которые может поставить админ даже во время ребута воркера. */
+export const MAINTENANCE_STATUSES = new Set(['maintenance', 'update']);
+
+/** Проверка значения статуса техработ. */
+function maintenanceStatus(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw bad('maintenance.status — строка');
+  if (!MAINTENANCE_STATUSES.has(value)) throw bad(`maintenance.status — ${[...MAINTENANCE_STATUSES].join(', ')}`);
+  return value;
+}
+
 /** Строки — короче, массивы — короче, глубина — мельче; неизвестные формы не пролезают */
 function limited(value, depth = 0) {
   if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
@@ -95,25 +107,36 @@ function limited(value, depth = 0) {
 
 export function openWorkerSnapshot(db) {
   db.exec(SCHEMA);
+  // Колонка техникиных работ добавляется в существующие базы без неё
+  if (
+    !db
+      .prepare('pragma table_info(worker_snapshot)')
+      .all()
+      .some((c) => c.name === 'maintenance')
+  )
+    db.exec('alter table worker_snapshot add column maintenance text');
   const putRow = db.prepare(
     `insert into worker_snapshot (id, data, author, updated_at) values (1, ?, ?, ?)
      on conflict(id) do update set data = excluded.data, author = excluded.author, updated_at = excluded.updated_at`,
   );
-  const getRow = db.prepare('select data, author, updated_at from worker_snapshot where id = 1');
+  const getRow = db.prepare('select data, author, updated_at, maintenance from worker_snapshot where id = 1');
 
-  /** GET /dev/worker — снимок с моментом публикации; нет ни одного — null */
+  /** GET /dev/worker — снимок с моментом публикации и статусом техработ; нет ни одного — null */
   const get = () => {
     const row = getRow.get();
     if (!row) return null;
     try {
-      return { ...JSON.parse(row.data), publishedAt: row.updated_at, publishedBy: row.author };
+      const snapshot = { ...JSON.parse(row.data), publishedAt: row.updated_at, publishedBy: row.author };
+      snapshot.maintenance = row.maintenance ? JSON.parse(row.maintenance) : null;
+      return snapshot;
     } catch {
       return null;
     }
   };
 
   return {
-    /** PUT /dev/worker — тело воркера; who — ключ, которым пришёл воркер */
+    /** PUT /dev/worker — тело воркера; who — ключ, которым пришёл воркер.
+     * Поле техработ не трогается: оно устанавливается админом отдельно. */
     put(body, who, now = Date.now()) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Снимок — объект');
       const waiting = Array.isArray(body.waiting) ? body.waiting : [];
@@ -125,6 +148,24 @@ export function openWorkerSnapshot(db) {
       const json = JSON.stringify(snapshot);
       if (json.length > MAX_TOTAL) throw bad('Снимок слишком большой');
       putRow.run(json, who.name, now);
+      return get();
+    },
+    /**
+     * PUT /dev/worker/maintenance — установить или снять статус техработ.
+     * Доступно админу и ключу воркера — даже когда воркер перезагружается
+     * и не публикует снимок, статус техработ остаётся виден на сайте.
+     */
+    putMaintenance(body, who, now = Date.now()) {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Техработы — объект');
+      const status = maintenanceStatus(body.status);
+      const note =
+        body.note != null && typeof body.note !== 'string' ? bad('maintenance.note — строка') : (body.note ?? null);
+      const maintenance = status ? JSON.stringify({ status, note, updatedAt: now, updatedBy: who.name }) : null;
+      const mRow = db.prepare(
+        `insert into worker_snapshot (id, data, author, updated_at, maintenance) values (1, '{}', '', ?, ?)
+         on conflict(id) do update set maintenance = excluded.maintenance, updated_at = excluded.updated_at`,
+      );
+      mRow.run(now, maintenance);
       return get();
     },
     get,

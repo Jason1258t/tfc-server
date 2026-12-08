@@ -553,6 +553,7 @@ export class Worker {
     if (!heartbeat && fingerprint === this.snapshotFingerprint) return;
     try {
       await this.tracker.publish(snapshot);
+      this.syncError = null;
       this.snapshotFingerprint = fingerprint;
       this.snapshotPublishedAt = Date.now();
     } catch (e) {
