@@ -283,6 +283,29 @@ export class Worker {
       cooldownUntil: this.freellm.cooldownUntil ?? null,
     };
   }
+  /** Состояние FreeLLMAPI для снимка сайта: модель, готовность, тир слота и квота. */
+  freellmapiSnapshotState() {
+    const state = this.freellmapiState();
+    const quota = this.freellmapiQuotaState();
+    return {
+      enabled: state.enabled,
+      model: state.model,
+      ready: state.ready,
+      failed: state.failed,
+      checkedAt: state.checkedAt,
+      catalogCount: state.catalogCount,
+      candidates: state.candidates,
+      error: state.error,
+      cooldownUntil: state.cooldownUntil,
+      tier: this.config.freellmapiModelTier ?? null,
+      quota: {
+        limit: quota.limit,
+        reservedTokens: quota.reservedTokens,
+        remaining: quota.remaining,
+        unknownRemaining: quota.unknownRemaining,
+      },
+    };
+  }
   /** Провайдер задачи: провайдер запущенной попытки, иначе слот из стора, иначе NVIDIA. */
   taskProvider(task) {
     const attempt = task?.attempts?.at(-1);
@@ -504,7 +527,7 @@ export class Worker {
             }
           : null,
       activeByProvider,
-      freellmapi: this.freellmapiQuotaState(),
+      freellmapi: this.freellmapiSnapshotState(),
       evaluation: this.lastEvaluation ?? null,
       waiting: tasks
         .filter((t) => ['pending', 'blocked'].includes(t.status))
