@@ -46,6 +46,20 @@ export function loadConfig(file = defaultConfigPath()) {
     modelCheckDeadlineMs: 100000,
     /** Сколько кандидатов одного тира проверяются параллельно. */
     modelProbeConcurrency: 2,
+    /** Второй слот FreeLLMAPI: по умолчанию выключен — старый конфиг запускает только NVIDIA-поток. */
+    freellmapiEnabled: false,
+    /** Базовый URL FreeLLMAPI: https или http на loopback (по умолчанию локальный роутер). */
+    freellmapiUrl: 'http://127.0.0.1:3001',
+    /** Client-profile inference ключ исполнителя: секрет, в Git не попадает. */
+    freellmapiKey: '',
+    freellmapiCatalogTimeoutMs: 45000,
+    freellmapiControlTimeoutMs: 120000,
+    /** Период перепроверки каталога и модели FreeLLMAPI. */
+    freellmapiCheckMs: 900000,
+    /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
+    freellmapiCooldownMs: 60000,
+    /** Тир слота FreeLLMAPI: только A/B/C — обязательный S остаётся у NVIDIA. */
+    freellmapiModelTier: 'A',
     agentName: 'OpenCode',
     trackerPollMs: 15000,
     /** Как часто планировщик проверяет наступившие задания (ocw schedule) */
@@ -99,6 +113,10 @@ export function loadConfig(file = defaultConfigPath()) {
     'modelControlTimeoutMs',
     'modelCheckDeadlineMs',
     'modelProbeConcurrency',
+    'freellmapiCatalogTimeoutMs',
+    'freellmapiControlTimeoutMs',
+    'freellmapiCheckMs',
+    'freellmapiCooldownMs',
     'trackerPollMs',
     'schedulePollMs',
     'scheduleJobTimeoutMs',
@@ -118,6 +136,16 @@ export function loadConfig(file = defaultConfigPath()) {
     if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
     throw new Error(`${key}: нужен https или http на loopback`);
   }
+  // Второй слот FreeLLMAPI: все поля опциональны, старый конфиг без них остаётся только-NVIDIA.
+  if (typeof config.freellmapiEnabled !== 'boolean') throw new Error('freellmapiEnabled: boolean');
+  if (!/^https:\/\//.test(config.freellmapiUrl)) {
+    if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(config.freellmapiUrl))
+      throw new Error('freellmapiUrl: нужен https или http на loopback');
+  }
+  if (typeof config.freellmapiKey !== 'string') throw new Error('freellmapiKey: строка');
+  if (config.freellmapiEnabled && config.freellmapiKey.length < 16)
+    throw new Error('freellmapiKey: нужен ключ не менее 16 символов');
+  if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
   if (config.networkProbeUrl) {
     const value = config.networkProbeUrl;
     if (!/^https:\/\//.test(value) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value))
