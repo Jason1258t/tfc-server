@@ -25,8 +25,23 @@ export class TokenUsage {
     this.compactions = new Map();
     this.tokens = null;
     this.contextTokens = null;
+    this.contextLimit = null;
     this.contextAt = -Infinity;
     this.contextId = null;
+  }
+
+  /** Лимит контекста текущей модели, полученный от OpenCode (не дублируем свою таблицу лимитов). */
+  setContextLimit(limit) {
+    const value = Number.isFinite(limit) && limit > 0 ? limit : null;
+    if (this.contextLimit === value) return;
+    this.contextLimit = value;
+    this.onChange({
+      tokenUsageScope: 'session',
+      tokens: this.tokens ? { ...this.tokens } : null,
+      contextTokens: this.contextTokens,
+      contextLimit: this.contextLimit,
+      steps: this.steps.size,
+    });
   }
 
   accept(event) {
@@ -70,6 +85,7 @@ export class TokenUsage {
         tokenUsageScope: 'session',
         tokens: this.tokens ? { ...this.tokens } : null,
         contextTokens: this.contextTokens,
+        contextLimit: this.contextLimit,
         steps: this.steps.size,
       });
   }
