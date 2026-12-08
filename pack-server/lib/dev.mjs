@@ -651,10 +651,9 @@ export function openDev(
       if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
     }
 
-    /** Пауза/возобновление воркера: прокси к его loopback API; только админ или ключ воркера. Ответ — worker.status() */
+    /** Пауза/возобновление воркера: прокси к его loopback API. Достаточно валидного ключа сервера сборки
+     * (который сам по себе открывает дев-раздел — без него туда и не попасть). Ответ — worker.status() */
     if (res === 'worker' && (id === 'pause' || id === 'resume') && !sub && method === 'POST') {
-      if (!(who.role === 'admin' || isWorkerKey(who)))
-        throw new HttpError(403, 'Управление воркером — только админ или ключ воркера (admin/worker)');
       return [200, await workerControl(id)];
     }
 
@@ -662,20 +661,17 @@ export function openDev(
      * Ручная постановка задания обновления Open Code CLI (dev #611): прокси к loopback API воркера
      * (POST /admin/opencode-update). Тело — {version?, force?}; ответ — JSON воркера (статус, jobId, команда владельца).
      * Работает и при выключенном автообновлении: force=true ставит задание в очередь вручную.
+     * Достаточно валидного ключа сервера сборки.
      */
     if (res === 'worker' && id === 'opencode-update' && !sub && method === 'POST') {
-      if (!(who.role === 'admin' || isWorkerKey(who)))
-        throw new HttpError(403, 'Обновление Open Code CLI — только админ или ключ воркера (admin/worker)');
       return [200, await workerOpencodeUpdate(b)];
     }
 
     /**
-     * Статус техработ: админ может поставить/снять «Тех работы» или «Обновление» даже
-     * во время ребута воркера, когда снимок не публикуется.
+     * Статус техработ: поставить/снять «Тех работы» или «Обновление» даже во время ребута воркера,
+     * когда снимок не публикуется. Достаточно валидного ключа сервера сборки.
      */
     if (res === 'worker' && id === 'maintenance' && !sub && method === 'PUT') {
-      if (!(who.role === 'admin' || isWorkerKey(who)))
-        throw new HttpError(403, 'Статус техработ может установить только админ или ключ воркера (admin/worker)');
       return [200, await workerSnapshot.putMaintenance(b, who)];
     }
 
