@@ -201,7 +201,12 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
     });
   } catch (e) {
     const failure = networkFailure({ operation: 'control', url: chatUrl, error: e, durationMs: Date.now() - started });
-    return { ok: false, detail: `ответ не получен: ${failureText(failure)}`, network: failure };
+    return {
+      ok: false,
+      detail: `ответ не получен: ${failureText(failure)}`,
+      network: failure,
+      durationMs: Date.now() - started,
+    };
   }
   if (response.status !== 200) {
     const text = response.body ?? '';
@@ -221,15 +226,17 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
       detail: `HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`,
       network: failure,
       code,
+      durationMs: Date.now() - started,
     };
   }
   const data = JSON.parse(response.body || '{}');
   const message = data?.choices?.[0]?.message;
   const answer = typeof message?.content === 'string' ? message.content.trim() : '';
-  if (answer) return { ok: true, detail: answer.slice(0, 80) };
+  if (answer) return { ok: true, detail: answer.slice(0, 80), durationMs: Date.now() - started };
   const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content.trim() : '';
-  if (reasoning) return { ok: true, detail: `ответ рассуждения: ${reasoning.slice(0, 60)}` };
-  return { ok: false, detail: 'пустой ответ' };
+  if (reasoning)
+    return { ok: true, detail: `ответ рассуждения: ${reasoning.slice(0, 60)}`, durationMs: Date.now() - started };
+  return { ok: false, detail: 'пустой ответ', durationMs: Date.now() - started };
 }
 
 /**
