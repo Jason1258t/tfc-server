@@ -127,11 +127,17 @@ export class Store {
     return providers;
   }
 
-  /** Провайдеры, у которых есть задача в статусе running (занятые слоты). */
+  /**
+   * Провайдеры, у которых есть задача в статусе running (занятые слоты).
+   * `slot` ставит запуск; у задач, запущенных старой версией, его нет — слот выводим
+   * из провайдера последней попытки, иначе ограничение не работает после обновления кода.
+   */
   _busyProviders() {
     const busy = new Set();
     for (const t of this.list()) {
-      if (t.status === 'running' && t.slot) busy.add(t.slot);
+      if (t.status !== 'running') continue;
+      const provider = t.attempts?.at(-1)?.provider;
+      busy.add(t.slot ?? (provider === SLOT_FREELLM ? 1 : 0));
     }
     return busy;
   }

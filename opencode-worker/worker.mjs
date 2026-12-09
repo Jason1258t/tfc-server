@@ -1677,6 +1677,8 @@ export class Worker {
     });
     task = this.store.update(task.id, {
       status: 'running',
+      // Занятый слот: планировщик не запускает вторую задачу на того же провайдера.
+      slot: provider === SLOT_FREELLM ? 1 : 0,
       recovery: null,
       startedAt: Date.now(),
       error: null,
