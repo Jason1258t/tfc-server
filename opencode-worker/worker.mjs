@@ -2458,6 +2458,9 @@ export class Worker {
       const freellmKey = Boolean(this.config.freellmapiKey || env.FREELLMAPI_API_KEY);
       if (!freellmapiEnabled) {
         // Старая логика: один NVIDIA-слот, обратная совместимость.
+        // Пока задача выполняется, следующую не берём: иначе каждый тик запускает ещё одну
+        // и очередь из нескольких задач уходит в параллельный запуск (слот здесь не проверялся).
+        if (this.store.list().some((t) => t.status === 'running')) return;
         // Порядок берём свежий: пересортировка на сайте должна дойти до запуска.
         if (this.tracker && Date.now() - (this.queueOrderAt ?? 0) >= this.config.queueOrderTtlMs) {
           try {
