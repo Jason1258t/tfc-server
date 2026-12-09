@@ -765,7 +765,7 @@ export function openDev(
             `update tasks set status = 'queued', assignee = ?, queued_at = ?, queue_generation = queue_generation + 1, done_at = null, updated_at = ?, rev = rev + 1 where id = ?`,
           ).run(workerNick, now, now, t.id);
         });
-        return [200, taskFull(getTask(id), 20)];
+        return [200, taskFull(t.id, 20)];
       }
       if (id && !sub && method === 'DELETE') {
         const cur = getTask(id);
