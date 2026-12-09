@@ -6,6 +6,22 @@ export const modelTiers = {
   C: ['nvidia/nemotron-3.5-bolt-e4b'],
 };
 
+/** Тиры в порядке убывания приоритета (S — высший). */
+export const TIER_ORDER = ['S', 'A', 'B', 'C'];
+
+/** Типы, доступные второму слоту FreeLLMAPI (обязательный S остаётся у NVIDIA). */
+export const FREELLM_TIERS = ['A', 'B', 'C'];
+
+/** Ранг тира: S=0, A=1, B=2, C=3 (чем меньше — выше качество). */
+export function tierRank(tier) {
+  return TIER_ORDER.indexOf(tier) ?? TIER_ORDER.length;
+}
+
+/** Тир разрешён для FreeLLMAPI: только A, B, C. */
+export function freellmapiTierAllowed(tier) {
+  return FREELLM_TIERS.includes(tier);
+}
+
 /**
  * Модели подписки для сайта (виджет «Модели воркера»): статический тирлист с провайдером из префикса id
  * и доступностью по последней проверке тиров. Включена та, что выбрана тиром (делегация), совпадает
