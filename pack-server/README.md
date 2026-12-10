@@ -71,7 +71,7 @@ sudo -u tfcpack env DATA_DIR=/var/lib/tfc-pack node cli.mjs key revoke <id>
 Ключ показывается один раз. Потерял — выдайте новый и отзовите старый. Последний ключ администратора отозвать
 нельзя: сначала выдайте другой. Перезапускать службу не нужно.
 
-Роль `worker` — исполнитель проверки печати схем на машине со стендом (dev #305; ключ `print-worker` на test1a,
+Роль `worker` — исполнитель проверки печати схем на машине со стендом (dev #305; ключ `print-worker` на home-server,
 `~/tfc-stand/print-worker/env`): читает сборку и схемы (`GET`, `POST /blobs/pack`), пишет только `POST
 /print-checks/claim|progress|result`; прочие записи, вход на сайт и `/admin` ему закрыты.
 
