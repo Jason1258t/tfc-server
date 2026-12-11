@@ -203,7 +203,10 @@ const remoteRefs = (remotes) =>
 /** «Кто-то ещё слил» в репозиторий name: его main уходит вперёд, проверяемые клоны отстают. */
 function advanceRemote(root, remotes, name) {
   const other = path.join(root, `${name}-other`);
-  execFileSync('git', ['clone', '-q', path.join(remotes, `${name}.git`), other]);
+  // stderr — подальше: пустой bare-репозиторий git сопровождает предупреждением в каждую проверку
+  execFileSync('git', ['clone', '-q', path.join(remotes, `${name}.git`), other], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
   git(other, 'config', 'user.email', 'contracts@example.com');
   git(other, 'config', 'user.name', 'Contracts');
   fs.writeFileSync(path.join(other, 'later.txt'), 'later\n');
