@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
-import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
+import { prepareMain, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { Worker, workerVersion } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
@@ -357,6 +357,31 @@ try {
     fs.writeFileSync(path.join(main, 'package.json'), '{broken');
     await assert.rejects(() => prepareMain(main, process.env));
     return 'новая зависимость доступна; lock не изменён; ошибка npm ci останавливает запуск';
+  });
+
+  await step('Зависимости', 'Незакоммиченный файл основной копии переносится в каталог попытки', async () => {
+    const root = path.join(temp, 'stray-fixture');
+    fs.mkdirSync(root);
+    const main = makeRepo(root);
+    fs.writeFileSync(path.join(main, '.gitignore'), 'trace.log\n');
+    git(main, 'add', '.gitignore');
+    git(main, 'commit', '-m', 'Игнорируемые файлы');
+    fs.mkdirSync(path.join(main, 'docs', 'plans'), { recursive: true });
+    fs.writeFileSync(path.join(main, 'docs', 'plans', 'план.md'), 'план\n');
+    fs.writeFileSync(path.join(main, 'trace.log'), 'локальный\n');
+    fs.appendFileSync(path.join(main, 'README.md'), 'изменено\n');
+    const stray = path.join(root, 'attempt', 'main-clone-stray');
+    const { moved, failed } = await setAsideUntracked(main, stray);
+    assert.deepEqual(moved, ['docs/plans/план.md']);
+    assert.deepEqual(failed, []);
+    assert.equal(fs.readFileSync(path.join(stray, 'docs', 'plans', 'план.md'), 'utf8'), 'план\n');
+    assert.equal(fs.existsSync(path.join(main, 'docs')), false, 'опустевшие каталоги убраны из основной копии');
+    assert.equal(fs.readFileSync(path.join(main, 'trace.log'), 'utf8'), 'локальный\n', 'игнорируемый файл на месте');
+    assert.equal(fs.readFileSync(path.join(main, 'README.md'), 'utf8'), 'base\nизменено\n');
+    // Помощник git обрезает пробелы: « M README.md» читается как «M README.md».
+    assert.equal(git(main, 'status', '--porcelain'), 'M README.md', 'изменённый отслеживаемый файл не тронут');
+    assert.deepEqual(await setAsideUntracked(main, stray), { moved: [], failed: [] }, 'чистая копия переносов не даёт');
+    return 'файл сохранён с тем же содержимым и именем; игнорируемый и изменённый файлы не тронуты';
   });
 
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {

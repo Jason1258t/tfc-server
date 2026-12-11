@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { git, run } from './process.mjs';
@@ -22,6 +23,56 @@ export async function prepareMain(repo, env) {
   await run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: repo, env, timeout: 600000 });
   if ((await git(repo, 'status', '--porcelain')).stdout.trim())
     throw new Error('npm ci оставил изменения в основной копии — запуск остановлен');
+}
+
+/**
+ * Незакоммиченные (неигнорируемые) файлы основной копии — в сторону, не в удаление. Агент после сдачи может
+ * оставить файл прямо в основной копии (так в ней остался план, записанный после ship), а любой такой файл
+ * останавливает всю очередь до ручного вмешательства. Файлы переносятся в dir с теми же относительными путями.
+ * Изменённые отслеживаемые файлы не трогаются — это чужая работа, их проверка чистоты по-прежнему останавливает
+ * очередь. Возвращает { moved, failed }: относительные пути перенесённых и [путь, код ошибки] не перенесённых —
+ * оставшееся в основной копии покажет следующая проверка чистоты.
+ */
+export async function setAsideUntracked(repo, dir) {
+  // Имена читаются целиком: символы имени не должны рваться на границе куска вывода.
+  const listed = execFileSync('git', ['-C', repo, 'ls-files', '--others', '--exclude-standard', '-z'], {
+    encoding: 'buffer',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 120000,
+  });
+  const moved = [];
+  const failed = [];
+  for (const file of listed.toString('utf8').split('\0').filter(Boolean)) {
+    const from = path.join(repo, file);
+    try {
+      // git выдаёт пути внутри репозитория; путь наружу в каталог попытки не переносим.
+      if (path.isAbsolute(file) || file.split('/').includes('..'))
+        throw Object.assign(new Error(file), { code: 'EINVAL' });
+      const to = path.join(dir, file);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      try {
+        fs.renameSync(from, to);
+      } catch (e) {
+        // Другая файловая система: переносим содержимое (ссылку — как ссылку), затем убираем оригинал.
+        if (e.code !== 'EXDEV') throw e;
+        if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), to);
+        else fs.copyFileSync(from, to);
+        fs.unlinkSync(from);
+      }
+      moved.push(file);
+      // Опустевшие каталоги не остаются в основной копии следом за перенесённым файлом.
+      for (let folder = path.dirname(from); folder.startsWith(repo + path.sep); folder = path.dirname(folder)) {
+        try {
+          fs.rmdirSync(folder);
+        } catch {
+          break;
+        }
+      }
+    } catch (e) {
+      failed.push([file, e.code ?? e.message]);
+    }
+  }
+  return { moved, failed };
 }
 
 /** Общая с MCP подготовка TFC worktree, в том числе при продолжении старой попытки.
