@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { prepareMain, prepareTools, prepareWorkspaces, withMainCloneLock } from './workspaces.mjs';
+import { checkWriteAccess, prepareMain, prepareTools, prepareWorkspaces, withMainCloneLock } from './workspaces.mjs';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
@@ -489,6 +489,36 @@ async function main() {
       },
     );
   }
+  // Запись в origin — до запуска агента, теми же опциями ssh, что и сдача: чтение публичного репозитория
+  // проходит с любым ключом, а отказ всплывает только на сдаче — после часов работы агента.
+  appendJournal(attempt.dir, {
+    stage: 'git',
+    event: 'write-access',
+    status: 'info',
+    detail: 'dry-run push из основной копии и tools',
+  });
+  const access = await checkWriteAccess(project.repo, { env });
+  if (!access.ok) {
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'write-access',
+      status: 'error',
+      detail: redact(access.message).slice(0, 300),
+      error: { message: redact(access.message), ...access.failure },
+      pre: true,
+    });
+    // Отказ записи ломает каждую следующую задачу, как и сломанная основная копия: очередь — на паузу.
+    throw Object.assign(
+      new Error(access.message),
+      access.kind === 'denied' ? { setupBlocked: true } : { network: access.failure, networkLike: true },
+    );
+  }
+  appendJournal(attempt.dir, {
+    stage: 'git',
+    event: 'write-access',
+    status: 'ok',
+    detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
+  });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   await dev('POST', `tasks/${task.devId}/start`, {
     branch: attempt.branch,
@@ -824,6 +854,7 @@ main().catch(async (e) => {
   // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
   // («Could not resolve hostname…», «ENETUNREACH: …» без поля code).
   const networkLike =
+    e.networkLike === true ||
     isNetworkFailure(failure) ||
     isNetworkFailure({ cause: { message } }) ||
     (preparingGit && /^git: таймаут \d+ мс/.test(message));
@@ -843,7 +874,7 @@ main().catch(async (e) => {
   save({
     ok: false,
     error: message,
-    ...(preparingGit && !networkLike ? { setupBlocked: true } : {}),
+    ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     retryable,
     resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
