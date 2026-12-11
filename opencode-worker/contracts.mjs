@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
-import { checkWriteAccess, prepareMain, prepareWorkspaces } from './workspaces.mjs';
+import { checkWriteAccess, prepareMain, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { Worker, workerVersion } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
@@ -21,6 +21,8 @@ import { detectLoop } from './loop.mjs';
 import { safeEndpoint, networkFailure, isNetworkFailure, probeNetwork, retrySafety } from './net.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
+import { createUpdater } from './updater.mjs';
+import { updateApiUrl } from './update.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -534,6 +536,54 @@ try {
     return `версия ${current}, цель 99.0.0 — обновление доступно; без цели и без флага — не предлагается`;
   });
 
+  await step('Обновление', 'Служба обновления не подменяет адрес API константой', async () => {
+    // Поддельное обновление запоминает параметры службы; сама служба слушает только loopback на свободном порту.
+    const calls = [];
+    const stateDir = fs.mkdtempSync(path.join(temp, 'updater-'));
+    const updater = createUpdater({
+      stateDir,
+      performUpdate: async (options) => {
+        calls.push(options);
+        return { ok: true, revisionVerified: true };
+      },
+    });
+    await new Promise((resolve, reject) => {
+      updater.once('error', reject);
+      updater.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const base = `http://127.0.0.1:${updater.address().port}`;
+      const accepted = await fetch(`${base}/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: 'a'.repeat(40) }),
+      });
+      assert.equal(accepted.status, 202, 'задание принято службой');
+      const { jobId } = await accepted.json();
+      let job;
+      for (let i = 0; i < 500 && !['succeeded', 'failed', 'interrupted'].includes(job?.status); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        job = await (await fetch(`${base}/jobs/${jobId}`)).json();
+      }
+      assert.equal(job?.status, 'succeeded', 'поддельное обновление выполнено');
+      assert.deepEqual(
+        calls,
+        [{ revision: 'a'.repeat(40), timeout: 60, sudo: false }],
+        'адрес API служба не передаёт: его определяет update.mjs',
+      );
+      // Сам адрес: явный параметр, затем клиентский файл воркера, и только без них — loopback
+      const client = { url: 'http://100.109.147.20:8790', token: 'x'.repeat(32) };
+      assert.equal(updateApiUrl({}, client), client.url, 'адрес — из клиентского файла воркера');
+      assert.equal(updateApiUrl({ apiUrl: 'http://127.0.0.1:1' }, client), 'http://127.0.0.1:1');
+      assert.equal(updateApiUrl({}, { token: 'x'.repeat(32) }), 'http://127.0.0.1:8790', 'без url — loopback');
+      return 'служба не передаёт apiUrl; update.mjs берёт адрес из клиентского файла воркера';
+    } finally {
+      updater.closeAllConnections();
+      await new Promise((resolve) => updater.close(resolve));
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   await step('Зависимости', 'Worktree загружает пакеты своей ветки и восстанавливает ссылки', async () => {
     const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/worktree-workspaces.mjs');
     const fixture = path.join(temp, 'workspace-fixture');
@@ -603,6 +653,31 @@ try {
     fs.writeFileSync(path.join(main, 'package.json'), '{broken');
     await assert.rejects(() => prepareMain(main, process.env));
     return 'новая зависимость доступна; lock не изменён; ошибка npm ci останавливает запуск';
+  });
+
+  await step('Зависимости', 'Незакоммиченный файл основной копии переносится в каталог попытки', async () => {
+    const root = path.join(temp, 'stray-fixture');
+    fs.mkdirSync(root);
+    const main = makeRepo(root);
+    fs.writeFileSync(path.join(main, '.gitignore'), 'trace.log\n');
+    git(main, 'add', '.gitignore');
+    git(main, 'commit', '-m', 'Игнорируемые файлы');
+    fs.mkdirSync(path.join(main, 'docs', 'plans'), { recursive: true });
+    fs.writeFileSync(path.join(main, 'docs', 'plans', 'план.md'), 'план\n');
+    fs.writeFileSync(path.join(main, 'trace.log'), 'локальный\n');
+    fs.appendFileSync(path.join(main, 'README.md'), 'изменено\n');
+    const stray = path.join(root, 'attempt', 'main-clone-stray');
+    const { moved, failed } = await setAsideUntracked(main, stray);
+    assert.deepEqual(moved, ['docs/plans/план.md']);
+    assert.deepEqual(failed, []);
+    assert.equal(fs.readFileSync(path.join(stray, 'docs', 'plans', 'план.md'), 'utf8'), 'план\n');
+    assert.equal(fs.existsSync(path.join(main, 'docs')), false, 'опустевшие каталоги убраны из основной копии');
+    assert.equal(fs.readFileSync(path.join(main, 'trace.log'), 'utf8'), 'локальный\n', 'игнорируемый файл на месте');
+    assert.equal(fs.readFileSync(path.join(main, 'README.md'), 'utf8'), 'base\nизменено\n');
+    // Помощник git обрезает пробелы: « M README.md» читается как «M README.md».
+    assert.equal(git(main, 'status', '--porcelain'), 'M README.md', 'изменённый отслеживаемый файл не тронут');
+    assert.deepEqual(await setAsideUntracked(main, stray), { moved: [], failed: [] }, 'чистая копия переносов не даёт');
+    return 'файл сохранён с тем же содержимым и именем; игнорируемый и изменённый файлы не тронуты';
   });
 
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
