@@ -164,7 +164,9 @@ sudo bash update.sh --revision <полный SHA коммита в main opencode
   `https://github.com/Jason1258t/opencode-worker.git`); скрипт клонирует его сам и берёт код из корня клона.
 - `--dry-run` — только проверка (репозиторий, SHA, состояние API), без изменений.
 - `--timeout СЕК` — bounded ожидание готовности API после рестарта (по умолчанию 60 с).
-- `--code-dir`, `--control-dir`, `--worker-user`, `--worker-home`, `--api-url`, `--token-file` — переопределение путей.
+- `--code-dir`, `--control-dir`, `--worker-user`, `--worker-home`, `--token-file` — переопределение путей.
+- `--api-url URL` — адрес API (по умолчанию переменная `API_URL`, иначе `http://127.0.0.1:8790`). Если `host` в
+  `config.json` — адрес Tailscale, адрес обязателен: без него скрипт не находит API и останавливается до замены кода.
 
 Что делает скрипт:
 
@@ -228,6 +230,10 @@ node ocw.mjs admin self-update --revision <полный SHA этого клон�
 только root. Изоляция агента, `NoNewPrivileges` и запрет чтения ключа API сохраняются. Локальный CLI передаёт
 задание напрямую через socket без sudo и без ключа API; `--url` или явный клиентский конфиг выбирает HTTP.
 `--socket` задаёт адрес локальной службы и не передаёт root-сервису пути к коду или данным.
+Адрес API для проверок до и после обновления (`/status`, пауза) служба берёт из клиентского файла воркера
+`agent/.config/ocw/client.json` (`url`); `--url` и `OCW_URL` команды `ocw admin` выбирают только транспорт задания.
+При смене `host` в `config.json` меняйте `url` в клиентских файлах воркера и владельца
+(`/home/master/.config/ocw/client.json`).
 
 Служба принимает только `{kind?: "worker", revision: "<40 hex>", timeout?: 60}`; timeout — 1…600 секунд
 ожидания готовности API. Команды, пути и окружение в запросе запрещены. Вид задания отделён от транспорта,
