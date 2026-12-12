@@ -20,6 +20,7 @@ const SCHEMA = `create table if not exists worker_sessions (
   bytes integer not null,
   truncated integer not null default 0,
   data text not null,
+  usage text not null default '[]',
   uploaded_at integer not null,
   primary key (dev_id, attempt)
 );`;
@@ -123,6 +124,38 @@ function cleanEvent(raw) {
 }
 const size = (e) => Buffer.byteLength(JSON.stringify(e)) + 1;
 
+/** Итог по сессиям дерева одной попытки: валидируем массив записей, чужое — отбрасываем */
+const NUM_CAT = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'];
+function cleanUsage(raw) {
+  if (!Array.isArray(raw)) return '[]';
+  const out = [];
+  for (const row of raw) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const tokens = {};
+    let ok = false;
+    for (const cat of NUM_CAT) {
+      const v = row[cat];
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        tokens[cat] = Math.round(v);
+        ok = true;
+      }
+    }
+    const steps = Number.isInteger(row.steps) && row.steps >= 0 ? row.steps : 0;
+    out.push({
+      role: typeof row.role === 'string' ? row.role.slice(0, 40) : '',
+      title: typeof row.title === 'string' ? row.title.slice(0, 200) : '',
+      model: typeof row.model === 'string' ? row.model.slice(0, 200) : null,
+      status: typeof row.status === 'string' ? row.status.slice(0, 24) : null,
+      startedAt: Number.isFinite(row.startedAt) ? Math.round(row.startedAt) : null,
+      finishedAt: Number.isFinite(row.finishedAt) ? Math.round(row.finishedAt) : null,
+      tokens,
+      steps,
+    });
+    if (!ok && steps === 0) continue;
+  }
+  return JSON.stringify(out);
+}
+
 /** v2 передаёт полные снимки блока; старые события без id остаются отдельными строками. */
 function compact(events) {
   const result = [];
@@ -191,15 +224,25 @@ function legacyEvents(events) {
     ];
   });
 }
-const sessionView = (r) => ({
-  attempt: r.attempt,
-  number: r.number,
-  startedAt: r.started_at,
-  finishedAt: r.finished_at,
-  outcome: r.outcome,
-  events: r.events,
-  truncated: r.truncated,
-});
+const sessionView = (r) => {
+  let usage = null;
+  try {
+    usage = JSON.parse(r.usage ?? '[]');
+    if (!Array.isArray(usage)) usage = null;
+  } catch {
+    usage = null;
+  }
+  return {
+    attempt: r.attempt,
+    number: r.number,
+    startedAt: r.started_at,
+    finishedAt: r.finished_at,
+    outcome: r.outcome,
+    events: r.events,
+    truncated: r.truncated,
+    usage,
+  };
+};
 function json(res, body) {
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
@@ -207,6 +250,12 @@ function json(res, body) {
 
 export function openSessionChannel(db, { getTask }) {
   db.exec(SCHEMA);
+  // Итог по сессиям попытки (добавлено в задаче #686): массивusage[] от воркера, JSON-строка
+  const cols = db
+    .prepare('pragma table_info(worker_sessions)')
+    .all()
+    .map((c) => c.name);
+  if (!cols.includes('usage')) db.exec("alter table worker_sessions add column usage text not null default '[]'");
   const q = {
     list: db.prepare(
       `select attempt, number, started_at, finished_at, outcome, events, truncated from worker_sessions
@@ -312,6 +361,7 @@ export function openSessionChannel(db, { getTask }) {
       events.map((e) => JSON.stringify(e)),
       LIMITS.final,
     );
+    const usage = cleanUsage(b.usage);
     q.put.run(
       devId,
       `${b.queueId}#${number}`,
@@ -323,6 +373,7 @@ export function openSessionChannel(db, { getTask }) {
       cut.bytes,
       cut.truncated + (int(b.dropped) ?? 0),
       cut.lines.join('\n'),
+      usage,
       Date.now(),
     );
     console.log(`+ сессия dev #${devId} попытка ${number}: ${b.outcome}, ${cut.lines.length} событий — ${who.name}`);
