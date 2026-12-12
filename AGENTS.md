@@ -11,6 +11,6 @@ Human docs — [docs/pack-server.md](../docs/pack-server.md); state — [docs/st
   `ufw status`, root command history.
 - Pack server: code `/opt/tfc-plans`, service `tfc-pack` (127.0.0.1:8788, Caddy on 28788), data `/var/lib/tfc-pack`,
   settings `/etc/tfc-pack.env`. Publishing is dry-run by default.
-- The autonomous OpenCode Worker is a separate project (repo `opencode-worker`, https://github.com/Jason1258t/opencode-worker):
-  `server/opencode-worker/` here is its source copy, not an installation path — the installer clones the worker repo
-  (`OCW_WORKER_REPO`). Worker state and installation — [docs/state/infra.md](../docs/state/infra.md).
+- The autonomous OpenCode Worker lives only in [opencode-worker](https://github.com/Jason1258t/opencode-worker).
+  Its code, CI, installation and update procedure belong to that repository. This repository keeps only the pack
+  server/site/MCP integration over the worker API — [docs/state/infra.md](../docs/state/infra.md).
