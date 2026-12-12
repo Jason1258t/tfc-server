@@ -466,12 +466,38 @@ export function openDev(
   }
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
-  function startTask(id, b, by) {
-    rejectUnknown(b, ['branch', 'reopen', 'takeover', 'note', 'by']);
+  function startTask(id, b, by, who) {
+    rejectUnknown(b, ['branch', 'reopen', 'takeover', 'note', 'by', 'queueClaim']);
     const t = getTask(id);
     if (CLOSED.has(t.status) && b.reopen !== true)
       throw new HttpError(409, `Задача #${t.id} закрыта (${t.status}): переоткрыть — reopen=true`);
-    checkOwner(t, by, b.takeover);
+    // Переименование воркера не даёт права на ручной OpenCode или чужую работу.
+    // Поколение защищает от снятия и повторной постановки, снимок — от выдуманного queue-id.
+    let workerClaim = false;
+    if (b.queueClaim !== undefined && t.status === 'queued') {
+      const claim = b.queueClaim;
+      const snapshot = workerSnapshot.get();
+      const entries = [
+        snapshot?.current,
+        ...Object.values(snapshot?.activeByProvider ?? {}),
+        ...(snapshot?.waiting ?? []),
+      ];
+      workerClaim =
+        isWorkerKey(who) &&
+        by.toLowerCase() === 'ocworker' &&
+        (isWorker(t.assignee) || t.assignee?.toLowerCase() === 'opencode') &&
+        claim &&
+        typeof claim.id === 'string' &&
+        /^[\w-]{1,64}$/.test(claim.id) &&
+        Number.isSafeInteger(claim.generation) &&
+        claim.generation > 0 &&
+        claim.generation === t.queue_generation &&
+        snapshot?.publishedBy === who.name &&
+        Date.now() - snapshot.publishedAt < 120_000 &&
+        entries.some((entry) => entry?.devId === t.id && entry.queueId === claim.id);
+      if (!workerClaim) throw new HttpError(409, `Не подтверждена запись очереди воркера для задачи #${t.id}`);
+    }
+    if (!workerClaim) checkOwner(t, by, b.takeover);
     const branch = short(b.branch, 'branch', 120);
     const note = text(b.note, 'note', LIMITS.note);
     const now = Date.now();
@@ -751,7 +777,7 @@ export function openDev(
         });
         return [200, { ...taskFull(t.id, 20), applied }];
       }
-      if (id && sub === 'start' && method === 'POST') return [200, taskFull(startTask(id, b, by), 20)];
+      if (id && sub === 'start' && method === 'POST') return [200, taskFull(startTask(id, b, by, who), 20)];
       if (id && sub === 'finish' && method === 'POST') return [200, taskFull(finishTask(id, b, by), 20)];
       /** Вернуть задачу в очередь воркера после сбоя: из любого состояния (кроме уже в очереди) */
       if (id && sub === 'requeue' && method === 'POST') {
