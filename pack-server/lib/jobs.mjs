@@ -78,14 +78,35 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
       execFile(cmd, args, { cwd, encoding: 'utf8' }, (e, out) => (e ? fail(e) : ok(out.trim()))),
     );
 
-  /** Заполнить submodule tools/ своей копии; git — запуск команды git */
-  async function fillTools(git) {
+  /** Заполнить все подмодули своей копии; git — запуск команды git */
+  async function fillSubmodules(git) {
     if (!fs.existsSync(path.join(repoDir, '.gitmodules'))) return;
-    // В копии до переноса tools/ была обычной папкой: оставшиеся там неотслеживаемые файлы мешают клону
-    const tools = path.join(repoDir, 'tools');
-    if (fs.existsSync(tools) && !fs.existsSync(path.join(tools, '.git')))
-      await fsp.rm(tools, { recursive: true, force: true });
-    await git(['-C', repoDir, 'submodule', 'update', '--init', '--depth', '1', 'tools']);
+    const config = await output(
+      'git',
+      ['config', '--null', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
+      repoDir,
+    );
+    for (const line of config.split('\0').filter(Boolean)) {
+      const rel = line.slice(line.indexOf('\n') + 1);
+      if (
+        !line.includes('\n') ||
+        path.isAbsolute(rel) ||
+        /^[a-z]:/i.test(rel) ||
+        /[\0\r\n]/.test(rel) ||
+        rel.split(/[\\/]/).some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')
+      )
+        throw new Error(`некорректный путь подмодуля: ${rel}`);
+      const staged = await output('git', ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', rel], repoDir);
+      const entries = staged.split('\0').filter(Boolean);
+      if (entries.length !== 1 || !entries[0].startsWith('160000 ') || entries[0].split('\t')[1] !== rel)
+        throw new Error(`${rel}: путь из .gitmodules не является подмодулем в индексе репозитория`);
+      // До переноса пакет был обычной папкой: оставшиеся неотслеживаемые файлы мешают клону.
+      const dir = path.join(repoDir, rel);
+      if (fs.existsSync(dir) && !fs.existsSync(path.join(dir, '.git')))
+        await fsp.rm(dir, { recursive: true, force: true });
+    }
+    await git(['-C', repoDir, 'submodule', 'sync', '--recursive']);
+    await git(['-C', repoDir, 'submodule', 'update', '--init', '--recursive', '--depth', '1']);
   }
 
   /** Подъём tools/ при старте; сборка ждёт его, чтобы два git не работали с одной копией */
@@ -105,7 +126,7 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
     if (!managedRepo || !fs.existsSync(path.join(repoDir, '.git')) || hasCards()) return Promise.resolve(false);
     const git = (args) =>
       new Promise((ok, fail) => execFile('git', args, { timeout: 120_000 }, (e) => (e ? fail(e) : ok())));
-    const filled = fillTools(git).then(hasCards);
+    const filled = fillSubmodules(git).then(hasCards);
     toolsReady = filled.catch(() => {});
     return filled;
   }
@@ -125,8 +146,8 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
         await run(j, 'git', ['-C', repoDir, 'fetch', '--depth', '1', 'origin', repoBranch]);
         await run(j, 'git', ['-C', repoDir, 'reset', '--hard', 'FETCH_HEAD']);
       }
-      // Аддоны — submodule tools/ (репозиторий tfc-addons): карточки addon.json нужны сайту и проверкам
-      await fillTools((args) => run(j, 'git', args));
+      // Код пакетов и аддоны закреплены подмодулями: сначала заполняем их, затем ставим workspace-зависимости.
+      await fillSubmodules((args) => run(j, 'git', args));
       const lock = path.join(repoDir, 'package-lock.json');
       const stamp = path.join(repoDir, 'node_modules', '.tfc-lock-sha');
       const sha = createHash('sha256').update(fs.readFileSync(lock)).digest('hex');
