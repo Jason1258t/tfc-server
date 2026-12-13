@@ -312,7 +312,32 @@ export function openDev(
       });
     },
   });
-  const taskView = (r) => taskOut(r, checks.view(r));
+  /**
+   * Машинный допуск по blocks: возвращает blockedReason, если у задачи есть невыполненные
+   * предшественники (связи kind='blocks', где эта задача — target). Источник = предшественник.
+   * Отсутствующий или dropped предшественник — не успех, блокировка остаётся.
+   */
+  function blockedReasonFor(taskId) {
+    const ref = `#${taskId}`;
+    const preds = db.prepare("select source from links where target = ? and kind = 'blocks'").all(ref);
+    if (!preds.length) return null;
+    for (const { source } of preds) {
+      const predId = Number(source.slice(1));
+      const pred = q.task.get(predId);
+      if (!pred) return `Зависимость ${source} удалена — задача #${taskId} заблокирована`;
+      if (pred.status !== 'done') {
+        const label = STATUSES.find((s) => s.value === pred.status)?.label ?? pred.status;
+        return `Задача #${predId} «${pred.title}» не завершена (${label}) — задача #${taskId} заблокирована`;
+      }
+    }
+    return null;
+  }
+
+  const taskView = (r) => {
+    const v = taskOut(r, checks.view(r));
+    const br = blockedReasonFor(r.id);
+    return br ? { ...v, blockedReason: br } : v;
+  };
 
   const getTask = (id) => {
     const t = q.task.get(intId(id, 'задачи'));
@@ -429,6 +454,11 @@ export function openDev(
     const changed = Object.keys(f).filter((k) => f[k] !== cur[k]);
     if (!changed.length && !note && b.checklist === undefined) return cur.id;
     tx(() => {
+      const newStatus = f.status !== undefined ? f.status : cur.status;
+      if (newStatus === 'queued') {
+        const br = blockedReasonFor(cur.id);
+        if (br) throw new HttpError(409, br, { blockedReason: br });
+      }
       const listChanged = b.checklist !== undefined && checks.replace(cur, b.checklist, by, now);
       if (f.status !== undefined && CLOSED.has(cur.status) && !CLOSED.has(f.status)) checks.migrate(cur);
       if (changed.length || listChanged) {
@@ -502,6 +532,8 @@ export function openDev(
     const note = text(b.note, 'note', LIMITS.note);
     const now = Date.now();
     tx(() => {
+      const br = blockedReasonFor(t.id);
+      if (br) throw new HttpError(409, br, { blockedReason: br });
       checks.migrate(t);
       setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
       if (note) q.addNote.run(t.id, by, 'note', note, now);
@@ -786,6 +818,8 @@ export function openDev(
         rejectUnknown(b, ['by']);
         const now = Date.now();
         tx(() => {
+          const br = blockedReasonFor(t.id);
+          if (br) throw new HttpError(409, br, { blockedReason: br });
           q.addNote.run(t.id, by, 'status', `${t.status} → queued`, now);
           db.prepare(
             `update tasks set status = 'queued', assignee = ?, queued_at = ?, queue_generation = queue_generation + 1, done_at = null, updated_at = ?, rev = rev + 1 where id = ?`,
