@@ -134,13 +134,14 @@ function cleanUsage(raw) {
     const tokens = {};
     let ok = false;
     for (const cat of NUM_CAT) {
-      const v = row[cat];
+      const v = row.tokens?.[cat];
       if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
         tokens[cat] = Math.round(v);
         ok = true;
       }
     }
     const steps = Number.isInteger(row.steps) && row.steps >= 0 ? row.steps : 0;
+    if (!ok && steps === 0) continue;
     out.push({
       role: typeof row.role === 'string' ? row.role.slice(0, 40) : '',
       title: typeof row.title === 'string' ? row.title.slice(0, 200) : '',
@@ -151,7 +152,6 @@ function cleanUsage(raw) {
       tokens,
       steps,
     });
-    if (!ok && steps === 0) continue;
   }
   return JSON.stringify(out);
 }
@@ -228,7 +228,7 @@ const sessionView = (r) => {
   let usage = null;
   try {
     usage = JSON.parse(r.usage ?? '[]');
-    if (!Array.isArray(usage)) usage = null;
+    if (!Array.isArray(usage) || !usage.length) usage = null;
   } catch {
     usage = null;
   }
@@ -258,16 +258,16 @@ export function openSessionChannel(db, { getTask }) {
   if (!cols.includes('usage')) db.exec("alter table worker_sessions add column usage text not null default '[]'");
   const q = {
     list: db.prepare(
-      `select attempt, number, started_at, finished_at, outcome, events, truncated from worker_sessions
-       where dev_id = ? order by finished_at desc limit ${LIMITS.sessionsPerTask}`,
+      `select attempt, number, started_at, finished_at, outcome, events, truncated, usage
+       from worker_sessions where dev_id = ? order by finished_at desc limit ${LIMITS.sessionsPerTask}`,
     ),
     get: db.prepare('select * from worker_sessions where dev_id = ? and attempt = ?'),
     put: db.prepare(
       `insert into worker_sessions (dev_id, attempt, number, started_at, finished_at, outcome, events, bytes,
-         truncated, data, uploaded_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         truncated, data, usage, uploaded_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        on conflict(dev_id, attempt) do update set number = excluded.number, started_at = excluded.started_at,
          finished_at = excluded.finished_at, outcome = excluded.outcome, events = excluded.events,
-         bytes = excluded.bytes, truncated = excluded.truncated, data = excluded.data,
+         bytes = excluded.bytes, truncated = excluded.truncated, data = excluded.data, usage = excluded.usage,
          uploaded_at = excluded.uploaded_at`,
     ),
   };
