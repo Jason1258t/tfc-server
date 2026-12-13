@@ -332,12 +332,33 @@ export function openLinks(db, { tx, taskFull }) {
     return formatRef(r);
   }
 
+  /**
+   * Есть ли путь от `fromRef` к `toRef` через связи kind='blocks'?
+   * source blocks target, цепочка source → target означает «предшественник → зависимая».
+   * Путь от toRef к fromRef означает, что добавление fromRef → toRef замыкает цикл.
+   */
+  function wouldCycle(fromRef, toRef) {
+    const visited = new Set();
+    const stack = [toRef];
+    while (stack.length) {
+      const current = stack.pop();
+      if (current === fromRef) return true;
+      if (visited.has(current)) continue;
+      visited.add(current);
+      const rows = db.prepare("select target from links where source = ? and kind = 'blocks'").all(current);
+      for (const { target } of rows) stack.push(target);
+    }
+    return false;
+  }
+
   function addLink(b, by, now = Date.now()) {
     const from = existing(b.from, 'from');
     const to = existing(b.to, 'to');
     const kind = b.kind ?? 'related';
     if (!EXPLICIT.includes(kind)) throw new HttpError(400, `kind — одно из: ${EXPLICIT.join(', ')}`);
     if (from === to) throw new HttpError(400, 'Связь с самим собой не нужна');
+    if (kind === 'blocks' && wouldCycle(from, to))
+      throw new HttpError(409, `Связь ${from} → ${to} (blocks) замыкает цикл зависимостей`);
     q.insert.run(from, to, kind, by, now);
     return { from, to, kind };
   }
