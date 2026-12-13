@@ -1,7 +1,7 @@
 # Сервер сборки «TFC Studio»
 
 Хранит сборку игры — моды, конфиги, скрипты KubeJS, ресурспаки, данные мира — и раздаёт её программе `tfc`
-у хоста и игроков. Зачем и как всё устроено целиком — [docs/plans/pack-cli.md](../../docs/plans/pack-cli.md).
+у хоста и игроков. Зачем и как всё устроено целиком — [docs/plans/pack-cli.md](https://github.com/Jason1258t/tfc-plans/blob/main/docs/plans/pack-cli.md).
 Сделано хранение (этап 2: снимки, файлы, ключи), сборка данных сайта с публикацией (этап 4) и раздача контента сайта
 для `tfc pull` (раздел `/site`, этап 5).
 
@@ -24,8 +24,8 @@
 На сервере:
 
 ```bash
-git clone https://github.com/Jason1258t/tfc-plans.git
-cd tfc-plans/server/pack-server
+git clone https://github.com/Jason1258t/tfc-server.git
+cd tfc-server/pack-server
 sudo bash deploy/install.sh pack.example.com
 ```
 
@@ -209,12 +209,12 @@ sudo -u tfcpack env DATA_DIR=/var/lib/tfc-pack node cli.mjs key revoke <id>
 ## На своей машине
 
 ```bash
-cd server/pack-server
+cd pack-server
 npm run key -- add host --role admin   # ключ в ./data/keys.json
 npm run dev                            # http://127.0.0.1:8788, данные — ./data
 ```
 
-Сборку данных локальный сервер запускает из этого же репозитория; пробная публикация читает Firebase от имени
+В составе tfc-plans локальный сервер использует его сборщики; при отдельном запуске держит копию композиции в `DATA_DIR/repo`. `REPO_DIR` позволяет выбрать готовую композицию. Пробная публикация читает Firebase от имени
 `firebase login`.
 
 ## Публикация схем из CLI
