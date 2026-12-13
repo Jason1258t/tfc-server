@@ -1,0 +1,8 @@
+
+node_modules/
+.cache/
+.DS_Store
+.env
+.env.local
+*.tsbuildinfo
+/pack-server/data/

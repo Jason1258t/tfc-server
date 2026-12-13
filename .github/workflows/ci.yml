@@ -1,0 +1,15 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    uses: Jason1258t/tfc-plans/.github/workflows/component.yml@main
+    with:
+      component-path: server
