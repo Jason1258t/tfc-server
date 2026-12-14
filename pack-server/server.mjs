@@ -88,6 +88,7 @@ import { openReports } from './lib/reports.mjs';
 import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
+import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
 const config = {
@@ -98,6 +99,8 @@ const config = {
   maxTotalBytes: Number(env.MAX_TOTAL_BYTES ?? 50 * 1024 ** 3),
   minFreeBytes: Number(env.MIN_FREE_BYTES ?? 1024 ** 3),
   maxJsonBody: 32 * 1024 ** 2,
+  /** Временный compatibility proxy: /dev/* перенасляются на OCW сервер (см. lib/ocw-proxy.mjs). */
+  ocwProxyBase: env.OCW_PROXY_BASE ?? '',
 };
 
 const store = await openStore(config.dataDir, config);
@@ -457,6 +460,20 @@ async function handle(req, res) {
     const r = await siteLogins.login(who, c.sub);
     console.log(`→ вход сайта ${c.sub.slice(0, 8)}… ключом «${who.name}» (${who.role})`);
     return json(res, 200, r);
+  }
+
+  // --- compatibility proxy: pack server больше не владеет worker_snapshot / worker_sessions,
+  //     все запросы /dev/* перенасляются на OCW сервер, пока прокси включён (OCW_PROXY_BASE).
+  //     Срок удаления — после переключения клиента/воркера на конфигурацию OCW сервера
+  //     (задача #821, чек-лист п.4).
+  if (config.ocwProxyBase && parts[0] === 'dev') {
+    devCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
+    const forwarded = await proxyDev(req, res, config.ocwProxyBase);
+    if (forwarded) return;
   }
 
   // --- проверка печати схем: сайт читает, исполнитель на стенде берёт пачки и шлёт итоги
