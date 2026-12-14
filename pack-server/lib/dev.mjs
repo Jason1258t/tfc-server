@@ -340,33 +340,70 @@ export function openDev(
   }
 
   /**
-   * Почему задаче рано в «готово»: незакрытые пункты чек-листа и невыполненные предшественники (#796).
-   * Молча закрытая задача с остатком — ложь «готово»: пункты отмечают, остаток выносят отдельной задачей
-   * либо закрывают явно — force=true и причина в note.
+   * Маркеры остатка в тексте отчёта (#796, #804): «заблокировано», «не выполнено», «не удалось».
+   * «Не проверено» маркером не считается: по правилам проекта отчёт обязан называть непроверенное.
    */
-  function closureGaps(t) {
+  const REMAINDER_RE =
+    /заблокирован|блокер|не\s+выполн|невыполнен|не\s+удалось|невозможн|не\s+сдела|не\s+реализован|не\s+закончен|не\s+закрыт|не\s+готов|не\s+получилось|отложен|приостановлен|частично|остал(?:ось|ся|ась|ись)|оста[её]тся|остаются|оставля(?:ет|ют)/iu;
+  /** Отрицание в той же строке: «блокер снят», «устранено», «больше не блокирует» — не остаток */
+  const RESOLVED_RE = /снят|устран|решён|решен|больше не|не является|разблокирован|не блокиру|не\s+остав/iu;
+
+  /** Строки текста, где заявлен невыполненный остаток */
+  function remainderLines(value) {
+    return String(value ?? '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && REMAINDER_RE.test(s) && !RESOLVED_RE.test(s));
+  }
+
+  /**
+   * Почему задаче рано в «готово»: незакрытые пункты чек-листа, невыполненные предшественники и остаток,
+   * заявленный в отчёте. Молча закрытая задача с остатком — ложь «готово»: пункты отмечают, остаток выносят
+   * отдельной задачей либо закрывают явно — force=true и причина в note.
+   */
+  function closureGaps(t, said = '') {
     const gaps = [];
     const open = uncheckedItems(t);
     if (open.length)
       gaps.push(`не отмечены пункты (${open.length}): ${open.map((c) => `${c.num ?? '—'}) ${c.text}`).join('; ')}`);
     const br = blockedReasonFor(t.id);
     if (br) gaps.push(br);
+    const lines = remainderLines(said);
+    if (lines.length)
+      gaps.push(
+        `в отчёте заявлен остаток: ${lines
+          .slice(0, 3)
+          .map((l) => `«${l.length > 160 ? `${l.slice(0, 157)}…` : l}»`)
+          .join('; ')}${lines.length > 3 ? ` и ещё ${lines.length - 3}` : ''}`,
+      );
     return gaps;
   }
 
   /** Пустой остаток — null; force с причиной — причина (запись журнала делают вызывающие); иначе 409 */
-  function closureWaiver(t, b) {
-    const gaps = closureGaps(t);
+  function closureWaiver(t, b, said = '') {
+    const gaps = closureGaps(t, said);
     if (!gaps.length) return null;
     if (b?.force !== true)
       throw new HttpError(
         409,
         `Задача #${t.id} не может стать «готово»: ${gaps.join('; ')}. ` +
-          'Отметьте пункты (dev_check done), вынесите остаток отдельной задачей (dev_create) и уберите его пункты ' +
-          '(dev_check remove) или закройте явно — force=true и причина в note.',
+          'Остаток выносят отдельной задачей (dev_create) и убирают его пункты (dev_check remove) — либо закрывают ' +
+          'явно: force=true и причина в note (пишется в журнал). Если это не остаток, а описание уже снятой ' +
+          'проблемы — переформулируйте отчёт.',
         { closureGaps: gaps },
       );
     return text(b.note, 'note', LIMITS.note, { required: true });
+  }
+
+  /** Последний отчёт после последней смены статуса: его заявляет тот, кто закрывает задачу */
+  function reportSinceStatus(t) {
+    // По номеру записи, не по времени: несколько записей одной миллисекунды не должны путать порядок
+    const since = db.prepare("select max(id) at from notes where task_id = ? and kind = 'status'").get(t.id)?.at;
+    return (
+      db
+        .prepare(`select text from notes where task_id = ? and kind = 'report' and id > ? order by id desc limit 1`)
+        .get(t.id, since ?? 0)?.text ?? ''
+    );
   }
 
   const taskView = (r) => {
@@ -488,6 +525,8 @@ export function openDev(
     const f = taskFields(b, false);
     queueFields(cur, f);
     const note = text(b.note, 'note', LIMITS.note);
+    // Что заявляет закрывающий: текст своей записи и отчёт текущей попытки
+    const said = [note, reportSinceStatus(cur)].filter(Boolean).join('\n');
     const now = Date.now();
     const changed = Object.keys(f).filter((k) => f[k] !== cur[k]);
     if (!changed.length && !note && b.checklist === undefined) return cur.id;
@@ -500,7 +539,7 @@ export function openDev(
       const listChanged = b.checklist !== undefined && checks.replace(cur, b.checklist, by, now);
       // Остаток проверяется по уже записанному списку: PATCH с готовым чек-листом и status=done проходит.
       // Причина закрытия с оговоркой — сам note запроса, он пишется ниже.
-      if (newStatus === 'done' && cur.status !== 'done') closureWaiver(cur, b);
+      if (newStatus === 'done' && cur.status !== 'done') closureWaiver(cur, b, said);
       if (f.status !== undefined && CLOSED.has(cur.status) && !CLOSED.has(f.status)) checks.migrate(cur);
       if (changed.length || listChanged) {
         const set = changed.map((k) => `${k} = ?`);
@@ -594,7 +633,7 @@ export function openDev(
     if (CLOSED.has(t.status))
       throw new HttpError(409, `Задача #${t.id} уже закрыта (${t.status}). Дополнить отчёт — запись журнала с report`);
     checkOwner(t, by, b.takeover);
-    const waiver = status === 'done' ? closureWaiver(t, b) : null;
+    const waiver = status === 'done' ? closureWaiver(t, b, report) : null;
     const now = Date.now();
     tx(() => {
       setStatus(t, status, by, now);
