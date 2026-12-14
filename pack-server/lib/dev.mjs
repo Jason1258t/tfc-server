@@ -44,6 +44,7 @@ create table if not exists tasks (
   priority integer not null default 1,
   assignee text,
   branch text,
+  project text,
   checklist text not null default '[]',
   author text not null,
   created_at integer not null,
@@ -207,6 +208,7 @@ const taskOut = (r, list) =>
     queuedAt: r.queued_at,
     queueGeneration: r.queue_generation,
     rev: r.rev,
+    ...(r.project && { project: r.project }),
     ...(r.legacy && { legacy: r.legacy }),
     ...(r.report_gaps && { reportGaps: true }),
     ...(r.notes !== undefined && { notes: r.notes, docs: r.docs, lastNoteAt: r.last_note }),
@@ -273,6 +275,14 @@ export function openDev(
       .some((c) => c.name === 'report_gaps')
   )
     db.exec('alter table tasks add column report_gaps integer not null default 0');
+  // Проект задачи — к какому репозиторию она относится (опционально, имя проекта из конфига воркера)
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'project')
+  )
+    db.exec('alter table tasks add column project text');
 
   const q = {
     list: db.prepare(`
@@ -453,6 +463,7 @@ export function openDev(
       priority: priority(b.priority),
       assignee: short(b.assignee, 'assignee', 40),
       branch: short(b.branch, 'branch', 120),
+      project: short(b.project, 'project', 40),
     };
     if (b.title !== undefined && !f.title) throw bad('title — не пустая строка');
     return Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined));
@@ -471,8 +482,8 @@ export function openDev(
     return tx(() => {
       const r = db
         .prepare(
-          `insert into tasks (title, body, kind, area, status, priority, assignee, branch, checklist, author,
-            created_at, updated_at, done_at, queued_at, queue_generation, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `insert into tasks (title, body, kind, area, status, priority, assignee, branch, project, checklist, author,
+            created_at, updated_at, done_at, queued_at, queue_generation, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           f.title,
@@ -483,6 +494,7 @@ export function openDev(
           f.priority,
           f.assignee ?? null,
           f.branch ?? null,
+          f.project ?? null,
           '[]',
           by,
           createdAt ?? now,
