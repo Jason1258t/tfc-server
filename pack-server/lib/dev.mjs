@@ -542,7 +542,7 @@ export function openDev(
     if (!changed.length && !note && b.checklist === undefined) return cur.id;
     tx(() => {
       const newStatus = f.status !== undefined ? f.status : cur.status;
-      if (newStatus === 'queued') {
+      if (f.status === 'queued' && cur.status !== 'queued') {
         const br = blockedReasonFor(cur.id);
         if (br) throw new HttpError(409, br, { blockedReason: br });
       }
