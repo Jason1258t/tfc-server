@@ -137,6 +137,7 @@ const TASK_WRITE = [
   'branch',
   'checklist',
   'note',
+  'force',
   'by',
 ];
 const CHECK_HINT = { checklist: 'Пункты правятся через POST /dev/tasks/:id/checks (MCP dev_check).' };
@@ -333,6 +334,41 @@ export function openDev(
     return null;
   }
 
+  /** Незакрытые пункты чек-листа — остаток работы, который видно на карточке */
+  function uncheckedItems(t) {
+    return checks.view(t).checklist.filter((c) => !c.done);
+  }
+
+  /**
+   * Почему задаче рано в «готово»: незакрытые пункты чек-листа и невыполненные предшественники (#796).
+   * Молча закрытая задача с остатком — ложь «готово»: пункты отмечают, остаток выносят отдельной задачей
+   * либо закрывают явно — force=true и причина в note.
+   */
+  function closureGaps(t) {
+    const gaps = [];
+    const open = uncheckedItems(t);
+    if (open.length)
+      gaps.push(`не отмечены пункты (${open.length}): ${open.map((c) => `${c.num ?? '—'}) ${c.text}`).join('; ')}`);
+    const br = blockedReasonFor(t.id);
+    if (br) gaps.push(br);
+    return gaps;
+  }
+
+  /** Пустой остаток — null; force с причиной — причина (запись журнала делают вызывающие); иначе 409 */
+  function closureWaiver(t, b) {
+    const gaps = closureGaps(t);
+    if (!gaps.length) return null;
+    if (b?.force !== true)
+      throw new HttpError(
+        409,
+        `Задача #${t.id} не может стать «готово»: ${gaps.join('; ')}. ` +
+          'Отметьте пункты (dev_check done), вынесите остаток отдельной задачей (dev_create) и уберите его пункты ' +
+          '(dev_check remove) или закройте явно — force=true и причина в note.',
+        { closureGaps: gaps },
+      );
+    return text(b.note, 'note', LIMITS.note, { required: true });
+  }
+
   const taskView = (r) => {
     const v = taskOut(r, checks.view(r));
     const br = blockedReasonFor(r.id);
@@ -411,6 +447,8 @@ export function openDev(
         );
       const id = Number(r.lastInsertRowid);
       if (b.checklist !== undefined) checks.addInitial(id, b.checklist, by, createdAt ?? now);
+      // Новая задача сразу «готово» с неотмеченным остатком — та же ложь, что и закрытие (force + note)
+      if (!legacy && f.status === 'done') closureWaiver(q.task.get(id), b);
       if (note) q.addNote.run(id, by, 'note', note, now);
       return id;
     });
@@ -460,6 +498,9 @@ export function openDev(
         if (br) throw new HttpError(409, br, { blockedReason: br });
       }
       const listChanged = b.checklist !== undefined && checks.replace(cur, b.checklist, by, now);
+      // Остаток проверяется по уже записанному списку: PATCH с готовым чек-листом и status=done проходит.
+      // Причина закрытия с оговоркой — сам note запроса, он пишется ниже.
+      if (newStatus === 'done' && cur.status !== 'done') closureWaiver(cur, b);
       if (f.status !== undefined && CLOSED.has(cur.status) && !CLOSED.has(f.status)) checks.migrate(cur);
       if (changed.length || listChanged) {
         const set = changed.map((k) => `${k} = ?`);
@@ -541,18 +582,23 @@ export function openDev(
     return t.id;
   }
 
-  /** Закончить работу: отчёт обязателен, незакрытые пункты вернутся в ответе как предупреждение */
+  /**
+   * Закончить работу: отчёт обязателен. «Готово» с неотмеченными пунктами или невыполненным предшественником —
+   * отказ, если остаток не вынесен и оговорку не назвали явно (force=true + причина в note).
+   */
   function finishTask(id, b, by) {
-    rejectUnknown(b, ['report', 'status', 'takeover', 'by']);
+    rejectUnknown(b, ['report', 'status', 'takeover', 'by', 'force', 'note']);
     const t = getTask(id);
     const report = text(b.report, 'report', LIMITS.note, { required: true });
     const status = b.status === undefined ? 'done' : oneOf(b.status, 'status', [...CLOSED]);
     if (CLOSED.has(t.status))
       throw new HttpError(409, `Задача #${t.id} уже закрыта (${t.status}). Дополнить отчёт — запись журнала с report`);
     checkOwner(t, by, b.takeover);
+    const waiver = status === 'done' ? closureWaiver(t, b) : null;
     const now = Date.now();
     tx(() => {
       setStatus(t, status, by, now);
+      if (waiver) q.addNote.run(t.id, by, 'note', `Закрыто с оговоркой — ${waiver}`, now);
       q.addNote.run(t.id, by, 'report', report, now);
     });
     return t.id;
