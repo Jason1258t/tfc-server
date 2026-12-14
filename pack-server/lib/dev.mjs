@@ -52,7 +52,8 @@ create table if not exists tasks (
   queued_at integer,
   queue_generation integer not null default 0,
   rev integer not null default 1,
-  legacy text unique
+  legacy text unique,
+  report_gaps integer not null default 0
 );
 create table if not exists notes (
   id integer primary key autoincrement,
@@ -207,6 +208,7 @@ const taskOut = (r, list) =>
     queueGeneration: r.queue_generation,
     rev: r.rev,
     ...(r.legacy && { legacy: r.legacy }),
+    ...(r.report_gaps && { reportGaps: true }),
     ...(r.notes !== undefined && { notes: r.notes, docs: r.docs, lastNoteAt: r.last_note }),
   };
 const noteOut = (r) => ({
@@ -263,6 +265,14 @@ export function openDev(
       .some((c) => c.name === 'queue_generation')
   )
     db.exec('alter table tasks add column queue_generation integer not null default 0');
+  // Отчёт с неисполненным остатком — жёлтый бейджик на карточке задачи
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'report_gaps')
+  )
+    db.exec('alter table tasks add column report_gaps integer not null default 0');
 
   const q = {
     list: db.prepare(`
@@ -636,7 +646,7 @@ export function openDev(
     const waiver = status === 'done' ? closureWaiver(t, b, report) : null;
     const now = Date.now();
     tx(() => {
-      setStatus(t, status, by, now);
+      setStatus(t, status, by, now, waiver ? { report_gaps: 1 } : {});
       if (waiver) q.addNote.run(t.id, by, 'note', `Закрыто с оговоркой — ${waiver}`, now);
       q.addNote.run(t.id, by, 'report', report, now);
     });
