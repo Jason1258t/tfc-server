@@ -1,0 +1,17 @@
+{
+  "name": "@tfc/ocw-server",
+  "private": true,
+  "version": "1.0.0",
+  "description": "OCW server: независимая служба — собственный процесс, конфиг (переменные окружения), health/readiness, auth (ключи OCW, отдельные от pack-ключей), состояние воркера и сессии",
+  "type": "module",
+  "exports": {
+    "./*": "./lib/*.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "DATA_DIR=./data node --watch server.mjs"
+  }
+}
