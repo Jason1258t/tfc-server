@@ -7,6 +7,7 @@
  * который вызывает test*() и runAllTests(). Этот модуль не создаёт HTTP endpoints
  * и не меняет существующие модули — только тестирует их через публичный API.
  */
+/* eslint-disable no-unused-vars */
 
 import fs from 'node:fs';
 import path from 'node:path';

@@ -52,19 +52,19 @@ node --watch server.mjs                  # http://127.0.0.1:8791, данные �
 
 ### Канал управления работником (gRPC + WebSocket)
 
-| Запрос                             | Кто             | Что делает                                                   |
-| ---------------------------------- | --------------- | ------------------------------------------------------------ |
-| `POST /dev/command`                | admin/worker    | команда через gRPC + command-journal (commandId, payload hash, expectedStateVersion) |
-| `GET /dev/command/:w/:c`           | ключ любой роли | результат команды из journal (без WS уведомления, GetCommandResult) |
-| `GET /dev/state/:w`                | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor) |
+| Запрос                   | Кто             | Что делает                                                                           |
+| ------------------------ | --------------- | ------------------------------------------------------------------------------------ |
+| `POST /dev/command`      | admin/worker    | команда через gRPC + command-journal (commandId, payload hash, expectedStateVersion) |
+| `GET /dev/command/:w/:c` | ключ любой роли | результат команды из journal (без WS уведомления, GetCommandResult)                  |
+| `GET /dev/state/:w`      | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor)    |
 
 ### Старые HTTP/SSE обёртки (только миграция)
 
-| Запрос                             | Кто             | Что делает                                                   |
-| ---------------------------------- | --------------- | ------------------------------------------------------------ |
-| `POST /dev/sse/command`            | admin/worker    | тот же handler и journal, один writer; без скрытого fallback на WS |
-| `GET /dev/sse/command/:w/:c`       | ключ любой роли | тот же journal                                               |
-| `GET /dev/sse/state/:w`            | ключ любой роли | gRPC GetState через тот же handler                           |
+| Запрос                       | Кто             | Что делает                                                         |
+| ---------------------------- | --------------- | ------------------------------------------------------------------ |
+| `POST /dev/sse/command`      | admin/worker    | тот же handler и journal, один writer; без скрытого fallback на WS |
+| `GET /dev/sse/command/:w/:c` | ключ любой роли | тот же journal                                                     |
+| `GET /dev/sse/state/:w`      | ключ любой роли | gRPC GetState через тот же handler                                 |
 
 Ответы — JSON, ошибка — `{ error, ... }`.
 
