@@ -2,8 +2,8 @@
 /**
  * OCW сервер «TFC Studio»: независимая служба OpenCode Worker — собственный процесс,
  * конфиг (переменные окружения), health/readiness, auth (ключи OCW, роли admin/worker/site,
- * отдельные от pack-ключей), состояние воркера (worker_snapshot) и сессии (worker_sessions).
- * Без runtime-зависимости от pack server.
+ * отдельные от pack-ключей), состояние воркера (worker_snapshot) и сессии (worker_sessions),
+ * плюс канал управления работником (gRPC + WebSocket) через command-journal.
  *
  *   GET    /health                   — жив ли (без ключа)
  *   GET    /ready                    — готов принимать запросы (без ключа)
@@ -16,15 +16,27 @@
  *   GET    /dev/sessions/:task       — итоги попыток сессий задачи                        ключ любой роли
  *   GET    /dev/sessions/:task/:attempt — одна сессия с событиями                        ключ любой роли
  *
+ *   POST   /dev/command              — команда через gRPC + journal                      admin/worker
+ *   GET    /dev/command/:w/:c        — результат из journal (без WS уведомления)          ключ любой роли
+ *   GET    /dev/state/:w             — состояние работника через gRPC GetState            ключ любой роли
+ *
+ *   POST   /dev/sse/command          — старый HTTP/SSE wrapper → тот же handler/journal   admin/worker
+ *   GET    /dev/sse/command/:w/:c    — старый wrapper → тот же journal                    ключ любой роли
+ *   GET    /dev/sse/state/:w         — старый wrapper → gRPC GetState                    ключ любой роли
+ *
  * Настройки — переменные окружения (см. .env.example). Запуск: node server.mjs.
  */
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
+import fs from 'node:fs';
 import { loadConfig } from './lib/config.mjs';
 import { openAuth, requireRole } from './lib/auth.mjs';
 import { openStore } from './lib/store.mjs';
 import { health, readiness, setStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
+import { createWsServer } from './lib/ws-server.mjs';
+import { createIntegration } from './lib/integration.mjs';
 
 const config = loadConfig();
 const auth = openAuth(config.dataDir, { roles: config.roles });
@@ -32,6 +44,19 @@ const store = openStore(config.dataDir, {
   packDataDir: config.packDataDir ?? path.join(config.dataDir, '..', 'pack-server', 'data'),
 });
 setStore(store);
+
+// Координация каналов: один writer (journal), gRPC клиент к работнику, WS-обновления.
+const integration = createIntegration({
+  config,
+  onCommandResult: (row) => {
+    console.log(`command ${row.workerId}/${row.commandId} → ${row.state} (sv=${row.stateVersion})`);
+  },
+  onWsEvent: (ev) => {
+    if (!ev.applied) {
+      console.log(`WS event not applied: ${ev.reason ?? 'unknown'}`);
+    }
+  },
+});
 
 // ---------------------------------------------------------------- доступ
 
@@ -113,7 +138,7 @@ async function handle(req, res) {
     }
     if (parts.length === 3 && req.method === 'DELETE') {
       const revoked = await auth.revoke(parts[2]);
-      console.log(`− ключ OCW ${revoked.id} «${revoked.name}» (${revoked.role}) — ${k.name}`);
+      console.log(`− ключ OCW ${revoked.id} «${revoked.name}» — ${k.name}`);
       return json(res, 200, { ok: true, revoked });
     }
     throw new HttpError(404, 'Нет такого адреса');
@@ -150,6 +175,85 @@ async function handle(req, res) {
     return json(res, 200, { session: s });
   }
 
+  // ---------------------------------------------------------------- команды (gRPC + journal)
+
+  if (parts[0] === 'dev' && parts[1] === 'command' && parts.length === 2 && req.method === 'POST') {
+    const k = await who(req, 'worker');
+    const body = await readJsonBody(req);
+    const row = await integration.handleCommand({
+      workerId: body.workerId,
+      commandId: body.commandId,
+      method: body.method,
+      payload: body.payload,
+      actor: body.actor ?? k.name,
+      correlationId: body.correlationId,
+      expiresAt: body.expiresAt,
+      expectedStateVersion: body.expectedStateVersion,
+    });
+    return json(res, 200, row);
+  }
+
+  if (parts[0] === 'dev' && parts[1] === 'command' && parts.length === 3 && req.method === 'GET') {
+    await anyKey(req);
+    const workerId = parts[2];
+    const commandId = parts[3];
+    const result = await integration.getCommandResult(workerId, commandId);
+    return json(res, 200, result);
+  }
+
+  if (parts[0] === 'dev' && parts[1] === 'state' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    const workerId = parts[2];
+    const state = await integration.getWorkerState(workerId);
+    return json(res, 200, state);
+  }
+
+  // ---------------------------------------------------------------- старые HTTP/SSE обёртки (миграция)
+  // Тот же handler и journal, один writer. Без скрытого fallback на WS.
+
+  if (
+    parts[0] === 'dev' &&
+    parts[1] === 'sse' &&
+    parts[2] === 'command' &&
+    parts.length === 3 &&
+    req.method === 'POST'
+  ) {
+    const k = await who(req, 'worker');
+    const body = await readJsonBody(req);
+    const row = await integration.handleCommand({
+      workerId: body.workerId,
+      commandId: body.commandId,
+      method: body.method,
+      payload: body.payload,
+      actor: body.actor ?? k.name,
+      correlationId: body.correlationId,
+      expiresAt: body.expiresAt,
+      expectedStateVersion: body.expectedStateVersion,
+    });
+    return json(res, 200, row);
+  }
+
+  if (
+    parts[0] === 'dev' &&
+    parts[1] === 'sse' &&
+    parts[2] === 'command' &&
+    parts.length === 4 &&
+    req.method === 'GET'
+  ) {
+    await anyKey(req);
+    const workerId = parts[3];
+    const commandId = parts[4];
+    const result = await integration.getCommandResult(workerId, commandId);
+    return json(res, 200, result);
+  }
+
+  if (parts[0] === 'dev' && parts[1] === 'sse' && parts[2] === 'state' && parts.length === 3 && req.method === 'GET') {
+    await anyKey(req);
+    const workerId = parts[3];
+    const state = await integration.getWorkerState(workerId);
+    return json(res, 200, state);
+  }
+
   throw new HttpError(404, 'Нет такого адреса');
 }
 
@@ -182,3 +286,52 @@ server.listen(config.port, config.host, async () => {
       'Нет ни одного ключа администратора OCW. Создайте: node cli.mjs key add <имя> --role admin (DATA_DIR=<папка>)',
     );
 });
+
+// ---------------------------------------------------------------- WSS endpoint для потока событий воркера
+
+// Отдельный HTTPS (WSS) сервер — только если заданы сертификат и ключ.
+// WS бизнес-команды (pause/cancel/retry/config) не принимаются через поток (ws-server → 409/POLICY_VIOLATION);
+// все команды идут через HTTP /dev/command (один writer, journal).
+let wssServer = null;
+let wsServer = null;
+if (config.ws.cert && config.ws.key) {
+  try {
+    const tlsOpts = {
+      cert: fs.readFileSync(config.ws.cert),
+      key: fs.readFileSync(config.ws.key),
+    };
+    wssServer = https.createServer(tlsOpts);
+    wsServer = createWsServer({
+      server: wssServer,
+      config: {
+        wsHost: config.ws.host,
+        workerKey: config.ws.workerKey,
+        maxEventsPerConnection: config.ws.maxEventsPerConnection,
+        heartbeatMs: config.ws.heartbeatMs,
+        heartbeatTimeoutMs: config.ws.heartbeatTimeoutMs,
+        maxMessageSize: config.ws.maxMessageSize,
+      },
+      store,
+      emitEvent: async (env) => {
+        // Событие от работника через WS поток обновляет command-journal (координация каналов, #13).
+        try {
+          await integration.handleWsEvent(env);
+        } catch (e) {
+          console.error(`WS event update failed: ${e.message}`);
+        }
+      },
+    });
+    wssServer.listen(config.ws.port, config.ws.host, () => {
+      console.log(`OCW WSS: wss://${config.ws.host}:${config.ws.port}/ocw/events (сертификат ${config.ws.cert})`);
+    });
+  } catch (e) {
+    console.warn(`Не удалось запустить WSS сервер: ${e.message}`);
+  }
+} else {
+  console.warn(
+    'OCW_WS_CERT и OCW_WS_KEY не заданы — WSS endpoint не поднимается. ' +
+      'Для тестов сгенерируйте самоподписанный сертификат (см. подзадачу #12 тест).',
+  );
+}
+
+export { wssServer, wsServer, integration };

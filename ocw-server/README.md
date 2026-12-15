@@ -50,7 +50,36 @@ node --watch server.mjs                  # http://127.0.0.1:8791, данные �
 | `GET /dev/sessions/:task`          | ключ любой роли | итоги попыток сессий задачи (свежие сверху)                  |
 | `GET /dev/sessions/:task/:attempt` | ключ любой роль | одна сессия с событиями                                      |
 
+### Канал управления работником (gRPC + WebSocket)
+
+| Запрос                             | Кто             | Что делает                                                   |
+| ---------------------------------- | --------------- | ------------------------------------------------------------ |
+| `POST /dev/command`                | admin/worker    | команда через gRPC + command-journal (commandId, payload hash, expectedStateVersion) |
+| `GET /dev/command/:w/:c`           | ключ любой роли | результат команды из journal (без WS уведомления, GetCommandResult) |
+| `GET /dev/state/:w`                | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor) |
+
+### Старые HTTP/SSE обёртки (только миграция)
+
+| Запрос                             | Кто             | Что делает                                                   |
+| ---------------------------------- | --------------- | ------------------------------------------------------------ |
+| `POST /dev/sse/command`            | admin/worker    | тот же handler и journal, один writer; без скрытого fallback на WS |
+| `GET /dev/sse/command/:w/:c`       | ключ любой роли | тот же journal                                               |
+| `GET /dev/sse/state/:w`            | ключ любой роли | gRPC GetState через тот же handler                           |
+
 Ответы — JSON, ошибка — `{ error, ... }`.
+
+### Сетевой мост (задача #764)
+
+OCW сервер общается с независимым воркником через два разделённых канала:
+
+- **gRPC WorkerControl** (управление) — приватный HTTP/2 + mTLS маршрут server→worker. Методы: GetCapabilities, GetState, PauseExecutor, ResumeExecutor, CancelAttempt, RetryTask, UpdateConfig, GetCommandResult. Публичного listener нет; endpoint слушает только приватный интерфейс. mTLS + peer identity + per-method auth. RPC deadline; повтор только с исходным commandId.
+- **WebSocket события** (источник — воркер) — исходящее WSS соединение воркера → OCW сервер. Только event/status/log/snapshot + heartbeat/ack/resume/auth; бизнес-команды отклоняются. Envelope: workerEpoch, streamId, seq, eventId, stateVersion, commandId/operationId. Durable replay, cursor, gap → snapshot+watermark, bounded buffers, раздельное здоровье каналов.
+
+Command-journal (`workerId`+`commandId` + payload hash) обеспечивает атомарную дедупликацию; состояния accepted/running/applied/failed/reconciling переживают рестарт. GetCommandResult/GetState восстанавливают результат без потерянного WS-события.
+
+## Переменные окружения
+
+См. `.env.example`.
 
 ## Перенос состояния из pack server
 

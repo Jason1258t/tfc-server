@@ -25,6 +25,25 @@ export function loadConfig(env = process.env) {
   /** pack-ключ для вызовов compatibility-прокси (без ключа — прокси закрыт). */
   const packToken = env.OCW_PACK_TOKEN ?? '';
 
+  /** gRPC WorkerControl — приватный канал к независимому воркеру (mTLS, HTTP/2). */
+  const workerGrpcHost = env.WORKER_GRPC_HOST ?? '127.0.0.1';
+  const workerGrpcPort = Number(env.WORKER_GRPC_PORT ?? 8792);
+  const workerGrpcCa = env.WORKER_GRPC_CA ?? '';
+  const workerGrpcKey = env.WORKER_GRPC_KEY ?? '';
+  const workerGrpcCert = env.WORKER_GRPC_CERT ?? '';
+  const workerGrpcTimeoutMs = Number(env.WORKER_GRPC_TIMEOUT_MS ?? 10000);
+
+  /** WebSocket (WSS) поток событий от воркера. */
+  const wsHost = env.OCW_WS_HOST ?? env.HOST ?? '127.0.0.1';
+  const wsPort = Number(env.OCW_WS_PORT ?? 8794);
+  const wsWorkerKey = env.OCW_WS_WORKER_KEY ?? '';
+  const wsCert = env.OCW_WS_CERT ?? ''; // путь к сертификату WSS (самоподписанный для тестов)
+  const wsKey = env.OCW_WS_KEY ?? ''; // путь к приватному ключу WSS
+  const wsMaxEventsPerConnection = Number(env.OCW_WS_MAX_EVENTS ?? 10000);
+  const wsHeartbeatMs = Number(env.OCW_WS_HEARTBEAT_MS ?? 30000);
+  const wsHeartbeatTimeoutMs = Number(env.OCW_WS_HEARTBEAT_TIMEOUT_MS ?? 90000);
+  const wsMaxMessageSize = Number(env.OCW_WS_MAX_MESSAGE_SIZE ?? 256 * 1024);
+
   return {
     port,
     host,
@@ -35,6 +54,25 @@ export function loadConfig(env = process.env) {
     origins,
     packBase,
     packToken,
+    ws: {
+      host: wsHost,
+      port: wsPort,
+      workerKey: wsWorkerKey,
+      cert: wsCert,
+      key: wsKey,
+      maxEventsPerConnection: wsMaxEventsPerConnection,
+      heartbeatMs: wsHeartbeatMs,
+      heartbeatTimeoutMs: wsHeartbeatTimeoutMs,
+      maxMessageSize: wsMaxMessageSize,
+    },
+    workerGrpc: {
+      host: workerGrpcHost,
+      port: workerGrpcPort,
+      ca: workerGrpcCa,
+      key: workerGrpcKey,
+      cert: workerGrpcCert,
+      timeoutMs: workerGrpcTimeoutMs,
+    },
     roles: ROLES,
     isRole(r) {
       return ROLES.includes(r);

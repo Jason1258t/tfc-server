@@ -1,0 +1,82 @@
+// gRPC WorkerControl — приватный endpoint независимого сервера OCW.
+// Вызывается OCW сервером по приватной связи (mTLS, HTTP/2, с deadlines).
+// Реализация без protobufjs: см. server/ocw-server/lib/protobuf.mjs и lib/grpc-client.mjs.
+
+syntax = "proto3";
+
+package worker_control;
+
+// Статус команды в журнале команд (согласуется с command-journal.mjs STATES).
+enum CommandState {
+  ACCEPTED = 0;
+  REJECTED = 1;
+  RUNNING = 2;
+  APPLIED = 3;
+  FAILED = 4;
+  RECONCILING = 5;
+}
+
+message GetCapabilitiesRequest {}
+
+message CapabilitiesResponse {
+  string version = 1;
+  repeated string methods = 2;
+  int32 maxMessageSize = 3;
+}
+
+message GetStateRequest {}
+
+message GetStateResponse {
+  int64 stateVersion = 1;
+  int64 workerEpoch = 2;
+  string streamCursor = 3;
+  int64 timestamp = 4;
+}
+
+message CommandRequest {
+  string commandId = 1;
+  string workerId = 2;
+  string executorId = 3;
+  string taskId = 4;
+  string attemptId = 5;
+  int64 expectedStateVersion = 6;
+  int64 issuedAt = 7;
+  int64 expiresAt = 8;
+  string actor = 9;
+  string correlationId = 10;
+  bytes payload = 11;
+}
+
+message CommandResponse {
+  string commandId = 1;
+  CommandState state = 2;
+  string operationId = 3;
+  bytes result = 4;
+  int64 stateVersion = 5;
+  string error = 6;
+  bool retryable = 7;
+}
+
+message GetCommandResultRequest {
+  string commandId = 1;
+  string workerId = 2;
+}
+
+message GetCommandResultResponse {
+  CommandState state = 1;
+  string operationId = 2;
+  bytes result = 3;
+  int64 stateVersion = 4;
+  bool found = 5;
+}
+
+service WorkerControl {
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (CapabilitiesResponse);
+  rpc GetState(GetStateRequest) returns (GetStateResponse);
+  rpc PauseExecutor(CommandRequest) returns (CommandResponse);
+  rpc ResumeExecutor(CommandRequest) returns (CommandResponse);
+  rpc CancelAttempt(CommandRequest) returns (CommandResponse);
+  rpc RetryTask(CommandRequest) returns (CommandResponse);
+  rpc UpdateConfig(CommandRequest) returns (CommandResponse);
+  rpc GetCommandResult(GetCommandResultRequest) returns (GetCommandResultResponse);
+}
