@@ -141,6 +141,8 @@ const TASK_WRITE = [
   'note',
   'force',
   'by',
+  'workerMayTake',
+  'project',
 ];
 const CHECK_HINT = { checklist: 'Пункты правятся через POST /dev/tasks/:id/checks (MCP dev_check).' };
 const ACTIVE = new Set(['queued', 'doing', 'review']);
@@ -211,6 +213,7 @@ const taskOut = (r, list) =>
     ...(r.project && { project: r.project }),
     ...(r.legacy && { legacy: r.legacy }),
     ...(r.report_gaps && { reportGaps: true }),
+    ...(r.worker_may_take !== undefined && { workerMayTake: r.worker_may_take === 1 }),
     ...(r.notes !== undefined && { notes: r.notes, docs: r.docs, lastNoteAt: r.last_note }),
   };
 const noteOut = (r) => ({
@@ -283,6 +286,14 @@ export function openDev(
       .some((c) => c.name === 'project')
   )
     db.exec('alter table tasks add column project text');
+  // Может ли воркер взять задачу в работу: по умолчанию true; задачу с false в очередь не ставит и не берёт
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'worker_may_take')
+  )
+    db.exec('alter table tasks add column worker_may_take integer not null default 1');
 
   const q = {
     list: db.prepare(`
@@ -454,6 +465,7 @@ export function openDev(
 
   /** Поля задачи из тела запроса (только переданные) */
   function taskFields(b, creating) {
+    if (b.workerMayTake !== undefined && typeof b.workerMayTake !== 'boolean') throw bad('workerMayTake — boolean');
     const f = {
       title: text(b.title, 'title', LIMITS.title, { required: creating }),
       body: text(b.body, 'body', LIMITS.body),
@@ -464,6 +476,7 @@ export function openDev(
       assignee: short(b.assignee, 'assignee', 40),
       branch: short(b.branch, 'branch', 120),
       project: short(b.project, 'project', 40),
+      worker_may_take: b.workerMayTake === undefined ? undefined : Number(b.workerMayTake),
     };
     if (b.title !== undefined && !f.title) throw bad('title — не пустая строка');
     return Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined));
@@ -473,6 +486,7 @@ export function openDev(
     if (!legacy && typeof b.body === 'string' && b.body.length > 2400)
       throw bad('Описание — до 2400 символов (примерно один экран). Подробный план прикрепите документом к задаче.');
     const f = { kind: 'feature', status: 'todo', priority: 1, ...taskFields(b, true) };
+    if (f.status === 'queued' && f.worker_may_take === 0) throw new HttpError(409, 'Воркеру запрещено брать задачу');
     if (f.status === 'queued') {
       f.assignee = workerNick;
       f.queued_at ??= createdAt ?? now;
@@ -483,7 +497,7 @@ export function openDev(
       const r = db
         .prepare(
           `insert into tasks (title, body, kind, area, status, priority, assignee, branch, project, checklist, author,
-            created_at, updated_at, done_at, queued_at, queue_generation, legacy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            created_at, updated_at, done_at, queued_at, queue_generation, legacy, worker_may_take) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           f.title,
@@ -503,6 +517,7 @@ export function openDev(
           f.queued_at ?? null,
           f.queue_generation ?? 0,
           legacy,
+          f.worker_may_take ?? 1,
         );
       const id = Number(r.lastInsertRowid);
       if (b.checklist !== undefined) checks.addInitial(id, b.checklist, by, createdAt ?? now);
@@ -520,6 +535,8 @@ export function openDev(
    */
   function queueFields(cur, f) {
     const status = f.status ?? cur.status;
+    if (status === 'queued' && (f.worker_may_take ?? cur.worker_may_take) === 0)
+      throw new HttpError(409, 'Воркеру запрещено брать задачу: сначала снимите её с очереди');
     if (status === 'queued') {
       if (!QUEUEABLE.has(cur.status))
         throw new HttpError(
@@ -542,7 +559,8 @@ export function openDev(
 
   function updateTask(id, b, by) {
     const cur = getTask(id);
-    const guarded = b.title !== undefined || b.body !== undefined || b.checklist !== undefined;
+    const guarded =
+      b.title !== undefined || b.body !== undefined || b.checklist !== undefined || b.workerMayTake !== undefined;
     if (guarded || b.baseRev !== undefined) checkRev(cur, b.baseRev, `Задача #${cur.id}`);
     const f = taskFields(b, false);
     queueFields(cur, f);
@@ -554,10 +572,6 @@ export function openDev(
     if (!changed.length && !note && b.checklist === undefined) return cur.id;
     tx(() => {
       const newStatus = f.status !== undefined ? f.status : cur.status;
-      if (f.status === 'queued' && cur.status !== 'queued') {
-        const br = blockedReasonFor(cur.id);
-        if (br) throw new HttpError(409, br, { blockedReason: br });
-      }
       const listChanged = b.checklist !== undefined && checks.replace(cur, b.checklist, by, now);
       // Остаток проверяется по уже записанному списку: PATCH с готовым чек-листом и status=done проходит.
       // Причина закрытия с оговоркой — сам note запроса, он пишется ниже.
@@ -603,6 +617,8 @@ export function openDev(
     const t = getTask(id);
     if (CLOSED.has(t.status) && b.reopen !== true)
       throw new HttpError(409, `Задача #${t.id} закрыта (${t.status}): переоткрыть — reopen=true`);
+    if ((isWorker(by) || by.toLowerCase() === 'ocworker' || b.queueClaim !== undefined) && !t.worker_may_take)
+      throw new HttpError(409, `Воркеру запрещено брать #${t.id}`);
     // Переименование воркера не даёт права на ручной OpenCode или чужую работу.
     // Поколение защищает от снятия и повторной постановки, снимок — от выдуманного queue-id.
     let workerClaim = false;
@@ -641,6 +657,82 @@ export function openDev(
       if (note) q.addNote.run(t.id, by, 'note', note, now);
     });
     return t.id;
+  }
+
+  /** Атомарно готовит очередь; запуск остаётся за обычным start с проверкой поколения и владельца. */
+  function prepareDependencies(id, b, by, who) {
+    rejectUnknown(b, ['by', 'baseRev', 'projects']);
+    if (
+      b.projects !== undefined &&
+      (!Array.isArray(b.projects) ||
+        !b.projects.length ||
+        b.projects.length > 100 ||
+        !b.projects.every((p) => typeof p === 'string' && p.length <= 40))
+    )
+      throw bad('projects — непустой список доступных проектов');
+    if (!isWorkerKey(who)) throw new HttpError(403, 'Подготовка цепочки требует ключ admin/worker');
+    return tx(() => {
+      const target = getTask(id);
+      if (b.baseRev !== undefined) checkRev(target, b.baseRev, `Задача #${target.id}`);
+      if (target.status !== 'queued') throw new HttpError(409, `Задача #${target.id} не в очереди`);
+      const chain = [];
+      const visited = new Set();
+      const visiting = new Set();
+      const visit = (taskId) => {
+        if (visiting.has(taskId)) throw new HttpError(409, `Цикл зависимостей у #${taskId}`);
+        if (visited.has(taskId)) return;
+        const task = getTask(taskId);
+        if (task.status === 'done') return;
+        if (b.projects && task.project && !b.projects.includes(task.project))
+          throw new HttpError(409, `Проект ${task.project} задачи #${task.id} недоступен воркеру`);
+        if (!task.worker_may_take) throw new HttpError(409, `Воркеру запрещено брать #${task.id}`);
+        if (!QUEUEABLE.has(task.status))
+          throw new HttpError(
+            409,
+            `Предшественник #${task.id} недоступен (${task.status}, ${task.assignee ?? 'без исполнителя'})`,
+          );
+        if (task.assignee && !isWorker(task.assignee) && task.assignee.toLowerCase() !== 'ocworker')
+          throw new HttpError(409, `Задача #${task.id} назначена ${task.assignee}`);
+        visiting.add(taskId);
+        const preds = db
+          .prepare("select source from links where target = ? and kind = 'blocks' order by id")
+          .all('#' + taskId);
+        for (const { source } of preds) {
+          if (!/^#[1-9]\d*$/.test(source)) throw new HttpError(409, `Неподдерживаемая зависимость ${source}`);
+          visit(Number(source.slice(1)));
+        }
+        visiting.delete(taskId);
+        visited.add(taskId);
+        chain.push(task);
+      };
+      visit(target.id);
+      const current = db
+        .prepare("select id from tasks where status = 'queued' order by queued_at, id")
+        .all()
+        .map((t) => t.id);
+      const ids = chain.map((t) => t.id);
+      // Незаблокированная цель и повторная подготовка ничего не переставляют.
+      if (chain.length === 1 || ids.every((id, i) => current[i] === id)) return { ids, changed: false };
+      const now = Date.now();
+      const base =
+        Math.min(now, db.prepare("select min(queued_at) n from tasks where status = 'queued'").get().n ?? now) -
+        chain.length;
+      chain.forEach((task, i) => {
+        db.prepare(
+          `update tasks set status = 'queued', assignee = ?, queued_at = ?,
+          queue_generation = queue_generation + ?, updated_at = ?, rev = rev + 1 where id = ?`,
+        ).run(workerNick, base + i, task.status === 'queued' ? 0 : 1, now, task.id);
+        if (task.status !== 'queued') q.addNote.run(task.id, by, 'status', `${task.status} → queued`, now);
+      });
+      q.addNote.run(
+        target.id,
+        by,
+        'note',
+        `Перед задачей подготовлена цепочка: ${ids.map((n) => '#' + n).join(' → ')}`,
+        now,
+      );
+      return { ids, changed: true };
+    });
   }
 
   /**
@@ -892,7 +984,8 @@ export function openDev(
           });
         if (byQueue)
           list = list.sort(
-            (x, y) => (x.queued_at ?? Number.MAX_SAFE_INTEGER) - (y.queued_at ?? Number.MAX_SAFE_INTEGER),
+            (x, y) =>
+              (x.queued_at ?? Number.MAX_SAFE_INTEGER) - (y.queued_at ?? Number.MAX_SAFE_INTEGER) || x.id - y.id,
           );
         return [200, { tasks: list.map(taskView) }];
       }
@@ -917,10 +1010,12 @@ export function openDev(
         return [200, { ...taskFull(t.id, 20), applied }];
       }
       if (id && sub === 'start' && method === 'POST') return [200, taskFull(startTask(id, b, by, who), 20)];
+      if (id && sub === 'prepare' && method === 'POST') return [200, prepareDependencies(id, b, by, who)];
       if (id && sub === 'finish' && method === 'POST') return [200, taskFull(finishTask(id, b, by), 20)];
       /** Вернуть задачу в очередь воркера после сбоя: из любого состояния (кроме уже в очереди) */
       if (id && sub === 'requeue' && method === 'POST') {
         const t = getTask(id);
+        if (!t.worker_may_take) throw new HttpError(409, 'Воркеру запрещено брать задачу');
         if (t.status === 'queued') throw new HttpError(409, `Задача #${t.id} уже в очереди`);
         rejectUnknown(b, ['by']);
         const now = Date.now();
