@@ -1,0 +1,33 @@
+[Unit]
+Description=OCW сервер «TFC Studio» — независимая служба OpenCode Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tfcocw
+Group=tfcocw
+EnvironmentFile=/etc/tfc-ocw.env
+WorkingDirectory=/opt/tfc-ocw
+ExecStart=/usr/bin/node /opt/tfc-ocw/server.mjs
+Restart=on-failure
+RestartSec=3
+# SIGTERM получает только сервер: он завершает_queue до выхода.
+KillMode=mixed
+TimeoutStopSec=infinity
+
+# Песочница: писать можно только в папку данных
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/tfc-ocw
+
+[Install]
+WantedBy=multi-user.target
