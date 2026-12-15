@@ -35,6 +35,52 @@ node --watch server.mjs                  # http://127.0.0.1:8791, данные �
 - `worker` — снимок воркера (`PUT /dev/worker`) и канал сессий (`/dev/worker/session`).
 - `site` — чтение (`GET /dev/worker`, `GET /dev/sessions/:task`).
 
+## TaskService CLI (builtin/sqlite)
+
+Задачи встроенного трекера можно создавать, ставить в очередь и наблюдать прямо из CLI, без запущенного
+HTTP-сервера и без pack server/TFC/Supabase. CLI работает напрямую с `task-store` + `auth` через файл
+`<DATA_DIR>/dev.db` (node:sqlite).
+
+```
+DATA_DIR=<папка> node cli.mjs task create --key <ключ> --title <строка>
+    [--body ...] [--kind feature|fix|refactor|docs|infra|idea]
+    [--area ...] [--priority 0-3] [--project ...] [--executor ...]
+    [--state open|queued] [--idempotency-key ...]
+DATA_DIR=<папка> node cli.mjs task queue --key <ключ> --id <id задачи>
+DATA_DIR=<папка> node cli.mjs task watch [--key <ключ>] [--id ...] [--project ...] [--state ...] [--limit N]
+DATA_DIR=<папка> node cli.mjs task backup [--dir <папка>]
+DATA_DIR=<папка> node cli.mjs task restore <файл.bak>
+DATA_DIR=<папка> node cli.mjs task stats
+```
+
+- `task create` — создаёт задачу (роль `admin`/`worker`), печатает `id/rev/state`. id генерируется автоматически.
+- `task queue` — переводит задачу в состояние `queued` с отметкой `queued_at` (роль `admin`/`worker`).
+- `task watch` — табличный вывод задач (`id, state, rev, title, project, executor, updatedAt`) с фильтрами;
+  ключ любой роли.
+- `task backup` — резервная копия `dev.db` под именем `task-YYYYMMDDHHMMSS.db` (по умолчанию
+  `<DATA_DIR>/task-backup`, переменная `OCW_TASKS_BACKUP_DIR`).
+- `task restore <файл.bak>` — копирует бэкап обратно на `dev.db`. **Перед restore сервер OCW должен быть остановлен.**
+- `task stats` — статистика хранилища (без ключа, локальный CLI).
+
+Ключ OCW: `--key` или переменная окружения `OCW_KEY`.
+
+### Права на файлы
+
+- `<DATA_DIR>` — `0700` (только владелец).
+- `<DATA_DIR>/dev.db` — `0600` (только владелец читает/пишет).
+
+### Бэкап и восстановление
+
+Бэкап — через `task backup` (или копию папки `<DATA_DIR>`). Восстановление — через `task restore <файл.bak>`
+на остановленном сервере. Для сохранности после удаления контейнера `<DATA_DIR>` должен быть на постоянном
+volume, а бэкапы — отдельно от него.
+
+### Важно
+
+Файл `dev.db` (SQLite) **не должен** размещаться на общей сетевой FS: `node:sqlite` не поддерживает
+multiwriter (одновременную запись нескольких процессов в один файл). Единственный писатель — OCW сервер на
+одном `DATA_DIR`. См. переменные `OCW_TASKS_*` в `.env.example`.
+
 ## API
 
 | Запрос                             | Кто             | Что делает                                                   |
@@ -94,3 +140,138 @@ pack-server `dev.db` (`packDataDir` — по умолчанию `../pack-server/
 ## Переменные окружения
 
 См. `.env.example`.
+
+## TaskService v1 — встроенный трекер задач
+
+TaskService v1 — встроенный трекер задач OCW сервера. Это автономное хранилище задач (профиль `builtin/sqlite` по умолчанию для нового развёртывания), которое один экземпляр OCW сервера владеет и единственный пишет в файл `<DATA_DIR>/dev.db` (node:sqlite). Pack server, сеть TFC и Supabase не нужны. Серверные ключи OCW (роли `admin`/`worker`/`site`) используются для доступа к API; они отдельны от pack-ключей.
+
+TaskService объявляет версию контракта `task-service/v1` (заголовок `Task-Service-Version: v1` и поле `apiVersion` в теле ответа). Клиент проверяет major-версию перед вызовами; при несовпадении major — отказ с кодом `UNSUPPORTED_VERSION`.
+
+### Методы TaskService v1
+
+| Метод      | Что делает                                                                                                                                                                                              | Права            |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| `create`   | Создать задачу: `title` обязателен, также `body`, `kind` (`feature                                                                                                                                      | fix              | refactor | docs | infra | idea`), `area`, `priority`(0–3),`project`, `executor`, `checklist`, `dependsOn`, `idempotencyKey`. Возвращает `Task`с`id`, `rev`, `state`. | `admin`/`worker` |
+| `read`     | Прочитать задачу по `id` с полным состоянием: `rev`, чек-лист, зависимости, ссылки на документы и артефакты, журнал (последние записи). Если задачи нет — `NOT_FOUND` (404).                            | любая роль ключа |
+| `list`     | Список задач с фильтрами (`state`, `project`, `executor`, `kind`, `area`, `priority`, `queued`), сортировкой и пагинацией (`limit`/`offset`).                                                           | любая роль ключа |
+| `update`   | Обновить задачу с оптимистичной блокировкой по `expectedRev`. Если текущая `rev` не совпадает — `REVISION_CONFLICT` (409). При успехе `rev` инкрементируется, `updatedAt` обновляется, запись в журнал. | `admin`/`worker` |
+| `revision` | Вернуть текущую ревизию `{ id, rev, updatedAt }` без остального тела. Используется клиентом перед `update` для получения актуальной `expectedRev`.                                                      | любая роль ключа |
+
+### Чек-лист, журнал, очередь
+
+- **Чек-лист** — пункты `{ id, text, done, order? }`. Операции: добавить пункт, переключить `done = true/false`. Фиксируется в журнале как системное событие, `rev` инкрементируется. Порядок пунктов сохраняется.
+- **Журнал** — append-only записи `{ id, kind, author?, text, createdAt }`, где `kind` — `comment` (комментарий), `status` (смена состояния, пишется автоматически), `note` (рабочая запись), `system` (чек-лист, зависимость, claim/heartbeat/finish/release). Записи не редактируются и не удаляются.
+- **Очередь** — задачи в состоянии `queued` с отметкой `queued_at`, упорядочены по `queued_at`. Задача не может попасть в `queued`, пока все `dependsOn` не в состоянии `done`/`finished` (delivery-readiness).
+
+### Жизненный цикл исполнения: claim → heartbeat → finish → release
+
+| Переход                              | Метод                              | Кто может инициировать                 | Предварительное условие                                  |
+| ------------------------------------ | ---------------------------------- | -------------------------------------- | -------------------------------------------------------- |
+| — → `open`                           | `create`                           | автор задачи                           | `idempotencyKey` опционален                              |
+| `open` → `queued`                    | `queue` / `update {state: queued}` | автор или право на `project`           | все `dependsOn` в `done`/`finished`                      |
+| `open`/`queued` → `claimed`          | `claim`                            | `executor` или право на `project`      | задача не в `claimed`/`in-progress`/`finished`/`dropped` |
+| `claimed` → `in-progress`            | `heartbeat`                        | только текущий claim-холдер            | аренда не истекла, `claimId` совпадает                   |
+| `claimed`/`in-progress` → `finished` | `finish`                           | текущий claim-холдер или админ проекта | аренда не истекла, `claimId` совпадает, delivery-ready   |
+| `claimed`/`in-progress` → `open`     | `release`                          | только claim-холдер                    | аренда не истекла, `claimId` совпадает                   |
+| любое → `dropped`                    | `update {state: dropped}`          | только админ проекта                   | фиксируется в журнале с причиной                         |
+
+`claim` — атомарная операция с арендой (lease/fencing token `claimId`) на время `claimTtl` (по умолчанию 10 мин). После истечения аренды без `heartbeat` задача автоматически возвращается в `open`, claim сбрасывается; старый владелец после `restart` или истечения аренды не может завершить задачу (`finish`/`release` с истёкшим `claimId` — `INSUFFICIENT_RIGHTS` 403).
+
+### Ревизия и идемпотентность
+
+- `rev` растёт при любом изменении задачи (смена `state`, чек-лист, поля, `dependsOn`, claim/heartbeat/finish/release). `rev` используется как `expectedRev` в последующих `update` — клиент должен прочитать актуальную ревизию (`revision`/`read`) и повторить с новой `expectedRev` при конфликте.
+- Ключ идемпотентности `idempotencyKey` (заголовок `Idempotency-Key` / поле `CommandId` в командах claim/heartbeat/finish/release) обязателен для `create`, `claim`, `heartbeat`, `finish`, `release`. Повтор с тем же ключом в окне идемпотентности (24 ч) не дублирует действие — возвращает результат первого вызова. Тот же ключ с иными параметрами — `IDEMPOTENCY_REPLAY` (409). Ключ фиксируется в журнале (`kind=system`).
+
+Управление задачами из командной строки без запущенного HTTP-сервера — см. раздел «TaskService CLI (builtin/sqlite)» выше (`task create/queue/watch/backup/restore/stats`).
+
+## Профиль развёртывания и выбор adapter/backend
+
+TaskService v1 разворачивается в одном из трёх профилей. Выбор задаётся **конфигурацией при развёртывании**, не динамически после сетевой ошибки или недоступности источника. При недоступности источника операция возвращает `SOURCE_UNAVAILABLE` (503) и не скрыто перенаправляется на второй backend — нет автоматического фоллбэка `builtin/sqlite → builtin/supabase` и наоборот, нет перенаправления `builtin → tfc` и обратно.
+
+### Профили
+
+| Профиль            | По умолчанию для нового | Хранилище                               | Credentials                  | Нужна сеть TFC     | Нужен Supabase | Нужен native DB копия в TFC |
+| ------------------ | ----------------------- | --------------------------------------- | ---------------------------- | ------------------ | -------------- | --------------------------- |
+| `builtin/sqlite`   | да                      | SQLite файл + миграции локальной службы | не требуются                 | нет                | нет            | нет                         |
+| `builtin/supabase` | нет                     | Supabase (транзакции/RPC)               | service-role ключ на сервере | нет                | да             | нет                         |
+| `external/tfc`     | нет                     | TFC dev tracker (внешний адаптер)       | credentials TFC              | да (для источника) | нет            | нет                         |
+
+**`adapter=builtin, storage=sqlite`** — профиль по умолчанию для нового развёртывания. Нужен только файл хранилища SQLite и постоянный volume для файла БД. Credentials не требуются (локальный файл). Полный минимальный task flow (`create → read → list → update → revision → claim → heartbeat → finish`) проходит локально без сети TFC и без Supabase. Работает без TFC и без Supabase.
+
+**`adapter=builtin, storage=supabase`** — нужен Supabase `service-role` ключ на сервере (секрет остаётся на сервере, не попадает на клиент/воркер). Проверяется workspace/project isolation (RLS/схемы Supabase). Сеть TFC не нужна. Локальный SQLite файл/volume не требуется.
+
+**`adapter=tfc`** — внешний адаптер TFC dev tracker через тот же контракт `task-service/v1`. Нужна сеть TFC и credentials TFC. Локальный SQLite файл/volume и Supabase не нужны. Существующая рабочая установка TFC сохраняет явно `external/tfc`; обновление не переключает её на пустую native DB.
+
+Переменные окружения профиля задач (все из `.env.example`):
+
+| Переменная                  | Значение по умолчанию    | Назначение                        |
+| --------------------------- | ------------------------ | --------------------------------- |
+| `OCW_TASKS_DB_FILE`         | `<DATA_DIR>/dev.db`      | файл хранилища задач (builtin)    |
+| `OCW_TASKS_BUSY_TIMEOUT_MS` | `5000`                   | busy retry при SQLITE_BUSY, мс    |
+| `OCW_TASKS_RETENTION_DAYS`  | `14`                     | хранение записей задач, дни       |
+| `OCW_TASKS_BACKUP_DIR`      | `<DATA_DIR>/task-backup` | директория резервных копий dev.db |
+
+### Без обязательной миграции текущего TFC deployment
+
+Существующая установка TFC сохраняет внешний источник (`external/tfc`) — обновление не переключает её на пустую native DB и не требует миграции. Новая установка получает `builtin/sqlite`. tasks.storage (хранилище задач) не равно analytics.storage (аналитическое хранилище): выбор хранилища задач независим от аналитики, отсутствие credentials аналитики не ломает task flow.
+
+## Минимальные команды standalone deploy
+
+### Установка
+
+```bash
+sudo mkdir -p /opt/tfc-ocw
+sudo cp -r server/ocw-server/ /opt/tfc-ocw/
+sudo mkdir -p /var/lib/tfc-ocw
+sudo chmod 0700 /var/lib/tfc-ocw
+```
+
+### Первый ключ администратора OCW (отдельный от pack-ключей)
+
+```bash
+cd /opt/tfc-ocw
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs key add host --role admin
+```
+
+Ключ показывается один раз. Потеряли — выдайте новый и отзовите старый. Последний ключ администратора отозвать нельзя: сначала выдайте другой.
+
+### Запуск сервера
+
+```bash
+DATA_DIR=/var/lib/tfc-ocw PORT=8791 node server.mjs
+```
+
+Или systemd служба `tfc-ocw` (см. `deploy/tfc-ocw.service`). Сервер слушает по умолчанию только локально (`127.0.0.1`); наружу смотрит отдельный прокси/мост.
+
+### Работа с задачами (CLI, подзадача 11)
+
+```bash
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs task create --key <ключ> --title "Название" --body "Описание" --kind feature --project site --priority 1
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs task queue --key <ключ> --id <id задачи>
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs task watch --key <ключ> --limit 20
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs task stats
+```
+
+Ключ OCW: `--key` или переменная окружения `OCW_KEY`.
+
+### HTTP API `/tasks` через ключ OCW
+
+```bash
+curl -H "Authorization: Bearer <ключ OCW>" http://127.0.0.1:8791/tasks
+```
+
+### Бэкап и восстановление (бэкап dev.db в `<DATA_DIR>/task-backup`)
+
+```bash
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs task backup
+DATA_DIR=/var/lib/tfc-ocw node cli.mjs task restore <файл.bak>
+```
+
+Перед `restore` сервер OCW должен быть остановлен. Права на `dev.db` — `0600` (только владелец читает/пишет). Для сохранности после удаления контейнера `<DATA_DIR>` должен быть на постоянном volume, а бэкапы — отдельно от него.
+
+## Важные ограничения
+
+- `dev.db` — локальный файл SQLite, **один writer**: на одном `DATA_DIR` должен работать только один экземпляр OCW сервера.
+- Не размещайте `dev.db` на общей сетевой FS: `node:sqlite` не поддерживает multiwriter (одновременную запись нескольких процессов в один файл).
+- Сохранность после удаления контейнера: постоянный volume для `DATA_DIR` + регулярный `task backup` (бэкапы храните отдельно от volume).
+- OCW ключи отдельные от pack-ключей: pack-ключ не открывает OCW API, OCW-ключ не открывает pack API.
