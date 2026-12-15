@@ -33,7 +33,9 @@ import fs from 'node:fs';
 import { loadConfig } from './lib/config.mjs';
 import { openAuth, requireRole } from './lib/auth.mjs';
 import { openStore } from './lib/store.mjs';
-import { health, readiness, setStore } from './lib/health.mjs';
+import { openTaskStore } from './lib/task-store.mjs';
+import { createTaskApi } from './lib/task-api.mjs';
+import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
 import { createIntegration } from './lib/integration.mjs';
@@ -44,6 +46,17 @@ const store = openStore(config.dataDir, {
   packDataDir: config.packDataDir ?? path.join(config.dataDir, '..', 'pack-server', 'data'),
 });
 setStore(store);
+
+// TaskService v1 builtin/sqlite — отдельный экземпляр подключения к тому же dev.db.
+const taskStore = openTaskStore(config.dataDir, { busyTimeoutMs: config.tasksBusyTimeoutMs });
+setTaskStore(taskStore);
+
+// Сброс неистёкших claim при старте сервера (§3.3/§5.6 TaskService v1).
+const resetCount = taskStore.resetClaimsOnStart();
+if (resetCount) console.log(`Сброшено claim при старте: ${resetCount}`);
+
+// TaskService v1 HTTP API (create/read/list/update/revision, чек-лист, журнал, docs, artifacts, очередь/зависимости).
+const taskApi = createTaskApi({ taskStore, config });
 
 // Координация каналов: один writer (journal), gRPC клиент к работнику, WS-обновления.
 const integration = createIntegration({
@@ -124,6 +137,27 @@ async function handle(req, res) {
   if (req.method === 'GET' && url.pathname === '/auth/me') {
     const k = await who(req, 'site');
     return json(res, 200, { id: k.id, name: k.name, role: k.role });
+  }
+
+  // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
+  if (parts[0] === 'tasks') {
+    const k = await who(req, 'site'); // аутентификация; роли проверяются внутри taskApi (чтение — любая, запись — admin/worker)
+    const method = req.method;
+    let reqBody = null;
+    if (method === 'POST' || method === 'PATCH') {
+      reqBody = await readJsonBody(req);
+    }
+    const result = await taskApi.handle(method, parts, url.searchParams, reqBody, k);
+    if (result !== null) {
+      const [status, responseBody] = result;
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Task-Service-Version': 'v1',
+      });
+      res.end(JSON.stringify(responseBody));
+      return;
+    }
   }
 
   // Ключи OCW (администратор)
@@ -275,9 +309,10 @@ const server = http.createServer((req, res) => {
 
 server.listen(config.port, config.host, async () => {
   const s = store.stats();
+  const ts = taskStore.stats();
   console.log(
     `OCW сервер: http://${config.host}:${config.port}, данные — ${config.dataDir}, ` +
-      `снимков ${s.snapshots}, сессий ${s.sessions}`,
+      `снимков ${s.snapshots}, сессий ${s.sessions}, задач ${ts.tasks}`,
   );
   const r = await readiness();
   if (!r.ok) console.warn(`OCW сервер не готов к приёму запросов: ${r.error}`);

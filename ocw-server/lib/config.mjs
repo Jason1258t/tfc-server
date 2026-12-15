@@ -14,6 +14,20 @@ export function loadConfig(env = process.env) {
   const maxTotalBytes = Number(env.OCW_MAX_TOTAL_BYTES ?? 2 * 1024 ** 3);
   const minFreeBytes = Number(env.OCW_MIN_FREE_BYTES ?? 1024 ** 3);
 
+  /** TaskService v1 builtin/sqlite — файл хранилища задач (по умолчанию <dataDir>/dev.db). */
+  const tasksDbFile = env.OCW_TASKS_DB_FILE ?? path.join(dataDir, 'dev.db');
+  /** Busy timeout для busy retry при SQLITE_BUSY (мс). */
+  const tasksBusyTimeoutMs = Number(env.OCW_TASKS_BUSY_TIMEOUT_MS ?? 5000);
+  /** Хранение записей задач (дни) — для очистки/архива (пока без автоматической очистки). */
+  const tasksRetentionDays = Number(env.OCW_TASKS_RETENTION_DAYS ?? 14);
+  /** Директория резервных копий файла задач. */
+  const tasksBackupDir = env.OCW_TASKS_BACKUP_DIR ?? path.join(dataDir, 'task-backup');
+
+  // Важно: файл dev.db (SQLite) должен лежать на локальном диске (постоянный volume),
+  // не на общей сетевой FS. node:sqlite не поддерживает multiwriter (одновременную запись
+  // нескольких процессов в один файл), поэтому единственный писатель — OCW сервер на этом
+  // DATA_DIR. Бэкап/восстановление — через `task backup`/`task restore` CLI (сервер остановлен).
+
   /** Откуда пускать на OCW API (CORS). По умолчанию сайт + localhost на любом порту. */
   const origins = (env.OCW_ORIGINS ?? 'https://tfc-plans-fd2c.web.app,https://tfc-plans-fd2c.firebaseapp.com')
     .split(',')
@@ -51,6 +65,10 @@ export function loadConfig(env = process.env) {
     maxBlobSize,
     maxTotalBytes,
     minFreeBytes,
+    tasksDbFile,
+    tasksBusyTimeoutMs,
+    tasksRetentionDays,
+    tasksBackupDir,
     origins,
     packBase,
     packToken,
