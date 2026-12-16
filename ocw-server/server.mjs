@@ -41,6 +41,13 @@ import { createTaskApi } from './lib/task-api.mjs';
 import { validateAdapterStorage, TASK_ADAPTER_TFC, TASK_ADAPTER_COMPATIBLE } from './lib/config.mjs';
 import { openAnalyticsRepo } from './lib/analytics-repo.mjs';
 import { openAnalyticsClient } from './lib/analytics-client.mjs';
+import { openQualityStore } from './lib/quality-store.mjs';
+import {
+  qualityProfile,
+  checkEdgeCases,
+  computeQlocal,
+  qualityGate,
+} from './lib/quality.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
@@ -116,6 +123,16 @@ if (config.analyticsSupabaseUrl && config.analyticsSupabaseServiceRoleKey) {
   analyticsClient = openAnalyticsClient({
     supabaseUrl: config.analyticsSupabaseUrl,
     serviceRoleKey: config.analyticsSupabaseServiceRoleKey,
+  });
+}
+
+// Хранилище качества (#761 Supabase: evidence, прогоныベンчмарков, агрегаты, policy).
+let qualityStore = null;
+if (config.analyticsSupabaseUrl && config.analyticsSupabaseServiceRoleKey) {
+  qualityStore = openQualityStore({
+    supabaseUrl: config.analyticsSupabaseUrl,
+    serviceRoleKey: config.analyticsSupabaseServiceRoleKey,
+    project: config.analyticsProject ?? 'ocw',
   });
 }
 
@@ -427,6 +444,286 @@ async function handle(req, res) {
       return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
     }
     throw new HttpError(404, 'Нет такого адреса аналитики');
+  }
+
+  // ---------------------------------------------------------------- качество: импорт внешних evidence
+  // POST /quality/evidence — импорт внешних свидетельств (#674 п.1). admin/worker — запись.
+  if (parts[0] === 'quality' && parts[1] === 'evidence' && parts.length === 2 && req.method === 'POST') {
+    const _k = await who(req, 'worker');
+    const body = await readJsonBody(req);
+    if (!qualityStore) {
+      return json(res, 503, {
+        error: 'Хранилище качества не настроено',
+        code: 'QUALITY_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    if (!Array.isArray(body.evidence)) {
+      throw new HttpError(400, 'Тело запроса должно содержать массив evidence');
+    }
+    try {
+      const result = await qualityStore.importEvidence(body.evidence, { project: body.project });
+      const status = result.code === 'SOURCE_UNAVAILABLE' ? 503 : 200;
+      return json(res, status, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /quality/evidence — список внешних evidence (#674 п.1). чтение — любой ключ.
+  if (parts[0] === 'quality' && parts[1] === 'evidence' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    if (!qualityStore) {
+      return json(res, 503, {
+        error: 'Хранилище качества не настроено',
+        code: 'QUALITY_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    try {
+      const result = await qualityStore.listEvidence({
+        model: q.get('model') || undefined,
+        version: q.get('version') || undefined,
+        benchmark: q.get('benchmark') || undefined,
+        limit: q.get('limit') ? Number(q.get('limit')) : 100,
+      });
+      return json(res, 200, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // ---------------------------------------------------------------- качество: прогоныベンчмарков
+  // POST /quality/benchmark/run — запись прогона (#674 п.2). admin/worker — запись.
+  if (
+    parts[0] === 'quality' &&
+    parts[1] === 'benchmark' &&
+    parts[2] === 'run' &&
+    parts.length === 3 &&
+    req.method === 'POST'
+  ) {
+    const _k = await who(req, 'worker');
+    const body = await readJsonBody(req);
+    if (!qualityStore) {
+      return json(res, 503, {
+        error: 'Хранилище качества не настроено',
+        code: 'QUALITY_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    try {
+      const result = await qualityStore.recordRun(body);
+      const status = result.code === 'SOURCE_UNAVAILABLE' ? 503 : 200;
+      return json(res, status, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // POST /quality/benchmark/results — запись результатов кейсов (#674 п.2). admin/worker — запись.
+  if (
+    parts[0] === 'quality' &&
+    parts[1] === 'benchmark' &&
+    parts[2] === 'results' &&
+    parts.length === 3 &&
+    req.method === 'POST'
+  ) {
+    const _k = await who(req, 'worker');
+    const body = await readJsonBody(req);
+    if (!qualityStore) {
+      return json(res, 503, {
+        error: 'Хранилище качества не настроено',
+        code: 'QUALITY_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    if (!Array.isArray(body.results)) {
+      throw new HttpError(400, 'Тело запроса должно содержать массив results');
+    }
+    try {
+      const result = await qualityStore.recordResults(body.results);
+      const status = result.code === 'SOURCE_UNAVAILABLE' ? 503 : 200;
+      return json(res, status, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /quality/benchmark/runs — список прогонов (#674 п.2). чтение — любой ключ.
+  if (
+    parts[0] === 'quality' &&
+    parts[1] === 'benchmark' &&
+    parts[2] === 'runs' &&
+    parts.length === 3 &&
+    req.method === 'GET'
+  ) {
+    await anyKey(req);
+    if (!qualityStore) {
+      return json(res, 503, {
+        error: 'Хранилище качества не настроено',
+        code: 'QUALITY_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    try {
+      const result = await qualityStore.listRuns({
+        model: q.get('model') || undefined,
+        status: q.get('status') || undefined,
+        limit: q.get('limit') ? Number(q.get('limit')) : 50,
+      });
+      return json(res, 200, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /quality/benchmark/results — результаты кейсов (#674 п.2). чтение — любой ключ.
+  if (
+    parts[0] === 'quality' &&
+    parts[1] === 'benchmark' &&
+    parts[2] === 'results' &&
+    parts.length === 3 &&
+    req.method === 'GET'
+  ) {
+    await anyKey(req);
+    if (!qualityStore) {
+      return json(res, 503, {
+        error: 'Хранилище качества не настроено',
+        code: 'QUALITY_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    try {
+      const result = await qualityStore.listResults({
+        runId: q.get('runId') || undefined,
+        caseId: q.get('caseId') || undefined,
+        model: q.get('model') || undefined,
+        limit: q.get('limit') ? Number(q.get('limit')) : 100,
+      });
+      return json(res, 200, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // ---------------------------------------------------------------- качество: профиль и gate
+  // GET /quality/profile/:model — quality profile по роли (#674 п.4). чтение — любой ключ.
+  if (parts[0] === 'quality' && parts[1] === 'profile' && parts.length === 3 && req.method === 'GET') {
+    await anyKey(req);
+    const model = parts[2];
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    const role = q.get('role') || 'code';
+    try {
+      // Читаем результаты наших кейсов и внешние evidence для модели.
+      const qlocalResults = [];
+      let qexternalEvidence = [];
+      if (qualityStore) {
+        try {
+          const runs = await qualityStore.listRuns({ model, limit: 5 });
+          const latestRun = runs.rows[0];
+          if (latestRun) {
+            const results = await qualityStore.listResults({ runId: latestRun.run_id, limit: 100 });
+            qlocalResults.push(...results.rows);
+          }
+          const evidence = await qualityStore.listEvidence({ model, limit: 100 });
+          qexternalEvidence = evidence.rows;
+        } catch {
+          // Supabase недоступен — считаем без данных.
+        }
+      }
+
+      const caseResults = qlocalResults.map((r) => ({
+        caseId: r.case_id,
+        score: r.score,
+        weight: (r._meta && r._meta.weight) ?? 1,
+        verdict: r.verdict,
+        verified: r._meta ? r._meta.verified !== false : true,
+      }));
+
+      const profile = qualityProfile(
+        caseResults,
+        qexternalEvidence,
+        {
+          model,
+          version: q.get('version') || undefined,
+          harness: q.get('harness') || undefined,
+          benchmark: q.get('benchmark') || undefined,
+        },
+        role,
+        { rLower: q.get('rLower') ? Number(q.get('rLower')) : null },
+      );
+      return json(res, 200, profile);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /quality/gate/:model — проверка gate (#674 п.4). чтение — любой ключ.
+  if (parts[0] === 'quality' && parts[1] === 'gate' && parts.length === 3 && req.method === 'GET') {
+    await anyKey(req);
+    const model = parts[2];
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    const role = q.get('role') || 'code';
+    const rLower = q.get('rLower') ? Number(q.get('rLower')) : null;
+    try {
+      const qlocalResults = [];
+      if (qualityStore) {
+        try {
+          const runs = await qualityStore.listRuns({ model, limit: 5 });
+          const latestRun = runs.rows[0];
+          if (latestRun) {
+            const results = await qualityStore.listResults({ runId: latestRun.run_id, limit: 100 });
+            qlocalResults.push(...results.rows);
+          }
+        } catch {
+          /* Supabase недоступен — без данных. */
+        }
+      }
+      const caseResults = qlocalResults.map((r) => ({
+        caseId: r.case_id,
+        score: r.score,
+        weight: (r._meta && r._meta.weight) ?? 1,
+        verdict: r.verdict,
+        verified: r._meta ? r._meta.verified !== false : true,
+      }));
+      const qlocal = computeQlocal(caseResults);
+      const gate = qualityGate(qlocal, role, { rLower });
+      return json(res, 200, { model, role, qlocal, gate });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /quality/edge-cases — проверка крайних случаев (#674 п.6). чтение — любой ключ.
+  if (parts[0] === 'quality' && parts[1] === 'edge-cases' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    const checks = checkEdgeCases();
+    const allOk = checks.every((c) => c.ok);
+    return json(res, 200, { allOk, checks, count: checks.length });
   }
 
   throw new HttpError(404, 'Нет такого адреса');
