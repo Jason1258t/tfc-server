@@ -34,6 +34,7 @@ import { loadConfig } from './lib/config.mjs';
 import { openAuth, requireRole } from './lib/auth.mjs';
 import { openStore } from './lib/store.mjs';
 import { openTaskStore } from './lib/task-store.mjs';
+import { openTaskStoreSupabase } from './lib/task-store-supabase.mjs';
 import { createTaskApi } from './lib/task-api.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
@@ -47,8 +48,24 @@ const store = openStore(config.dataDir, {
 });
 setStore(store);
 
-// TaskService v1 builtin/sqlite — отдельный экземпляр подключения к тому же dev.db.
-const taskStore = openTaskStore(config.dataDir, { busyTimeoutMs: config.tasksBusyTimeoutMs });
+// TaskService v1 storage — выбор при развёртывании: sqlite (по умолчанию) | supabase.
+// service-role ключ Supabase не попадает в браузер/раннер/логи — только на сервере.
+let taskStore;
+if (config.tasksStorage === 'supabase') {
+  if (!config.tasksSupabaseUrl || !config.tasksSupabaseServiceRoleKey) {
+    throw new Error('OCW_TASKS_STORAGE=supabase требует OCW_TASKS_SUPABASE_URL и OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY');
+  }
+  taskStore = openTaskStoreSupabase({
+    supabaseUrl: config.tasksSupabaseUrl,
+    serviceRoleKey: config.tasksSupabaseServiceRoleKey,
+    busyTimeoutMs: config.tasksBusyTimeoutMs,
+  });
+} else if (config.tasksStorage === 'sqlite') {
+  // TaskService v1 builtin/sqlite — отдельный экземпляр подключения к тому же dev.db.
+  taskStore = openTaskStore(config.dataDir, { busyTimeoutMs: config.tasksBusyTimeoutMs });
+} else {
+  throw new Error(`Неподдерживаемый OCW_TASKS_STORAGE: ${config.tasksStorage} (ожидается sqlite|supabase)`);
+}
 setTaskStore(taskStore);
 
 // Сброс неистёкших claim при старте сервера (§3.3/§5.6 TaskService v1).
