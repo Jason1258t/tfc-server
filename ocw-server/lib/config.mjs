@@ -244,5 +244,35 @@ export function loadConfig(env = process.env) {
     isRole(r) {
       return ROLES.includes(r);
     },
+
+    // ---------------------------------------------------------------- аналитика (OpenCode Worker → Supabase)
+    // Аналитика не блокирует нативный task flow: отсутствие credentials → отключена или bounded outbox.
+    analyticsEnabled: Boolean(env.OCW_ANALYTICS_ENABLED === '1' || env.OCW_ANALYTICS_ENABLED === 'true'),
+    analyticsSupabaseUrl: env.OCW_ANALYTICS_SUPABASE_URL ?? '',
+    analyticsSupabaseServiceRoleKey: env.OCW_ANALYTICS_SUPABASE_SERVICE_ROLE_KEY ?? '',
+    analyticsOutboxDir: env.OCW_ANALYTICS_OUTBOX_DIR ?? path.join(dataDir, 'analytics-outbox'),
+    analyticsOutboxMaxSize: (() => {
+      const v = Number(env.OCW_ANALYTICS_OUTBOX_MAX_SIZE ?? 1000);
+      return Number.isInteger(v) && v > 0 ? v : 1000;
+    })(),
+    analyticsRetryMax: (() => {
+      const v = Number(env.OCW_ANALYTICS_RETRY_MAX ?? 5);
+      return Number.isInteger(v) && v > 0 ? v : 5;
+    })(),
+    analyticsRetryBackoffMs: (() => {
+      const v = Number(env.OCW_ANALYTICS_RETRY_BACKOFF_MS ?? 1000);
+      return Number.isInteger(v) && v > 0 ? v : 1000;
+    })(),
+    analyticsHasCredentials: Boolean(env.OCW_ANALYTICS_SUPABASE_URL && env.OCW_ANALYTICS_SUPABASE_SERVICE_ROLE_KEY),
+    /** Хранение сырых событий аналитики (дни), по умолчанию 30. */
+    analyticsRawRetentionDays: (() => {
+      const v = Number(env.OCW_ANALYTICS_RAW_RETENTION_DAYS ?? 30);
+      return Number.isInteger(v) && v > 0 ? v : 30;
+    })(),
+    /** Хранение агрегатов аналитики (дни), по умолчанию 365. */
+    analyticsAggregateRetentionDays: (() => {
+      const v = Number(env.OCW_ANALYTICS_AGGREGATE_RETENTION_DAYS ?? 365);
+      return Number.isInteger(v) && v > 0 ? v : 365;
+    })(),
   };
 }

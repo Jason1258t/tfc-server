@@ -39,6 +39,8 @@ import { openTaskStoreTfc } from './lib/task-store-tfc.mjs';
 import { openTaskStoreCompatible } from './lib/task-store-compatible.mjs';
 import { createTaskApi } from './lib/task-api.mjs';
 import { validateAdapterStorage, TASK_ADAPTER_TFC, TASK_ADAPTER_COMPATIBLE } from './lib/config.mjs';
+import { openAnalyticsRepo } from './lib/analytics-repo.mjs';
+import { openAnalyticsClient } from './lib/analytics-client.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
@@ -91,6 +93,31 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
   }
 }
 setTaskStore(taskStore);
+
+// Аналитический репозиторий (Supabase + bounded local outbox).
+// Не блокирует task flow: при отсутствии credentials — отключен или outbox с честным статусом.
+let analyticsRepo = null;
+if (config.analyticsEnabled) {
+  analyticsRepo = openAnalyticsRepo({
+    enabled: config.analyticsEnabled,
+    supabaseUrl: config.analyticsSupabaseUrl,
+    serviceRoleKey: config.analyticsSupabaseServiceRoleKey,
+    outboxDir: config.analyticsOutboxDir,
+    outboxMaxSize: config.analyticsOutboxMaxSize,
+    retryMax: config.analyticsRetryMax,
+    retryBackoffMs: config.analyticsRetryBackoffMs,
+  });
+}
+
+// Аналитический клиент чтения (Supabase, только безопасные view/агрегаты, service-role на сервере).
+// service-role ключ не попадает в браузер — сервер делает запрос от своего имени.
+let analyticsClient = null;
+if (config.analyticsSupabaseUrl && config.analyticsSupabaseServiceRoleKey) {
+  analyticsClient = openAnalyticsClient({
+    supabaseUrl: config.analyticsSupabaseUrl,
+    serviceRoleKey: config.analyticsSupabaseServiceRoleKey,
+  });
+}
 
 // Сброс неистёкших claim при старте сервера (§3.3/§5.6 TaskService v1).
 const resetCount = await taskStore.resetClaimsOnStart();
@@ -327,6 +354,79 @@ async function handle(req, res) {
     const workerId = parts[3];
     const state = await integration.getWorkerState(workerId);
     return json(res, 200, state);
+  }
+
+  // ---------------------------------------------------------------- аналитика: приём batch событий
+  // POST /analytics/events — запись аналитики генерации. admin/worker — запись; site — не пишет.
+  // service-role ключ Supabase не попадает в браузер/раннер/логи.
+  if (parts[0] === 'analytics' && parts[1] === 'events' && parts.length === 2 && req.method === 'POST') {
+    const _k = await who(req, 'worker'); // admin/worker — запись; site — 403
+    const body = await readJsonBody(req);
+    if (!analyticsRepo) {
+      return json(res, 503, {
+        error: 'Аналитика не настроена',
+        code: 'ANALYTICS_DISABLED',
+        sourceUnavailable: true,
+      });
+    }
+    if (!Array.isArray(body.events)) {
+      throw new HttpError(400, 'Тело запроса должно содержать массив events');
+    }
+    const result = await analyticsRepo.recordBatch(body.events, {
+      producerId: body.producerId,
+      idempotencyKey: body.idempotencyKey,
+    });
+    const status = result.outboxFull || result.sourceUnavailable ? 503 : 200;
+    return json(res, status, {
+      accepted: result.accepted ?? 0,
+      skippedDuplicates: result.skippedDuplicates ?? 0,
+      errors: result.errors ?? [],
+      ...(result.outbox ? { outbox: true, outboxId: result.outboxId } : {}),
+      ...(result.disabled ? { disabled: true } : {}),
+    });
+  }
+
+  // ---------------------------------------------------------------- аналитика: чтение (только разрешённые view/агрегаты)
+  // service-role ключ не попадает в браузер — сервер делает запрос от своего имени.
+  if (parts[0] === 'analytics' && parts.length === 2 && req.method === 'GET') {
+    const _k = await anyKey(req); // чтение — любой ключ OCW
+    if (!analyticsClient) {
+      return json(res, 503, { error: 'Аналитика не настроена', code: 'ANALYTICS_DISABLED', sourceUnavailable: true });
+    }
+    const name = parts[1];
+    const url = new URL(req.url ?? '/', 'http://x');
+    const query = url.searchParams;
+    try {
+      if (name === 'events') {
+        const r = await analyticsClient.readRawEvents(query);
+        return json(res, 200, { events: r.rows, total: r.total, nextCursor: r.nextCursor });
+      }
+      if (name === 'metrics') {
+        const r = await analyticsClient.readMetrics(query);
+        return json(res, 200, { metrics: r.rows, total: r.total });
+      }
+      if (name === 'attempts') {
+        const r = await analyticsClient.readAttempts(query);
+        return json(res, 200, { attempts: r.rows, total: r.total, nextCursor: r.nextCursor });
+      }
+      if (name === 'sessions') {
+        const r = await analyticsClient.readSessions(query);
+        return json(res, 200, { sessions: r.rows, total: r.total, nextCursor: r.nextCursor });
+      }
+      if (name === 'aggregates') {
+        const r = await analyticsClient.readAggregates(query);
+        return json(res, 200, { aggregates: r.rows, total: r.total });
+      }
+      if (name === 'policy-versions') {
+        const r = await analyticsClient.readPolicyVersions(query);
+        return json(res, 200, { policyVersions: r.rows, total: r.total });
+      }
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+    throw new HttpError(404, 'Нет такого адреса аналитики');
   }
 
   throw new HttpError(404, 'Нет такого адреса');
