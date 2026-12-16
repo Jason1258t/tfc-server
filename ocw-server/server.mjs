@@ -42,12 +42,7 @@ import { validateAdapterStorage, TASK_ADAPTER_TFC, TASK_ADAPTER_COMPATIBLE } fro
 import { openAnalyticsRepo } from './lib/analytics-repo.mjs';
 import { openAnalyticsClient } from './lib/analytics-client.mjs';
 import { openQualityStore } from './lib/quality-store.mjs';
-import {
-  qualityProfile,
-  checkEdgeCases,
-  computeQlocal,
-  qualityGate,
-} from './lib/quality.mjs';
+import { qualityProfile, checkEdgeCases, computeQlocal, qualityGate } from './lib/quality.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
