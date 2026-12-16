@@ -295,6 +295,16 @@ DATA_DIR=/var/lib/tfc-ocw node cli.mjs task restore <файл.bak>
 запрет `workerMayTake` и устаревшая ревизия дают отказ без перестановки. Блокировка таблицы
 исключает конкурентное изменение графа и очереди во время подготовки.
 
+## Миграции аналитики OpenCode Worker
+
+Аналитика (worker analytics/telemetry/derived metrics) живёт в отдельной схеме `analytics` с таблицами
+`an_*` (`an_raw_events`, `an_requests`, `an_attempts`, `an_sessions`, `an_benchmark_runs`,
+`an_benchmark_results`, `an_external_evidence`, `an_aggregates`, `an_policy_versions`). Миграции —
+`server/ocw-server/migrations/003_analytics_schema.sql` и `004_analytics_aggregates.sql` (после `002`),
+применяются одной транзакцией и идемпотентны. Таблицы включают `row level security` с колонкой `project`
+для изоляции (политики добавляются отдельно); ключи API и полные промпты не хранятся. `ts_*` таблицы
+TaskService и схема `public` не затрагиваются.
+
 ## Реестр инстансов и адресация задач (#680)
 
 В конфиге OCW сервера (`OCW_INSTANCES`, JSON) заведен реестр инстансов: у каждого `id`, `name`,
