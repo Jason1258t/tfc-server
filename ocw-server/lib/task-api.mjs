@@ -344,6 +344,8 @@ export function createTaskApi({ taskStore, _config }) {
         const priority = normalizePriority(body.priority);
         const nowMs = now();
         const state = body.state !== undefined ? String(body.state) : 'open';
+        if (state === 'queued' && body.workerMayTake === false)
+          throw new HttpError(409, 'Воркеру запрещено брать задачу');
         let queuedAt;
         if (state === 'queued' && body.queuedAt === undefined) queuedAt = nowMs;
 
@@ -500,8 +502,11 @@ export function createTaskApi({ taskStore, _config }) {
         }
         if (!current) throw new HttpError(404, 'Задача не найдена', 'NOT_FOUND');
 
-        // Перевод в queued — проверка зависимостей (все dependsOn в done/finished).
+        // Перевод в queued — проверка зависимостей (все dependsOn в done/finished) и допуска воркера.
         if (changes.state === 'queued' && current.state !== 'queued') {
+          const willMayTake = changes.workerMayTake !== undefined ? changes.workerMayTake : current.workerMayTake;
+          if (willMayTake === false)
+            throw new HttpError(409, 'Воркеру запрещено брать задачу: сначала снимите её с очереди');
           const deps = Array.isArray(changes.dependsOn) ? changes.dependsOn : current.dependsOn;
           if (deps.length) {
             const notDone = [];
@@ -827,6 +832,12 @@ export function createTaskApi({ taskStore, _config }) {
         if (task.executor && task.executor !== w.name)
           throw new HttpError(403, 'INSUFFICIENT_RIGHTS: задача адресована другому исполнителю', 'INSUFFICIENT_RIGHTS');
 
+        // workerMayTake — допуск воркера к задаче (§3.4). Явно false блокирует claim; отсутствующее поле = true.
+        if (task.workerMayTake === false) throw new HttpError(409, `Воркеру запрещено брать #${task.id}`);
+
+        // Готовность зависимостей перед claim/start: все dependsOn в done/finished (§3.4).
+        await checkDeliveryReadiness(task);
+
         // Идемпотентность (проверена выше перед валидацией состояния)
 
         const newClaimId = claimId || genId();
@@ -1053,7 +1064,7 @@ export function createTaskApi({ taskStore, _config }) {
 
       // ----------------------- POST /tasks/:id/prepare — prepareDependencies (doc:135) -----------------------
       if (method === 'POST' && parts.length === 3 && sub === 'prepare') {
-        requireWrite(who);
+        const w = requireWrite(who);
         if (!body || typeof body !== 'object') throw new HttpError(400, 'Тело запроса — не JSON');
         const { executor, projects, expectedRev, idempotencyKey } = body;
         const id = parts[1];
@@ -1073,6 +1084,13 @@ export function createTaskApi({ taskStore, _config }) {
         if (typeof taskStore.prepareDependencies !== 'function')
           throw new HttpError(501, 'prepareDependencies не поддерживается этим адаптером', 'UNSUPPORTED');
         const result = await taskStore.prepareDependencies(id, { executor, projects, idempotencyKey });
+        await taskStore.insertNote(id, {
+          kind: 'system',
+          author: w.name,
+          text: `подготовлена цепочка зависимостей: ${result.ids.map((d) => '#' + d).join(' → ')} (${
+            result.changed ? 'переставлено в начало очереди' : 'уже в порядке'
+          })`,
+        });
         return [200, { ...taskView(current), prepareResult: result, apiVersion: API_VERSION }];
       }
 
