@@ -403,6 +403,50 @@ export function openDev(
     return null;
   }
 
+  /**
+   * Проверка зависимостей перед постановкой задачи в очередь:
+   * все предшественники (связи kind='blocks', где эта задача — target) должны иметь
+   * статус 'done' или 'queued'; нет цикла через связи blocks.
+   */
+  function checkQueueDeps(taskId) {
+    const ref = `#${taskId}`;
+    const preds = db.prepare("select source from links where target = ? and kind = 'blocks'").all(ref);
+    for (const { source } of preds) {
+      const predId = Number(source.slice(1));
+      if (predId === taskId)
+        throw new HttpError(409, `Задача #${taskId} зависит сама от себя — нельзя поставить в очередь`);
+      const pred = q.task.get(predId);
+      if (!pred)
+        throw new HttpError(409, `Предшественник ${source} не найден — задачу #${taskId} нельзя поставить в очередь`);
+      if (pred.status !== 'done' && pred.status !== 'queued') {
+        const label = STATUSES.find((s) => s.value === pred.status)?.label ?? pred.status;
+        throw new HttpError(
+          409,
+          `Задача #${predId} «${pred.title}» не завершена (${label}) — задачу #${taskId} нельзя поставить в очередь, пока не выполнены зависимости`,
+        );
+      }
+    }
+    // Защита от цикла: обход по цепочке предшественников (source blocks target, target = эта задача)
+    const visited = new Set();
+    const stack = [taskId];
+    while (stack.length) {
+      const current = stack.pop();
+      const rows = db.prepare("select source from links where target = ? and kind = 'blocks'").all(`#${current}`);
+      for (const { source } of rows) {
+        const id = Number(source.slice(1));
+        if (id === taskId)
+          throw new HttpError(
+            409,
+            `Задача #${taskId} зависит сама от себя через цепочку зависимостей — нельзя поставить в очередь`,
+          );
+        if (!visited.has(id)) {
+          visited.add(id);
+          stack.push(id);
+        }
+      }
+    }
+  }
+
   /** Незакрытые пункты чек-листа — остаток работы, который видно на карточке */
   function uncheckedItems(t) {
     return checks.view(t).checklist.filter((c) => !c.done);
@@ -558,6 +602,7 @@ export function openDev(
           f.worker_may_take ?? 1,
         );
       const id = Number(r.lastInsertRowid);
+      if (f.status === 'queued') checkQueueDeps(id);
       if (b.checklist !== undefined) checks.addInitial(id, b.checklist, by, createdAt ?? now);
       // Новая задача сразу «готово» с неотмеченным остатком — та же ложь, что и закрытие (force + note)
       if (!legacy && f.status === 'done') closureWaiver(q.task.get(id), b);
@@ -588,6 +633,7 @@ export function openDev(
         f.queued_at = Date.now();
         // Новая постановка — новый идентификатор; пересортировка (queued_at) его не меняет
         f.queue_generation = (cur.queue_generation ?? 0) + 1;
+        checkQueueDeps(cur.id);
       }
     } else if (cur.status === 'queued') {
       if (f.assignee === undefined && isWorker(cur.assignee)) f.assignee = null;
@@ -791,6 +837,15 @@ export function openDev(
       setStatus(t, status, by, now, waiver ? { report_gaps: 1 } : {});
       if (waiver) q.addNote.run(t.id, by, 'note', `Закрыто с оговоркой — ${waiver}`, now);
       q.addNote.run(t.id, by, 'report', report, now);
+      if (status === 'done') {
+        const deps = db.prepare("select source from links where target = ? and kind = 'blocks'").all('#' + t.id);
+        for (const { source } of deps) {
+          const depId = Number(source.slice(1));
+          if (blockedReasonFor(depId) === null) {
+            q.addNote.run(depId, by, 'note', `Блокировка снята: задача #${t.id} завершена, теперь можно начинать`, now);
+          }
+        }
+      }
     });
     return t.id;
   }
@@ -987,6 +1042,24 @@ export function openDev(
       const queuedCount = db.prepare(`select count(*) c from tasks where status = 'queued'`).get().c;
       if (queuedCount !== ids.length)
         throw new HttpError(409, `В очереди ${queuedCount} задач, а в списке ${ids.length} — нужен полный порядок`);
+      // Порядок не должен нарушать зависимости: предшественник (blocks) должен быть done или стоять ранее в списке
+      const pos = new Map();
+      ids.forEach((id, i) => pos.set(id, i));
+      for (const id of ids) {
+        const preds = db.prepare("select source from links where target = ? and kind = 'blocks'").all(`#${id}`);
+        for (const { source } of preds) {
+          const predId = Number(source.slice(1));
+          const pred = q.task.get(predId);
+          if (!pred) continue;
+          if (pred.status === 'done') continue;
+          const ppos = pos.get(predId);
+          if (ppos === undefined || ppos >= pos.get(id))
+            throw new HttpError(
+              409,
+              `Задача #${predId} «${pred.title}» должна быть выполнена до #${id}, но стоит после или не в очереди`,
+            );
+        }
+      }
       const now = Date.now();
       tx(() => {
         // Позиция — время постановки: чем раньше в списке, тем раньше штамп, новые в очереди встают в конец
