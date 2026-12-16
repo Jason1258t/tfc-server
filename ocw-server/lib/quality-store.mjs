@@ -289,6 +289,18 @@ export function openQualityStore(config = {}) {
     });
   }
 
+  /** Записать/обновить снимок рейтинга Q/R/S (an_rating_snapshots) по snapshot_id. */
+  async function upsertRatingSnapshot(snapshot) {
+    if (!cfg.hasCredentials) {
+      return { ok: false, code: 'SOURCE_UNAVAILABLE', reason: 'Supabase credentials not configured' };
+    }
+    if (!snapshot.snapshot_id || !snapshot.project) {
+      throw new HttpError(400, 'snapshot: snapshot_id и project обязательны');
+    }
+    await supabaseInsert(cfg.rest, supabaseHeaders(cfg.serviceRoleKey), 'an_rating_snapshots', snapshot, 'snapshot_id');
+    return { ok: true, snapshot_id: snapshot.snapshot_id };
+  }
+
   return {
     config: { ...cfg, hasCredentials: cfg.hasCredentials },
     isEnabled: () => cfg.hasCredentials,
@@ -299,6 +311,7 @@ export function openQualityStore(config = {}) {
     listRuns,
     listResults,
     upsertAggregate,
+    upsertRatingSnapshot,
     listPolicyVersions,
   };
 }

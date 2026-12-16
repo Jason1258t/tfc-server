@@ -114,6 +114,25 @@ multiwriter (одновременную запись нескольких про
 
 Ответы — JSON, ошибка — `{ error, ... }`.
 
+### Рейтинги Q/R/S (#675)
+
+| Запрос                            | Кто             | Что делает                                                                                                         |
+| --------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `GET /ratings/summary`            | ключ любой роли | список снимков рейтингов Q/R/S (фильтры: project, model, endpoint, profile, policy_version, limit, offset, cursor) |
+| `GET /ratings/model/:model`       | ключ любой роли | последний снимок рейтинга по модели                                                                                |
+| `GET /ratings/endpoint/:endpoint` | ключ любой роль | последний снимок рейтинга по эндпоинту                                                                             |
+| `GET /ratings/profile`            | ключ любой роль | последний снимок рейтинга по профилю (`?profile=`)                                                                 |
+| `GET /ratings/policy-version`     | ключ любой роль | текущая версия policy рейтинга (из Supabase или константа по умолчанию `ocw-rating/v1`)                            |
+| `GET /eligibility/:model?role=`   | ключ любой роль | профиль пригодности модели к роли (`?role=code                                                                     | lead | review`, по умолчанию `code`); без данных — `unverified`, не 404 |
+
+Ответы — JSON, ошибка — `{ error, code }`. При недоступности Supabase — `503 { error, code: 'SOURCE_UNAVAILABLE' }`.
+
+### Живой снимок воркера с рейтингами
+
+`PUT /dev/worker` принимает произвольные поля снимка, включая `ratings` — текущие значения рейтингов Q/R/S.
+`GET /dev/worker` возвращает снимок целиком, включая поле `ratings`, если оно было сохранено.
+Старые клиенты, не знающие о поле `ratings`, читают снимок как есть — обратная совместимость не ломается.
+
 ### Сетевой мост (задача #764)
 
 OCW сервер общается с независимым воркником через два разделённых канала:
@@ -299,9 +318,10 @@ DATA_DIR=/var/lib/tfc-ocw node cli.mjs task restore <файл.bak>
 
 Аналитика (worker analytics/telemetry/derived metrics) живёт в отдельной схеме `analytics` с таблицами
 `an_*` (`an_raw_events`, `an_requests`, `an_attempts`, `an_sessions`, `an_benchmark_runs`,
-`an_benchmark_results`, `an_external_evidence`, `an_aggregates`, `an_policy_versions`). Миграции —
-`server/ocw-server/migrations/003_analytics_schema.sql` и `004_analytics_aggregates.sql` (после `002`),
-применяются одной транзакцией и идемпотентны. Таблицы включают `row level security` с колонкой `project`
+`an_benchmark_results`, `an_external_evidence`, `an_aggregates`, `an_policy_versions`,
+`an_rating_snapshots`). Миграции — `server/ocw-server/migrations/003_analytics_schema.sql` и
+`004_analytics_aggregates.sql` (после `002`) и `007_analytics_rating_views.sql` (снимки рейтингов Q/R/S и
+представление `v_rating_snapshots_by_project`), применяются одной транзакцией и идемпотентны. Таблицы включают `row level security` с колонкой `project`
 для изоляции (политики добавляются отдельно); ключи API и полные промпты не хранятся. `ts_*` таблицы
 TaskService и схема `public` не затрагиваются.
 

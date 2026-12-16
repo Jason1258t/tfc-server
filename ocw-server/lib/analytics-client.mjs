@@ -96,6 +96,8 @@ const READ_FILTER_KEYS = new Set([
   'project',
   'model',
   'endpoint',
+  'profile',
+  'policy_version',
   'event_type',
   'origin',
   'outcome',
@@ -199,6 +201,26 @@ export function openAnalyticsClient(config = {}) {
     return analyticsGet(rest, headers, 'an_policy_versions', { filters, order: 'effective_at.desc', limit });
   }
 
+  /** Снимки рейтингов Q/R/S по проекту (через безопасное представление).
+   *  Поддерживает фильтры project/model/endpoint/profile/policy_version,
+   *  сортировку, cursor-пагинацию, limit/offset.
+   */
+  async function readRatingSnapshots(query) {
+    if (!hasCredentials) throw new HttpError(503, 'Аналитика не настроена (нет credentials)', 'SOURCE_UNAVAILABLE');
+    const filters = readFilters(query);
+    if (!filters.project) throw new HttpError(400, 'Нужен параметр project');
+    const limit = query.get('limit') ? Number(query.get('limit')) : undefined;
+    const offset = query.get('offset') ? Number(query.get('offset')) : undefined;
+    const cursor = parseCursor(query.get('cursor'));
+    return analyticsGet(rest, headers, 'v_rating_snapshots_by_project', {
+      filters,
+      order: 'measured_at.desc,id.desc',
+      cursor,
+      limit,
+      offset,
+    });
+  }
+
   return {
     config: { hasCredentials, supabaseUrl: supabaseUrl || null },
     isEnabled: () => hasCredentials,
@@ -208,5 +230,6 @@ export function openAnalyticsClient(config = {}) {
     readSessions,
     readAggregates,
     readPolicyVersions,
+    readRatingSnapshots,
   };
 }
