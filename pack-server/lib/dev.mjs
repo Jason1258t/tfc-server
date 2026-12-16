@@ -169,6 +169,19 @@ function oneOf(v, name, list) {
   return v;
 }
 
+/**
+ * Область задачи — короткий ярлык. AREAS — только подсказки для сайта и MCP: проектов стало больше, чем
+ * помещается в список, поэтому новая область не отвергается.
+ */
+function areaName(v) {
+  if (v === undefined) return undefined;
+  if (v === null || v === '-' || (typeof v === 'string' && !v.trim())) return null;
+  if (typeof v !== 'string') throw bad('area — строка');
+  const s = v.replace(/\s+/g, ' ').trim();
+  if (s.length > 40) throw bad('area — не длиннее 40 символов');
+  return s;
+}
+
 /** Ник, ветка, исполнитель: "" и null — снять */
 function short(v, name, max = 80) {
   if (v === undefined) return undefined;
@@ -495,7 +508,7 @@ export function openDev(
       title: text(b.title, 'title', LIMITS.title, { required: creating }),
       body: text(b.body, 'body', LIMITS.body),
       kind: oneOf(b.kind, 'kind', KINDS),
-      area: b.area === null || b.area === '-' ? null : oneOf(b.area, 'area', AREAS),
+      area: areaName(b.area),
       status: oneOf(b.status, 'status', STATUSES),
       priority: priority(b.priority),
       assignee: short(b.assignee, 'assignee', 40),
