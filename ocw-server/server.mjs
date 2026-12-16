@@ -43,6 +43,8 @@ import { openAnalyticsRepo } from './lib/analytics-repo.mjs';
 import { openAnalyticsClient } from './lib/analytics-client.mjs';
 import { openQualityStore } from './lib/quality-store.mjs';
 import { qualityProfile, checkEdgeCases, computeQlocal, qualityGate } from './lib/quality.mjs';
+import { DEFAULT_POLICY_VERSION } from './lib/ratings.mjs';
+import { eligibilityProfile } from './lib/eligibility.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
@@ -719,6 +721,169 @@ async function handle(req, res) {
     const checks = checkEdgeCases();
     const allOk = checks.every((c) => c.ok);
     return json(res, 200, { allOk, checks, count: checks.length });
+  }
+
+  // ---------------------------------------------------------------- рейтинги Q/R/S (#675 подзадача 2)
+  // Чтение — любой ключ OCW. JSON-ответы, ошибки — {error, code}.
+
+  // GET /ratings/summary — versioned summary по модели/эндпоинту/профилю.
+  if (parts[0] === 'ratings' && parts[1] === 'summary' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    if (!analyticsClient) {
+      return json(res, 503, { error: 'Аналитика не настроена', code: 'SOURCE_UNAVAILABLE', sourceUnavailable: true });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    if (!q.has('project')) q.set('project', 'ocw');
+    try {
+      const r = await analyticsClient.readRatingSnapshots(q);
+      return json(res, 200, { snapshots: r.rows, total: r.total, nextCursor: r.nextCursor });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /ratings/model/:model — последний снимок по модели.
+  if (parts[0] === 'ratings' && parts[1] === 'model' && parts.length === 3 && req.method === 'GET') {
+    await anyKey(req);
+    if (!analyticsClient) {
+      return json(res, 503, { error: 'Аналитика не настроена', code: 'SOURCE_UNAVAILABLE', sourceUnavailable: true });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    if (!q.has('project')) q.set('project', 'ocw');
+    q.set('model', parts[2]);
+    q.set('limit', '1');
+    try {
+      const r = await analyticsClient.readRatingSnapshots(q);
+      return json(res, 200, { snapshot: r.rows[0] ?? null, total: r.total });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /ratings/endpoint/:endpoint — последний снимок по эндпоинту.
+  if (parts[0] === 'ratings' && parts[1] === 'endpoint' && parts.length === 3 && req.method === 'GET') {
+    await anyKey(req);
+    if (!analyticsClient) {
+      return json(res, 503, { error: 'Аналитика не настроена', code: 'SOURCE_UNAVAILABLE', sourceUnavailable: true });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    if (!q.has('project')) q.set('project', 'ocw');
+    q.set('endpoint', parts[2]);
+    q.set('limit', '1');
+    try {
+      const r = await analyticsClient.readRatingSnapshots(q);
+      return json(res, 200, { snapshot: r.rows[0] ?? null, total: r.total });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /ratings/profile — последний снимок по профилю (параметр query ?profile=).
+  if (parts[0] === 'ratings' && parts[1] === 'profile' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    if (!analyticsClient) {
+      return json(res, 503, { error: 'Аналитика не настроена', code: 'SOURCE_UNAVAILABLE', sourceUnavailable: true });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    if (!q.has('project')) q.set('project', 'ocw');
+    if (!q.has('profile')) throw new HttpError(400, 'Нужен параметр profile');
+    q.set('limit', '1');
+    try {
+      const r = await analyticsClient.readRatingSnapshots(q);
+      return json(res, 200, { snapshot: r.rows[0] ?? null, total: r.total });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // GET /ratings/policy-version — текущая версия policy (из an_policy_versions или константа по умолчанию).
+  if (parts[0] === 'ratings' && parts[1] === 'policy-version' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    if (!q.has('project')) q.set('project', 'ocw');
+    let policyVersion = DEFAULT_POLICY_VERSION;
+    let source = 'default';
+    if (analyticsClient) {
+      try {
+        const r = await analyticsClient.readPolicyVersions(q);
+        if (r.rows.length > 0 && r.rows[0].policy_version) {
+          policyVersion = r.rows[0].policy_version;
+          source = 'supabase';
+        }
+      } catch {
+        // Supabase недоступен — используем константу по умолчанию.
+      }
+    }
+    return json(res, 200, { policy_version: policyVersion, source, default: DEFAULT_POLICY_VERSION });
+  }
+
+  // ---------------------------------------------------------------- eligibility (#675 подзадача 3)
+  // GET /eligibility/:model?role=code — профиль пригодности модели к роли.
+  // Чтение — любой ключ OCW. Без данных — unverified профиль (не 404, модель не допускается).
+  // Если Supabase/analytics недоступен — 503 SOURCE_UNAVAILABLE.
+  if (parts[0] === 'eligibility' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    if (!analyticsClient) {
+      return json(res, 503, { error: 'Аналитика не настроена', code: 'SOURCE_UNAVAILABLE', sourceUnavailable: true });
+    }
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    const model = parts[1];
+    const role = q.get('role') || 'code';
+    if (!q.has('project')) q.set('project', 'ocw');
+    q.set('model', model);
+    q.set('limit', '1');
+    try {
+      const r = await analyticsClient.readRatingSnapshots(q);
+      const snapshot = r.rows[0] ?? null;
+
+      if (!snapshot) {
+        // Нет снимка рейтинга — unverified профиль, модель не допускается.
+        const profile = eligibilityProfile({
+          q: null,
+          r: null,
+          s: null,
+          volume: null,
+          role,
+          policyVersion: DEFAULT_POLICY_VERSION,
+        });
+        return json(res, 200, { model, role, profile, eligible: false });
+      }
+
+      // Собираем компоненты из снимка.
+      const qOut = snapshot.q ?? null;
+      const rOut = snapshot.r ?? null;
+      const sOut = snapshot.s ?? null;
+      const volumeOut = snapshot.volume ?? null;
+      const policyVersion = snapshot.policy_version ?? DEFAULT_POLICY_VERSION;
+
+      const profile = eligibilityProfile({
+        q: qOut,
+        r: rOut,
+        s: sOut,
+        volume: volumeOut,
+        role,
+        policyVersion,
+      });
+      return json(res, 200, { model, role, profile, eligible: profile.eligible });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
   }
 
   throw new HttpError(404, 'Нет такого адреса');
