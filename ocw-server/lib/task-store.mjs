@@ -240,18 +240,23 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
   }
 
   // -------- транзакция --------
-  const tx = async (fn) => {
-    db.exec('begin');
-    try {
-      const res = await fn();
-      db.exec('commit');
-      return res;
-    } catch (e) {
+  let transactionTail = Promise.resolve();
+  const tx = (fn) => {
+    const result = transactionTail.then(async () => {
+      db.exec('begin');
       try {
-        db.exec('rollback');
-      } catch {}
-      throw e;
-    }
+        const value = await fn();
+        db.exec('commit');
+        return value;
+      } catch (error) {
+        try {
+          db.exec('rollback');
+        } catch {}
+        throw error;
+      }
+    });
+    transactionTail = result.catch(() => {});
+    return result;
   };
 
   // -------- prepared statements --------
@@ -338,8 +343,8 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
      * Список задач с фильтрами и сортировкой.
      * @param {{ state?, project?, executor?, sort?, limit?, offset? }} filter
      */
-    listTasks({ state, project, executor, sort = 'updated_at', limit, offset } = {}) {
-      this.expireStaleClaims();
+    async listTasks({ state, project, executor, sort = 'updated_at', limit, offset } = {}) {
+      await this.expireStaleClaims();
       let sql = 'select * from ts_tasks';
       const params = [];
       const wheres = [];
@@ -359,7 +364,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       const orderMap = {
         updated_at: 'updated_at desc',
         created_at: 'created_at desc',
-        queued_at: 'queued_at asc',
+        queued_at: 'queued_at asc, id asc',
         priority: 'priority desc, updated_at desc',
       };
       sql += ' order by ' + (orderMap[sort] ?? orderMap.updated_at);
@@ -591,7 +596,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
     },
 
     /** Сбросить истёкшие аренды claim (lazy expiration). */
-    expireStaleClaims(now = Date.now()) {
+    async expireStaleClaims(now = Date.now()) {
       const expired = db
         .prepare(
           `select id, rev, claim_id, claim_holder from ts_tasks
@@ -603,7 +608,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       const results = [];
       for (const row of expired) {
         try {
-          this.tx(() => {
+          await this.tx(() => {
             updateTaskStmt.run(
               null,
               null,
@@ -653,7 +658,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
      * @param {number} [now] — метка времени для updated_at/created_at заметки.
      * @returns {number} количество сброшенных claim.
      */
-    resetClaimsOnStart(now = Date.now()) {
+    async resetClaimsOnStart(now = Date.now()) {
       const rows = db
         .prepare(
           `select id, rev, claim_id, claim_holder from ts_tasks
@@ -663,7 +668,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       let count = 0;
       for (const row of rows) {
         try {
-          this.tx(() => {
+          await this.tx(() => {
             clearClaimFieldsStmt.run('open', now, null, null, row.id, row.rev);
             insertNoteStmt.run(row.id, 'system', 'ocw-server', `claim сброшен при перезапуске сервера`, now);
           });
@@ -699,11 +704,15 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
      * @returns {{ ids: string[], changed: boolean }}
      */
     async prepareDependencies(targetId, { executor, projects, expectedRev, idempotencyKey } = {}) {
-      if (idempotencyKey) {
-        const cached = this.idempotencyGet(idempotencyKey);
-        if (cached && cached.task_id === targetId) return cached.result;
-      }
       return this.tx(async () => {
+        if (idempotencyKey) {
+          const cached = this.idempotencyGet(idempotencyKey);
+          if (cached && cached.expiresAt > Date.now()) {
+            if (cached.task_id !== targetId || cached.operation !== 'prepareDependencies')
+              throw new HttpError(409, 'Ключ идемпотентности занят другой операцией');
+            return cached.result;
+          }
+        }
         const target = this.getTask(targetId);
         if (!target) throw new HttpError(404, 'Задача не найдена');
         if (expectedRev !== undefined && Number(target.rev) !== Number(expectedRev))
@@ -748,8 +757,11 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
           .get();
         const base = Math.min(now, (minRow && minRow.n) ?? now) - chain.length;
 
-        // Готовый порядок: цепочка уже стоит в начале очереди (queued_at = base..base+len-1).
-        const readyOrder = chain.every((task, i) => task.state === 'queued' && task.queuedAt === base + i);
+        // Готовый порядок проверяем по фактическому началу очереди.
+        const head = this.db
+          .prepare("select id from ts_tasks where state = 'queued' order by queued_at asc, id asc limit ?")
+          .all(chain.length);
+        const readyOrder = chain.every((task, i) => task.state === 'queued' && head[i]?.id === task.id);
         if (readyOrder) {
           const result = { ids: chain.map((t) => t.id), changed: false };
           if (idempotencyKey) {

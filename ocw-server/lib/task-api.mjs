@@ -396,6 +396,7 @@ export function createTaskApi({ taskStore, _config }) {
               checklist: Array.isArray(body.checklist) ? body.checklist : [],
               docs: Array.isArray(body.docs) ? body.docs : [],
               artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
+              workerMayTake: body.workerMayTake !== false,
             });
             await taskStore.insertNote(t.id, {
               kind: 'system',
@@ -477,6 +478,7 @@ export function createTaskApi({ taskStore, _config }) {
           throw new HttpError(400, 'Нужен expectedRev (тело или заголовок Expected-Revision)');
 
         const changes = {};
+        if (body.workerMayTake !== undefined) changes.workerMayTake = body.workerMayTake !== false;
         if (body.title !== undefined) changes.title = String(body.title);
         if (body.body !== undefined) changes.body = String(body.body);
         if (body.kind !== undefined) {
@@ -1075,15 +1077,9 @@ export function createTaskApi({ taskStore, _config }) {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
         if (!current) throw new HttpError(404, 'Задача не найдена', 'NOT_FOUND');
-        if (expectedRev !== undefined && Number(current.rev) !== Number(expectedRev))
-          throw new HttpError(
-            409,
-            'REVISION_CONFLICT: задача изменилась, прочтите актуальную ревизию',
-            'REVISION_CONFLICT',
-          );
         if (typeof taskStore.prepareDependencies !== 'function')
           throw new HttpError(501, 'prepareDependencies не поддерживается этим адаптером', 'UNSUPPORTED');
-        const result = await taskStore.prepareDependencies(id, { executor, projects, idempotencyKey });
+        const result = await taskStore.prepareDependencies(id, { executor, projects, expectedRev, idempotencyKey });
         await taskStore.insertNote(id, {
           kind: 'system',
           author: w.name,
@@ -1091,7 +1087,7 @@ export function createTaskApi({ taskStore, _config }) {
             result.changed ? 'переставлено в начало очереди' : 'уже в порядке'
           })`,
         });
-        return [200, { ...taskView(current), prepareResult: result, apiVersion: API_VERSION }];
+        return [200, { ...taskView(await taskStore.getTask(id)), prepareResult: result, apiVersion: API_VERSION }];
       }
 
       return null;

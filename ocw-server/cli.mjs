@@ -254,7 +254,7 @@ async function main() {
       } else if (sub === 'watch') {
         requireRead(await whoByKey(flags));
         const limit = flags.limit !== undefined ? Number(flags.limit) : undefined;
-        let tasks = store.listTasks({
+        let tasks = await store.listTasks({
           project: flags.project ?? undefined,
           state: flags.state ?? undefined,
           limit,

@@ -138,7 +138,7 @@ export function openTaskStoreSupabase(config = {}) {
       const orderMap = {
         updated_at: (a, b) => b.updatedAt - a.updatedAt,
         created_at: (a, b) => b.createdAt - a.createdAt,
-        queued_at: (a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0),
+        queued_at: (a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
         priority: (a, b) => b.priority - a.priority || b.updatedAt - a.updatedAt,
       };
       const cmp = orderMap[sort] ?? orderMap.updated_at;
@@ -180,6 +180,7 @@ export function openTaskStoreSupabase(config = {}) {
     checklist = [],
     docs = [],
     artifacts = [],
+    workerMayTake = true,
   }) {
     if (!id || !title || !author) throw new HttpError(400, 'Нужен id, title и author задачи');
     const nowMs = createdAt ?? Date.now();
@@ -202,6 +203,7 @@ export function openTaskStoreSupabase(config = {}) {
       p_created_at: nowMs,
       p_updated_at: updatedAt ?? nowMs,
       p_queued_at: queuedAt ?? null,
+      p_worker_may_take: workerMayTake !== false,
     });
     return taskRowToTask(Array.isArray(rows) ? rows[0] : rows);
   }
@@ -213,6 +215,7 @@ export function openTaskStoreSupabase(config = {}) {
       throw new HttpError(409, 'REVISION_CONFLICT: задача изменилась, прочтите актуальную ревизию');
 
     const pChanges = {};
+    if (changes.workerMayTake !== undefined) pChanges.worker_may_take = changes.workerMayTake !== false;
     if (changes.title !== undefined) pChanges.title = String(changes.title);
     if (changes.body !== undefined) pChanges.body = String(changes.body);
     if (changes.kind !== undefined) pChanges.kind = String(changes.kind);
@@ -375,11 +378,21 @@ export function openTaskStoreSupabase(config = {}) {
 
   // -------- статистика / бэкап / закрытие --------
 
-  /** prepareDependencies (doc:135) — Supabase хранилище не реализует подготовку цепочки зависимостей;
-   * операция поддерживается внешним адаптером pack-server (TFC). Отсутствие поддержки — явный отказ.
-   */
-  async function prepareDependencies() {
-    throw new HttpError(501, 'prepareDependencies не поддерживается адаптером builtin/supabase', 'UNSUPPORTED');
+  /** Проверка графа и перестановка выполняются в одной транзакции Postgres. */
+  async function prepareDependencies(targetId, { executor, projects, expectedRev, idempotencyKey } = {}) {
+    try {
+      return await rpc('ts_prepare_dependencies', {
+        p_id: targetId,
+        p_executor: executor ?? null,
+        p_projects: projects ?? null,
+        p_expected_rev: expectedRev ?? null,
+        p_idempotency_key: idempotencyKey ?? null,
+        p_now: Date.now(),
+      });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(503, 'Хранилище задач недоступно', 'SOURCE_UNAVAILABLE');
+    }
   }
 
   async function stats() {
