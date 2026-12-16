@@ -48,6 +48,8 @@ function taskRowToTask(r) {
     checklist: JSON.parse(r.checklist ?? '[]'),
     docs: JSON.parse(r.docs ?? '[]'),
     artifacts: JSON.parse(r.artifacts ?? '[]'),
+    // workerMayTake=true по умолчанию (doc:135 §1.7); колонка БД может отсутствовать у старых развёртываний.
+    workerMayTake: r.worker_may_take !== undefined ? r.worker_may_take === true : true,
   };
 }
 

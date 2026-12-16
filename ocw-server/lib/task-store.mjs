@@ -43,6 +43,7 @@ const COLUMNS = {
     checklist: "text not null default '[]'",
     docs: "text not null default '[]'",
     artifacts: "text not null default '[]'",
+    worker_may_take: 'integer not null default 1',
   },
   ts_notes: {
     id: 'integer primary key autoincrement',
@@ -177,6 +178,7 @@ function taskRowToTask(r) {
     checklist: JSON.parse(r.checklist ?? '[]'),
     docs: JSON.parse(r.docs ?? '[]'),
     artifacts: JSON.parse(r.artifacts ?? '[]'),
+    workerMayTake: r.worker_may_take !== undefined ? r.worker_may_take === 1 : true,
   };
 }
 
@@ -257,8 +259,8 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
     db,
     `insert into ts_tasks (id, title, body, kind, area, priority, project, executor, state, rev,
        claim_id, claim_holder, claim_ttl, claim_expires_at, queued_at, created_at, updated_at, done_at,
-       result, author, depends_on, checklist, docs, artifacts)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       result, author, depends_on, checklist, docs, artifacts, worker_may_take)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     busyTimeoutMs,
   );
   const getTaskStmt = prepareWithRetry(db, `select * from ts_tasks where id = ?`, busyTimeoutMs);
@@ -271,7 +273,8 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       claim_ttl = coalesce(?, claim_ttl), claim_expires_at = coalesce(?, claim_expires_at),
       queued_at = coalesce(?, queued_at), updated_at = ?, done_at = coalesce(?, done_at),
       result = coalesce(?, result), author = coalesce(?, author), depends_on = coalesce(?, depends_on),
-      checklist = coalesce(?, checklist), docs = coalesce(?, docs), artifacts = coalesce(?, artifacts)
+      checklist = coalesce(?, checklist), docs = coalesce(?, docs), artifacts = coalesce(?, artifacts),
+      worker_may_take = coalesce(?, worker_may_take)
      where id = ? and rev = ?`,
     busyTimeoutMs,
   );
@@ -400,6 +403,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       checklist = [],
       docs = [],
       artifacts = [],
+      workerMayTake = true,
     }) {
       if (!id || !title || !author) throw new HttpError(400, 'Нужен id, title и author задачи');
       const now = createdAt ?? Date.now();
@@ -428,6 +432,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
         JSON.stringify(checklist),
         JSON.stringify(docs),
         JSON.stringify(artifacts),
+        workerMayTake === false ? 0 : 1,
       );
       return this.getTask(id);
     },
@@ -465,6 +470,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
         changes.checklist !== undefined ? JSON.stringify(changes.checklist) : null,
         changes.docs !== undefined ? JSON.stringify(changes.docs) : null,
         changes.artifacts !== undefined ? JSON.stringify(changes.artifacts) : null,
+        changes.workerMayTake !== undefined ? (changes.workerMayTake === false ? 0 : 1) : null,
         id,
         expectedRev,
       );
@@ -576,6 +582,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
         null,
         null,
         null,
+        null,
         id,
         current.rev,
       );
@@ -612,6 +619,7 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
               null,
               null,
               now,
+              null,
               null,
               null,
               null,
@@ -679,11 +687,108 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       return this.getTask(id);
     },
 
-    /** prepareDependencies (doc:135) — встроенное хранилище не реализует подготовку цепочки зависимостей;
-     * операция поддерживается внешним адаптером pack-server (TFC). Отсутствие поддержки — явный отказ.
+    /**
+     * prepareDependencies (doc:135 §1.7, §5) — атомарная подготовка цепочки зависимостей для queado-цели.
+     * Собирает всю транзитивную цепочку незавершённых prerequisites (топологически, корни первыми,
+     * без дублей); завершённые (done/finished) пропускает. Вставляет цепочку и цель в самое начало
+     * очереди (queued_at), сохраняя относительный порядок хвоста. Повтор не меняет готовый порядок.
+     * Отказ без частичной перестановки: цикл, отсутствующая/отменённая/занятая/чужой исполнитель/
+     * недоступный проект/ workerMayTake=false / stale revision.
+     * @param {string} targetId — id queued-задачи-цели
+     * @param {{ executor?, projects?, expectedRev?, idempotencyKey? }} opts
+     * @returns {{ ids: string[], changed: boolean }}
      */
-    async prepareDependencies() {
-      throw new HttpError(501, 'prepareDependencies не поддерживается адаптером builtin/sqlite', 'UNSUPPORTED');
+    async prepareDependencies(targetId, { executor, projects, expectedRev, idempotencyKey } = {}) {
+      if (idempotencyKey) {
+        const cached = this.idempotencyGet(idempotencyKey);
+        if (cached && cached.task_id === targetId) return cached.result;
+      }
+      return this.tx(async () => {
+        const target = this.getTask(targetId);
+        if (!target) throw new HttpError(404, 'Задача не найдена');
+        if (expectedRev !== undefined && Number(target.rev) !== Number(expectedRev))
+          throw new HttpError(
+            409,
+            'REVISION_CONFLICT: задача изменилась, прочтите актуальную ревизию',
+            'REVISION_CONFLICT',
+          );
+        if (target.state !== 'queued') throw new HttpError(409, `Задача #${targetId} не в очереди`);
+        if (!target.workerMayTake) throw new HttpError(409, `Воркеру запрещено брать #${targetId}`);
+
+        const chain = [];
+        const visited = new Set();
+        const visiting = new Set();
+
+        const visit = (taskId) => {
+          if (visiting.has(taskId)) throw new HttpError(409, `Цикл зависимостей у #${taskId}`);
+          if (visited.has(taskId)) return;
+          const task = this.getTask(taskId);
+          if (!task) throw new HttpError(409, `Зависимость #${taskId} отсутствует`);
+          if (task.state === 'finished' || task.state === 'done') return; // завершённые пропускаем
+          if (projects && task.project && !projects.includes(task.project))
+            throw new HttpError(409, `Проект ${task.project} задачи #${task.id} недоступен воркеру`);
+          if (!task.workerMayTake) throw new HttpError(409, `Воркеру запрещено брать #${task.id}`);
+          if (task.state === 'dropped') throw new HttpError(409, `Зависимость #${task.id} отменена (dropped)`);
+          if (task.state === 'claimed' || task.state === 'in-progress' || task.state === 'review')
+            throw new HttpError(409, `Предшественник #${task.id} недоступен (${task.state})`);
+          if (executor && task.executor && task.executor !== executor)
+            throw new HttpError(409, `Задача #${task.id} адресована ${task.executor}`);
+          visiting.add(taskId);
+          for (const depId of task.dependsOn) visit(depId);
+          visiting.delete(taskId);
+          visited.add(taskId);
+          chain.push(task);
+        };
+
+        visit(targetId);
+
+        const now = Date.now();
+        const minRow = this.db
+          .prepare("select min(queued_at) n from ts_tasks where state = 'queued' and queued_at is not null")
+          .get();
+        const base = Math.min(now, (minRow && minRow.n) ?? now) - chain.length;
+
+        // Готовый порядок: цепочка уже стоит в начале очереди (queued_at = base..base+len-1).
+        const readyOrder = chain.every((task, i) => task.state === 'queued' && task.queuedAt === base + i);
+        if (readyOrder) {
+          const result = { ids: chain.map((t) => t.id), changed: false };
+          if (idempotencyKey) {
+            this.idempotencyPut(idempotencyKey, {
+              operation: 'prepareDependencies',
+              task_id: targetId,
+              result,
+              createdAt: now,
+              expiresAt: now + 24 * 60 * 60 * 1000,
+            });
+          }
+          return result;
+        }
+
+        const setQueuedStmt = prepareWithRetry(
+          this.db,
+          `update ts_tasks set state = 'queued', queued_at = ?, updated_at = ?, rev = rev + 1 where id = ? and rev = ?`,
+          DEFAULT_BUSY_TIMEOUT_MS,
+        );
+
+        chain.forEach((task, i) => {
+          const wantQueuedAt = base + i;
+          if (task.state === 'queued' && task.queuedAt === wantQueuedAt) return;
+          const changed = setQueuedStmt.run(wantQueuedAt, now, task.id, task.rev);
+          if (changed.changes === 0) throw new HttpError(409, `REVISION_CONFLICT при подготовке #${task.id}`);
+        });
+
+        const result = { ids: chain.map((t) => t.id), changed: true };
+        if (idempotencyKey) {
+          this.idempotencyPut(idempotencyKey, {
+            operation: 'prepareDependencies',
+            task_id: targetId,
+            result,
+            createdAt: now,
+            expiresAt: now + 24 * 60 * 60 * 1000,
+          });
+        }
+        return result;
+      });
     },
 
     /** Статистика для /ready и логов. */

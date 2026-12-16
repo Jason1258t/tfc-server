@@ -39,6 +39,7 @@ function taskFromRow(r) {
     checklist: JSON.parse(r.checklist ?? '[]'),
     docs: JSON.parse(r.docs ?? '[]'),
     artifacts: JSON.parse(r.artifacts ?? '[]'),
+    workerMayTake: r.workerMayTake !== undefined ? r.workerMayTake === true : true,
   };
 }
 
@@ -97,6 +98,7 @@ export function openTaskStoreCompatible(_config = {}) {
       checklist = [],
       docs = [],
       artifacts = [],
+      workerMayTake = true,
     }) {
       if (!id || !title || !author) throw new HttpError(400, 'Нужен id, title и author задачи');
       const now = createdAt ?? Date.now();
@@ -125,6 +127,7 @@ export function openTaskStoreCompatible(_config = {}) {
         checklist: JSON.stringify(checklist),
         docs: JSON.stringify(docs),
         artifacts: JSON.stringify(artifacts),
+        workerMayTake: workerMayTake === false ? false : true,
       };
       tasks.set(id, row);
       return taskFromRow(row);
@@ -150,6 +153,7 @@ export function openTaskStoreCompatible(_config = {}) {
       if (changes.checklist !== undefined) row.checklist = JSON.stringify(changes.checklist);
       if (changes.docs !== undefined) row.docs = JSON.stringify(changes.docs);
       if (changes.artifacts !== undefined) row.artifacts = JSON.stringify(changes.artifacts);
+      if (changes.workerMayTake !== undefined) row.workerMayTake = changes.workerMayTake === true;
       row.rev = Number(row.rev) + 1;
       row.updatedAt = nowMs;
       tasks.set(id, row);
