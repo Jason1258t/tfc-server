@@ -21,6 +21,89 @@ export const TASK_STORAGE = new Set([TASK_STORAGE_SQLITE, TASK_STORAGE_SUPABASE]
 /** Код ошибки конфигурации адаптера/хранилища (§1.11, §6.5). */
 export const INVALID_ADAPTER_OR_STORAGE = 'INVALID_ADAPTER_OR_STORAGE';
 
+/** Код ошибки конфигурации реестра инстансов (§1.1). */
+export const INVALID_INSTANCES = 'INVALID_INSTANCES';
+
+/** Роль инстанса в реестре воркера. */
+export const INSTANCE_ROLE_PRIMARY = 'primary';
+export const INSTANCE_ROLE_TEST = 'test';
+export const INSTANCE_ROLES = new Set([INSTANCE_ROLE_PRIMARY, INSTANCE_ROLE_TEST]);
+
+/**
+ * Реестр инстансов без явного задания читается как один основной инстанс NVIDIA (§1.1).
+ * Провайдер и политика моделей уточняются в #763; здесь — базовая запись по умолчанию.
+ */
+export function defaultInstances() {
+  return [
+    {
+      id: 'nvidia-primary',
+      name: 'NVIDIA',
+      role: INSTANCE_ROLE_PRIMARY,
+      provider: 'nvidia',
+      modelPolicy: null,
+      maxConcurrentTasks: 1,
+    },
+  ];
+}
+
+/**
+ * Валидировать реестр инстансов: уникальные id, ровно один основной, допустимые поля.
+ * Бросает HttpError(400, ..., INVALID_INSTANCES) при нарушении.
+ * @param {unknown} value
+ * @returns {Array<{id:string,name:string,role:string,provider:string,modelPolicy:(string[]|null),maxConcurrentTasks:number}>}
+ */
+export function validateInstances(value) {
+  if (!Array.isArray(value))
+    throw new HttpError(400, 'OCW_INSTANCES должен быть массивом инстансов', INVALID_INSTANCES);
+  const instances = [];
+  const ids = new Set();
+  let primaryCount = 0;
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+      throw new HttpError(400, 'Каждый инстанс — объект', INVALID_INSTANCES);
+    const { id, name, role, provider, modelPolicy, maxConcurrentTasks } = entry;
+    if (typeof id !== 'string' || !id) throw new HttpError(400, 'Инстансу нужен непустой id', INVALID_INSTANCES);
+    if (ids.has(id)) throw new HttpError(400, `Дублирующийся id инстанса: ${id}`, INVALID_INSTANCES);
+    ids.add(id);
+    if (typeof name !== 'string' || !name)
+      throw new HttpError(400, `Инстанс ${id}: нужно непустое имя`, INVALID_INSTANCES);
+    if (!INSTANCE_ROLES.has(role))
+      throw new HttpError(
+        400,
+        `Инстанс ${id}: роль должна быть ${[...INSTANCE_ROLES].join(' | ')}`,
+        INVALID_INSTANCES,
+      );
+    if (typeof provider !== 'string' || !provider)
+      throw new HttpError(400, `Инстанс ${id}: нужен непустой провайдер`, INVALID_INSTANCES);
+    if (modelPolicy !== null && (!Array.isArray(modelPolicy) || !modelPolicy.every((m) => typeof m === 'string' && m)))
+      throw new HttpError(400, `Инстанс ${id}: modelPolicy — массив строк или null`, INVALID_INSTANCES);
+    if (!Number.isInteger(maxConcurrentTasks) || maxConcurrentTasks < 1)
+      throw new HttpError(400, `Инстанс ${id}: maxConcurrentTasks — целое >= 1`, INVALID_INSTANCES);
+    if (role === INSTANCE_ROLE_PRIMARY) primaryCount++;
+    instances.push({ id, name, role, provider, modelPolicy: modelPolicy ?? null, maxConcurrentTasks });
+  }
+  if (primaryCount !== 1)
+    throw new HttpError(
+      400,
+      `Должен быть ровно один основной инстанс (role=primary), найдено: ${primaryCount}`,
+      INVALID_INSTANCES,
+    );
+  return instances;
+}
+
+/** Прочитать реестр инстансов из переменной окружения OCW_INSTANCES (JSON). Без реестра — один основной NVIDIA. */
+function loadInstances(env) {
+  const raw = env.OCW_INSTANCES;
+  if (!raw) return defaultInstances();
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, 'OCW_INSTANCES — некорректный JSON', INVALID_INSTANCES);
+  }
+  return validateInstances(parsed);
+}
+
 /**
  * Проверить сочетание adapter/storage и наличие требуемых credentials.
  * Бросает HttpError(400, ..., INVALID_ADAPTER_OR_STORAGE) при недопустимом сочетании,
@@ -96,6 +179,9 @@ export function loadConfig(env = process.env) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  /** Реестр инстансов воркера: id, имя, роль, провайдер, политика моделей, лимит задач. */
+  const instances = loadInstances(env);
+
   /** pack-server, чьи /dev/* маршруты временно проксируются на OCW сервер (compatibility). */
   const packBase = env.OCW_PACK_BASE ?? 'http://127.0.0.1:8788';
   /** pack-ключ для вызовов compatibility-прокси (без ключа — прокси закрыт). */
@@ -158,6 +244,7 @@ export function loadConfig(env = process.env) {
       timeoutMs: workerGrpcTimeoutMs,
     },
     roles: ROLES,
+    instances,
     isRole(r) {
       return ROLES.includes(r);
     },

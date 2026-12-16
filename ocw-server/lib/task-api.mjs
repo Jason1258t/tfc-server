@@ -806,12 +806,12 @@ export function createTaskApi({ taskStore, _config }) {
         const w = requireWrite(who);
         if (!body || typeof body !== 'object') throw new HttpError(400, 'Тело запроса — не JSON');
 
-        const { claimId, claimTtl, idempotencyKey, executor } = body;
+        const { claimId, claimTtl, idempotencyKey, executor, instanceId } = body;
         const nowMs = now();
         const task = await getTaskFresh(id);
 
         // Идемпотентность — проверяем до валидации состояния, чтобы повторить кэшированный результат.
-        const cached = await idempotencyCheck(idempotencyKey, 'claim', id, { claimId, claimTtl, executor });
+        const cached = await idempotencyCheck(idempotencyKey, 'claim', id, { claimId, claimTtl, executor, instanceId });
         if (cached) return [200, taskView(cached)];
 
         if (!CLAIM_FROM_STATES.has(task.state)) {
@@ -830,9 +830,17 @@ export function createTaskApi({ taskStore, _config }) {
           );
         }
 
-        // Если у задачи задан executor, только он может claim.
-        if (task.executor && task.executor !== w.name)
-          throw new HttpError(403, 'INSUFFICIENT_RIGHTS: задача адресована другому исполнителю', 'INSUFFICIENT_RIGHTS');
+        // Адресованная задача (executor) достаётся только Named инстансу: instanceId (или, для обратной
+        // совместимости, имя ключа) должен совпадать с executor задачи. Неадресованные (без executor)
+        // берёт основной инстанс; тестовый инстанс такие не берёт — это решение самого воркера,
+        // сервер лишь обеспечивает адресацию.
+        const claimer = instanceId ?? w.name;
+        if (task.executor && task.executor !== claimer)
+          throw new HttpError(
+            403,
+            'INSUFFICIENT_RIGHTS: задача адресована другому инстансу',
+            'INSUFFICIENT_RIGHTS',
+          );
 
         // workerMayTake — допуск воркера к задаче (§3.4). Явно false блокирует claim; отсутствующее поле = true.
         if (task.workerMayTake === false) throw new HttpError(409, `Воркеру запрещено брать #${task.id}`);
@@ -866,7 +874,7 @@ export function createTaskApi({ taskStore, _config }) {
             await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
-              text: `claim задачи: ${w.name} взял в работу (claimId=${newClaimId}, ttl=${ttlMs}мс)`,
+              text: `claim задачи: инстанс ${claimer} взял в работу (claimId=${newClaimId}, ttl=${ttlMs}мс)`,
             });
             return u;
           });

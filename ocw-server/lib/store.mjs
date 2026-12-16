@@ -99,6 +99,28 @@ export function openStore(dataDir, { packDataDir } = {}) {
       const withDev = (list) =>
         list.filter((x) => x && typeof x === 'object' && Number.isInteger(x.devId) && x.devId > 0);
       const snap = limited({ ...body, waiting: withDev(waiting), history: withDev(history) });
+      // instances[] — реестр инстансов в живом снимке (статус, текущая задача, длина очереди).
+      // Оptional: старые снимки без него читаются как есть (совместимость клиентов).
+      if (body.instances !== undefined) {
+        if (!Array.isArray(body.instances)) throw new HttpError(400, 'instances — массив');
+        snap.instances = body.instances.map((inst) => {
+          if (!inst || typeof inst !== 'object' || Array.isArray(inst))
+            throw new HttpError(400, 'Каждый элемент instances — объект');
+          const { id, name, role, provider, status, current, queueLen } = inst;
+          if (typeof id !== 'string' || !id) throw new HttpError(400, 'Инстанс instances[] нуждается в id');
+          if (typeof name !== 'string' || !name) throw new HttpError(400, `Инстанс ${id}: нужно имя`);
+          if (role !== 'primary' && role !== 'test')
+            throw new HttpError(400, `Инстанс ${id}: роль primary или test`);
+          if (typeof provider !== 'string' || !provider) throw new HttpError(400, `Инстанс ${id}: нужен провайдер`);
+          if (status !== 'idle' && status !== 'busy' && status !== 'paused' && status !== 'offline')
+            throw new HttpError(400, `Инстанс ${id}: недопустимый статус`);
+          if (current !== null && current !== undefined && (typeof current !== 'object' || Array.isArray(current)))
+            throw new HttpError(400, `Инстанс ${id}: current — объект или null`);
+          if (!Number.isInteger(queueLen) || queueLen < 0)
+            throw new HttpError(400, `Инстанс ${id}: queueLen — целое >= 0`);
+          return { id, name, role, provider, status, current: current ?? null, queueLen };
+        });
+      }
       const json = JSON.stringify(snap);
       if (json.length > MAX_TOTAL) throw new HttpError(400, 'Снимок слишком большой');
       putSnapshotRow.run(json, who.name, now);
