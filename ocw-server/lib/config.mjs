@@ -3,8 +3,61 @@
  * pack-ключи не используются: у OCW сервера свои ключи (lib/auth.mjs), свои роли (admin/worker/site).
  */
 import path from 'node:path';
+import { HttpError } from './util.mjs';
 
 const ROLES = ['admin', 'worker', 'site'];
+
+/** Допустимые значения adapter. */
+export const TASK_ADAPTER_BUILTIN = 'builtin';
+export const TASK_ADAPTER_TFC = 'tfc';
+export const TASK_ADAPTER_COMPATIBLE = 'compatible';
+export const TASK_ADAPTERS = new Set([TASK_ADAPTER_BUILTIN, TASK_ADAPTER_TFC, TASK_ADAPTER_COMPATIBLE]);
+
+/** Допустимые значения storage (только для adapter=builtin). */
+export const TASK_STORAGE_SQLITE = 'sqlite';
+export const TASK_STORAGE_SUPABASE = 'supabase';
+export const TASK_STORAGE = new Set([TASK_STORAGE_SQLITE, TASK_STORAGE_SUPABASE]);
+
+/** Код ошибки конфигурации адаптера/хранилища (§1.11, §6.5). */
+export const INVALID_ADAPTER_OR_STORAGE = 'INVALID_ADAPTER_OR_STORAGE';
+
+/**
+ * Проверить сочетание adapter/storage и наличие требуемых credentials.
+ * Бросает HttpError(400, ..., INVALID_ADAPTER_OR_STORAGE) при недопустимом сочетании,
+ * и явную ошибку конфигурации при отсутствии credentials.
+ * Вызывается при инициализации сервера (server.mjs) и CLI (cli.mjs) — не скрытый фоллбэк.
+ * @param {{ tasksAdapter?: string, tasksStorage?: string, tasksSupabaseUrl?: string, tasksSupabaseServiceRoleKey?: string }} config
+ */
+export function validateAdapterStorage(config) {
+  const { tasksAdapter = 'builtin', tasksStorage = 'sqlite' } = config;
+  if (!TASK_ADAPTERS.has(tasksAdapter)) {
+    throw new HttpError(
+      400,
+      `Недопустимый OCW_TASKS_ADAPTER="${tasksAdapter}" (ожидается builtin|tfc|compatible)`,
+      INVALID_ADAPTER_OR_STORAGE,
+    );
+  }
+  if (tasksAdapter === TASK_ADAPTER_BUILTIN) {
+    if (!TASK_STORAGE.has(tasksStorage)) {
+      throw new HttpError(
+        400,
+        `Недопустимый OCW_TASKS_STORAGE="${tasksStorage}" для adapter=builtin (ожидается sqlite|supabase)`,
+        INVALID_ADAPTER_OR_STORAGE,
+      );
+    }
+    if (tasksStorage === TASK_STORAGE_SUPABASE) {
+      if (!config.tasksSupabaseUrl || !config.tasksSupabaseServiceRoleKey) {
+        throw new Error(
+          'OCW_TASKS_STORAGE=supabase требует OCW_TASKS_SUPABASE_URL и OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY',
+        );
+      }
+    }
+  } else {
+    // Для tfc и compatible storage не применим; встроенное хранилище не используется.
+    // credentials Supabase не требуются.
+  }
+  return { tasksAdapter, tasksStorage };
+}
 
 export function loadConfig(env = process.env) {
   const dataDir = path.resolve(env.OCW_DATA_DIR ?? env.DATA_DIR ?? './data');
@@ -14,7 +67,9 @@ export function loadConfig(env = process.env) {
   const maxTotalBytes = Number(env.OCW_MAX_TOTAL_BYTES ?? 2 * 1024 ** 3);
   const minFreeBytes = Number(env.OCW_MIN_FREE_BYTES ?? 1024 ** 3);
 
-  /** TaskService v1 storage: sqlite | supabase. Выбирается при развёртывании. */
+  /** TaskService v1 adapter: builtin | tfc | compatible. Выбирается при развёртывании. */
+  const tasksAdapter = (env.OCW_TASKS_ADAPTER ?? 'builtin').toLowerCase();
+  /** TaskService v1 storage: sqlite | supabase. Только для adapter=builtin. Выбирается при развёртывании. */
   const tasksStorage = env.OCW_TASKS_STORAGE ?? 'sqlite';
   /** TaskService v1 builtin/sqlite — файл хранилища задач (по умолчанию <dataDir>/dev.db). */
   const tasksDbFile = env.OCW_TASKS_DB_FILE ?? path.join(dataDir, 'dev.db');
@@ -72,6 +127,7 @@ export function loadConfig(env = process.env) {
     maxBlobSize,
     maxTotalBytes,
     minFreeBytes,
+    tasksAdapter,
     tasksStorage,
     tasksDbFile,
     tasksBusyTimeoutMs,

@@ -35,45 +35,69 @@ import { openAuth, requireRole } from './lib/auth.mjs';
 import { openStore } from './lib/store.mjs';
 import { openTaskStore } from './lib/task-store.mjs';
 import { openTaskStoreSupabase } from './lib/task-store-supabase.mjs';
+import { openTaskStoreTfc } from './lib/task-store-tfc.mjs';
+import { openTaskStoreCompatible } from './lib/task-store-compatible.mjs';
 import { createTaskApi } from './lib/task-api.mjs';
+import { validateAdapterStorage, TASK_ADAPTER_TFC, TASK_ADAPTER_COMPATIBLE } from './lib/config.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
 import { createIntegration } from './lib/integration.mjs';
 
 const config = loadConfig();
+// Валидация adapter/storage при инициализации сервера (не скрытый фоллбэк).
+validateAdapterStorage(config);
+
 const auth = openAuth(config.dataDir, { roles: config.roles });
 const store = openStore(config.dataDir, {
   packDataDir: config.packDataDir ?? path.join(config.dataDir, '..', 'pack-server', 'data'),
 });
 setStore(store);
 
-// TaskService v1 storage — выбор при развёртывании: sqlite (по умолчанию) | supabase.
-// service-role ключ Supabase не попадает в браузер/раннер/логи — только на сервере.
+// TaskService v1: выбор источника при развёртывании конфигурацией (adapter/storage), не динамически.
+// adapter=tfc — внешний адаптер pack-server (TFC dev tracker), storage не применим.
+// adapter=builtin — встроенное хранилище sqlite|supabase.
+// adapter=compatible — заглушка контракта для тестов (must-capabilities отсутствуют → отказ при инициализации).
 let taskStore;
-if (config.tasksStorage === 'supabase') {
-  if (!config.tasksSupabaseUrl || !config.tasksSupabaseServiceRoleKey) {
-    throw new Error('OCW_TASKS_STORAGE=supabase требует OCW_TASKS_SUPABASE_URL и OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY');
+if (config.tasksAdapter === TASK_ADAPTER_TFC) {
+  if (!config.packBase || !config.packToken) {
+    throw new Error('adapter=tfc требует OCW_PACK_BASE и OCW_PACK_TOKEN');
   }
-  taskStore = openTaskStoreSupabase({
-    supabaseUrl: config.tasksSupabaseUrl,
-    serviceRoleKey: config.tasksSupabaseServiceRoleKey,
-    busyTimeoutMs: config.tasksBusyTimeoutMs,
+  taskStore = openTaskStoreTfc({
+    packBase: config.packBase,
+    packToken: config.packToken,
+    workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
+    project: 'pack',
   });
-} else if (config.tasksStorage === 'sqlite') {
-  // TaskService v1 builtin/sqlite — отдельный экземпляр подключения к тому же dev.db.
-  taskStore = openTaskStore(config.dataDir, { busyTimeoutMs: config.tasksBusyTimeoutMs });
+} else if (config.tasksAdapter === TASK_ADAPTER_COMPATIBLE) {
+  // compatible adapter — заглушка контракта для тестов; must capability поддерживаются, may → unsupported.
+  taskStore = openTaskStoreCompatible({});
 } else {
-  throw new Error(`Неподдерживаемый OCW_TASKS_STORAGE: ${config.tasksStorage} (ожидается sqlite|supabase)`);
+  // builtin: sqlite | supabase
+  if (config.tasksStorage === 'supabase') {
+    if (!config.tasksSupabaseUrl || !config.tasksSupabaseServiceRoleKey) {
+      throw new Error(
+        'OCW_TASKS_STORAGE=supabase требует OCW_TASKS_SUPABASE_URL и OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY',
+      );
+    }
+    taskStore = openTaskStoreSupabase({
+      supabaseUrl: config.tasksSupabaseUrl,
+      serviceRoleKey: config.tasksSupabaseServiceRoleKey,
+      busyTimeoutMs: config.tasksBusyTimeoutMs,
+    });
+  } else {
+    // TaskService v1 builtin/sqlite — отдельный экземпляр подключения к тому же dev.db.
+    taskStore = openTaskStore(config.dataDir, { busyTimeoutMs: config.tasksBusyTimeoutMs });
+  }
 }
 setTaskStore(taskStore);
 
 // Сброс неистёкших claim при старте сервера (§3.3/§5.6 TaskService v1).
-const resetCount = taskStore.resetClaimsOnStart();
+const resetCount = await taskStore.resetClaimsOnStart();
 if (resetCount) console.log(`Сброшено claim при старте: ${resetCount}`);
 
 // TaskService v1 HTTP API (create/read/list/update/revision, чек-лист, журнал, docs, artifacts, очередь/зависимости).
-const taskApi = createTaskApi({ taskStore, config });
+const taskApi = createTaskApi({ taskStore, _config: config });
 
 // Координация каналов: один writer (journal), gRPC клиент к работнику, WS-обновления.
 const integration = createIntegration({
@@ -164,7 +188,7 @@ async function handle(req, res) {
     if (method === 'POST' || method === 'PATCH') {
       reqBody = await readJsonBody(req);
     }
-    const result = await taskApi.handle(method, parts, url.searchParams, reqBody, k);
+    const result = await taskApi.handle(method, parts, url.searchParams, reqBody, k, req.headers);
     if (result !== null) {
       const [status, responseBody] = result;
       res.writeHead(status, {

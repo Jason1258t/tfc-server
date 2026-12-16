@@ -238,10 +238,10 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
   }
 
   // -------- транзакция --------
-  const tx = (fn) => {
+  const tx = async (fn) => {
     db.exec('begin');
     try {
-      const res = fn();
+      const res = await fn();
       db.exec('commit');
       return res;
     } catch (e) {
@@ -677,6 +677,13 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       const changed = clearClaimFieldsStmt.run(state, now, doneAt, resultSql, id, rev);
       if (changed.changes === 0) throw new HttpError(409, 'REVISION_CONFLICT: задача изменилась');
       return this.getTask(id);
+    },
+
+    /** prepareDependencies (doc:135) — встроенное хранилище не реализует подготовку цепочки зависимостей;
+     * операция поддерживается внешним адаптером pack-server (TFC). Отсутствие поддержки — явный отказ.
+     */
+    async prepareDependencies() {
+      throw new HttpError(501, 'prepareDependencies не поддерживается адаптером builtin/sqlite', 'UNSUPPORTED');
     },
 
     /** Статистика для /ready и логов. */

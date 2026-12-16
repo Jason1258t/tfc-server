@@ -26,6 +26,8 @@
 import { openAuth } from './lib/auth.mjs';
 import { openTaskStore } from './lib/task-store.mjs';
 import { openTaskStoreSupabase } from './lib/task-store-supabase.mjs';
+import { openTaskStoreTfc } from './lib/task-store-tfc.mjs';
+import { validateAdapterStorage, TASK_ADAPTER_TFC } from './lib/config.mjs';
 import { HttpError } from './lib/util.mjs';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -33,8 +35,12 @@ import path from 'node:path';
 
 const dataDir = process.env.OCW_DATA_DIR ?? process.env.DATA_DIR ?? './data';
 const dbPath = path.join(dataDir, 'dev.db');
+const tasksAdapter = (process.env.OCW_TASKS_ADAPTER ?? 'builtin').toLowerCase();
 const tasksStorage = process.env.OCW_TASKS_STORAGE ?? 'sqlite';
 const [cmd, sub, ...rest] = process.argv.slice(2);
+
+// Валидация adapter/storage при инициализации CLI (не скрытый фоллбэк).
+validateAdapterStorage({ tasksAdapter, tasksStorage });
 
 const KINDS = new Set(['feature', 'fix', 'refactor', 'docs', 'infra', 'idea']);
 const STATES = new Set(['open', 'queued']);
@@ -149,7 +155,17 @@ async function main() {
   if (cmd === 'task') {
     const { flags, positionals } = parseFlags(rest);
     let store;
-    if (tasksStorage === 'supabase') {
+    if (tasksAdapter === TASK_ADAPTER_TFC) {
+      if (!process.env.OCW_PACK_BASE || !process.env.OCW_PACK_TOKEN) {
+        throw new Error('adapter=tfc требует OCW_PACK_BASE и OCW_PACK_TOKEN');
+      }
+      store = openTaskStoreTfc({
+        packBase: process.env.OCW_PACK_BASE,
+        packToken: process.env.OCW_PACK_TOKEN,
+        workspace: 'pack',
+        project: 'pack',
+      });
+    } else if (tasksStorage === 'supabase') {
       if (!process.env.OCW_TASKS_SUPABASE_URL || !process.env.OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY) {
         throw new Error(
           'OCW_TASKS_STORAGE=supabase требует OCW_TASKS_SUPABASE_URL и OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY',
@@ -186,7 +202,7 @@ async function main() {
             throw new HttpError(409, 'IDEMPOTENCY_REPLAY: тот же ключ с другими параметрами задачи');
           }
         }
-        created = store.tx(() => {
+        created = await store.tx(() => {
           const t = store.insertTask({
             id,
             title,

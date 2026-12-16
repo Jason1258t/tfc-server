@@ -210,6 +210,9 @@ const taskOut = (r, list) =>
     queuedAt: r.queued_at,
     queueGeneration: r.queue_generation,
     rev: r.rev,
+    ...(r.claim_id && { claimId: r.claim_id }),
+    ...(r.claim_ttl !== undefined && { claimTtl: r.claim_ttl }),
+    ...(r.claim_expires_at !== undefined && { claimExpiresAt: r.claim_expires_at }),
     ...(r.project && { project: r.project }),
     ...(r.legacy && { legacy: r.legacy }),
     ...(r.report_gaps && { reportGaps: true }),
@@ -294,6 +297,28 @@ export function openDev(
       .some((c) => c.name === 'worker_may_take')
   )
     db.exec('alter table tasks add column worker_may_take integer not null default 1');
+  // claim/lease поля для атомарного claim/heartbeat/release (TaskService v1, адаптер external/tfc)
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'claim_id')
+  )
+    db.exec('alter table tasks add column claim_id text');
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'claim_ttl')
+  )
+    db.exec('alter table tasks add column claim_ttl integer');
+  if (
+    !db
+      .prepare('pragma table_info(tasks)')
+      .all()
+      .some((c) => c.name === 'claim_expires_at')
+  )
+    db.exec('alter table tasks add column claim_expires_at integer');
 
   const q = {
     list: db.prepare(`
@@ -1029,6 +1054,95 @@ export function openDev(
         });
         return [200, taskFull(t.id, 20)];
       }
+      /** Атомарный claim: взять задачу в работу с lease/fencing token claimId (два воркера не получают право одновременно). */
+      if (id && sub === 'claim' && method === 'POST') {
+        if (!isWorkerKey(who))
+          throw new HttpError(403, 'Claim требует ключ администратора или исполнителя (admin/worker)');
+        rejectUnknown(b, ['claimId', 'claimTtl', 'by', 'baseRev', 'idempotencyKey']);
+        const t = getTask(id);
+        const CLOSED_FOR_CLAIM = new Set(['done', 'dropped']);
+        if (CLOSED_FOR_CLAIM.has(t.status))
+          throw new HttpError(409, `Задача #${t.id} закрыта (${t.status}) — claim недопустим`);
+        if (t.status === 'doing' || t.status === 'claimed')
+          throw new HttpError(403, `Задача #${t.id} уже удерживается другим claim-холдером`);
+        if (!t.worker_may_take) throw new HttpError(409, `Воркеру запрещено брать #${t.id}`);
+        if (b.baseRev !== undefined) checkRev(t, b.baseRev, `Задача #${t.id}`);
+        if (t.assignee && t.assignee.toLowerCase() !== by.toLowerCase())
+          throw new HttpError(403, `Задача #${t.id} адресована ${t.assignee}`);
+        const claimId = b.claimId || `claim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const claimTtl = Number(b.claimTtl) || 600000;
+        if (!Number.isInteger(claimTtl) || claimTtl <= 0)
+          throw new HttpError(400, 'claimTtl должен быть положительным целым числом мс');
+        const now = Date.now();
+        tx(() => {
+          const cur = getTask(id);
+          if (cur.status === 'doing' || cur.status === 'claimed')
+            throw new HttpError(403, `Задача #${cur.id} уже удерживается другим claim-холдером`);
+          if (b.baseRev !== undefined && cur.rev !== t.rev)
+            throw new HttpError(409, `Задача #${cur.id} изменилась после чтения`);
+          db.prepare(
+            `update tasks set status = 'doing', assignee = ?, claim_id = ?, claim_ttl = ?, claim_expires_at = ?, updated_at = ?, rev = rev + 1 where id = ?`,
+          ).run(by, claimId, claimTtl, now + claimTtl, now, t.id);
+          q.addNote.run(t.id, by, 'system', `claim задачи: claimId=${claimId}, ttl=${claimTtl}мс`, now);
+        });
+        return [201, taskFull(getTask(id), 20)];
+      }
+      /** Heartbeat: продлить аренду claim только у текущего claim-холдера. */
+      if (id && sub === 'heartbeat' && method === 'POST') {
+        if (!isWorkerKey(who))
+          throw new HttpError(403, 'Heartbeat требует ключ администратора или исполнителя (admin/worker)');
+        if (!b.claimId) throw new HttpError(400, 'Нужен claimId');
+        rejectUnknown(b, ['claimId', 'claimTtl', 'by', 'baseRev', 'idempotencyKey']);
+        const t = getTask(id);
+        if (t.status !== 'doing' && t.status !== 'claimed')
+          throw new HttpError(409, `Heartbeat из состояния ${t.status} недопустим`);
+        if (t.claim_id !== b.claimId)
+          throw new HttpError(403, 'INSUFFICIENT_RIGHTS: задача удерживается другим claim-холдером или аренда истекла');
+        if (b.baseRev !== undefined) checkRev(t, b.baseRev, `Задача #${t.id}`);
+        const claimTtl = Number(b.claimTtl) || Number(t.claim_ttl) || 600000;
+        if (!Number.isInteger(claimTtl) || claimTtl <= 0)
+          throw new HttpError(400, 'claimTtl должен быть положительным целым числом мс');
+        const now = Date.now();
+        tx(() => {
+          const cur = getTask(id);
+          if (cur.claim_id !== b.claimId)
+            throw new HttpError(403, 'INSUFFICIENT_RIGHTS: аренда claim истекла или task изменилась');
+          db.prepare(
+            `update tasks set status = 'doing', claim_ttl = ?, claim_expires_at = ?, updated_at = ?, rev = rev + 1 where id = ?`,
+          ).run(claimTtl, now + claimTtl, now, t.id);
+          q.addNote.run(
+            t.id,
+            by,
+            'system',
+            `heartbeat задачи: аренда продлена (claimId=${b.claimId}, ttl=${claimTtl}мс)`,
+            now,
+          );
+        });
+        return [200, taskFull(getTask(id), 20)];
+      }
+      /** Release: освободить задачу из claim только у текущего claim-холдера. */
+      if (id && sub === 'release' && method === 'POST') {
+        if (!isWorkerKey(who))
+          throw new HttpError(403, 'Release требует ключ администратора или исполнителя (admin/worker)');
+        if (!b.claimId) throw new HttpError(400, 'Нужен claimId');
+        rejectUnknown(b, ['claimId', 'by', 'baseRev', 'idempotencyKey']);
+        const t = getTask(id);
+        if (t.status !== 'doing' && t.status !== 'claimed')
+          throw new HttpError(409, `Release из состояния ${t.status} недопустим`);
+        if (t.claim_id !== b.claimId)
+          throw new HttpError(403, 'INSUFFICIENT_RIGHTS: только claim-холдер может освободить задачу');
+        if (b.baseRev !== undefined) checkRev(t, b.baseRev, `Задача #${t.id}`);
+        const now = Date.now();
+        tx(() => {
+          const cur = getTask(id);
+          if (cur.claim_id !== b.claimId) throw new HttpError(403, 'INSUFFICIENT_RIGHTS: аренда claim истекла');
+          db.prepare(
+            `update tasks set status = 'todo', claim_id = null, claim_ttl = null, claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1 where id = ?`,
+          ).run(now, t.id);
+          q.addNote.run(t.id, by, 'system', `release задачи: освобождена из claim (claimId=${b.claimId})`, now);
+        });
+        return [200, taskFull(getTask(id), 20)];
+      }
       if (id && !sub && method === 'DELETE') {
         const cur = getTask(id);
         checkRev(cur, Number(params.get('baseRev')), `Задача #${cur.id}`);
@@ -1076,6 +1190,67 @@ export function openDev(
         db.prepare('delete from docs where id = ?').run(cur.id);
         return [200, { ok: true }];
       }
+    }
+
+    /** Сброс истёкших аренд claim (lazy expiration) — для внешнего адаптера TFC и смены backend. */
+    if (res === 'claims' && id === 'expire' && method === 'POST') {
+      if (!isWorkerKey(who))
+        throw new HttpError(403, 'Сброс истёкших claim требует ключ администратора или исполнителя (admin/worker)');
+      const now = Date.now();
+      const expired = db
+        .prepare(
+          `select id, rev, claim_id, claim_holder from tasks
+           where status in ('doing', 'claimed')
+             and claim_expires_at is not null
+             and claim_expires_at < ?`,
+        )
+        .all(now);
+      const results = [];
+      tx(() => {
+        for (const row of expired) {
+          try {
+            db.prepare(
+              `update tasks set status = 'todo', claim_id = null, claim_ttl = null, claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1 where id = ? and rev = ?`,
+            ).run(now, row.id, row.rev);
+            q.addNote.run(
+              row.id,
+              who.name,
+              'system',
+              `истечение аренды claim (holder=${row.claim_holder}, claimId=${row.claim_id})`,
+              now,
+            );
+            results.push({ id: row.id, claimId: row.claim_id, claimHolder: row.claim_holder });
+          } catch {
+            // конфликт ревизии — другая транзакция уже обработала
+          }
+        }
+      });
+      return [200, { claims: results }];
+    }
+
+    /** Сброс всех аренд claim при старте сервера — для внешнего адаптера TFC. */
+    if (res === 'claims' && id === 'reset' && method === 'POST') {
+      if (!isWorkerKey(who))
+        throw new HttpError(403, 'Сброс claim при старте требует ключ администратора или исполнителя (admin/worker)');
+      const now = Date.now();
+      const rows = db
+        .prepare(`select id, rev, claim_id, claim_holder from tasks where status in ('doing', 'claimed')`)
+        .all();
+      let count = 0;
+      tx(() => {
+        for (const row of rows) {
+          try {
+            db.prepare(
+              `update tasks set status = 'todo', claim_id = null, claim_ttl = null, claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1 where id = ? and rev = ?`,
+            ).run(now, row.id, row.rev);
+            q.addNote.run(row.id, who.name, 'system', `claim сброшен при перезапуске сервера`, now);
+            count++;
+          } catch {
+            // конфликт ревизии — пропускаем
+          }
+        }
+      });
+      return [200, { count }];
     }
 
     if (res === 'meta' && method === 'GET') return [200, { kinds: KINDS, areas: AREAS, statuses: STATUSES }];

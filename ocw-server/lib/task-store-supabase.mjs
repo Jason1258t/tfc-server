@@ -149,13 +149,7 @@ export function openTaskStoreSupabase(config = {}) {
 
   // -------- транзакция (атомарность через RPC) --------
 
-  const tx = (fn) => {
-    // Supabase REST не даёт сквозную транзакцию на уровне JS.
-    // Атомарность claim/update/finish обеспечивается Postgres RPC функциями
-    // (migrations/001_init.sql): где нужно — вызываем их напрямую.
-    // fn() должен вернуть результат; ошибка внутри fn — откат логики на стороне JS.
-    return fn();
-  };
+  const tx = async (fn) => fn();
 
   // -------- запись --------
 
@@ -379,6 +373,13 @@ export function openTaskStoreSupabase(config = {}) {
 
   // -------- статистика / бэкап / закрытие --------
 
+  /** prepareDependencies (doc:135) — Supabase хранилище не реализует подготовку цепочки зависимостей;
+   * операция поддерживается внешним адаптером pack-server (TFC). Отсутствие поддержки — явный отказ.
+   */
+  async function prepareDependencies() {
+    throw new HttpError(501, 'prepareDependencies не поддерживается адаптером builtin/supabase', 'UNSUPPORTED');
+  }
+
   async function stats() {
     // Считать через content-range ответа на запрос count=exact.
     const res = await fetch(`${rest}/ts_tasks?select=id`, {
@@ -427,6 +428,7 @@ export function openTaskStoreSupabase(config = {}) {
     expireStaleClaims,
     resetClaimsOnStart,
     clearClaimFields,
+    prepareDependencies,
     stats,
     backup,
     close,

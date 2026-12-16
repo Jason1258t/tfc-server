@@ -38,6 +38,94 @@ const CLAIM_TTL_DEFAULT_MS = 600000;
 /** Окно идемпотентности: 24 часа. */
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** Обязательные能力 контракта task-service/v1 (§1.10). */
+const MUST_CAPABILITIES = [
+  'create',
+  'read',
+  'list',
+  'update',
+  'revision',
+  'checklist',
+  'journal',
+  'queueDependencies',
+  'addressing',
+  'claim',
+  'heartbeat',
+  'finish',
+  'release',
+];
+
+/** Опциональные capability адаптера (may → UNSUPPORTED, если нет). */
+const MAY_CAPABILITIES = ['sseUpdates', 'extendedFilters', 'export', 'assignGroup'];
+
+/**
+ * Отчёт возможностей адаптера TaskService v1 (§1.10, §6).
+ * must — обязательные, реализуются всеми адаптерами; may — опциональные, могут быть 'unsupported'.
+ * @param {string} adapter — builtin | tfc | compatible
+ * @param {object} taskStore — результат openTaskStore(...)
+ */
+function getCapabilities(adapter, taskStore) {
+  const may = {};
+  for (const cap of MAY_CAPABILITIES) {
+    // builtin/tfc не реализуют опциональные возможности task-service/v1 на этом этапе
+    may[cap] = 'unsupported';
+  }
+  const hasMust = (name) => {
+    switch (name) {
+      case 'create':
+        return typeof taskStore.insertTask === 'function';
+      case 'read':
+        return typeof taskStore.getTask === 'function';
+      case 'list':
+        return typeof taskStore.listTasks === 'function';
+      case 'update':
+        return typeof taskStore.updateTask === 'function';
+      case 'revision':
+        return typeof taskStore.getTask === 'function'; // revision через getTask
+      case 'checklist':
+        return true; // через updateTask
+      case 'journal':
+        return typeof taskStore.listNotes === 'function' && typeof taskStore.insertNote === 'function';
+      case 'queueDependencies':
+        return true; // через update state=queued + taskStore
+      case 'addressing':
+        return true; // project/executor поля
+      case 'claim':
+        return typeof taskStore.claim === 'function';
+      case 'heartbeat':
+        return true; // через updateTask
+      case 'finish':
+        return typeof taskStore.clearClaimFields === 'function';
+      case 'release':
+        return typeof taskStore.clearClaimFields === 'function';
+      default:
+        return false;
+    }
+  };
+  const must = {};
+  let missingMust = [];
+  for (const name of MUST_CAPABILITIES) {
+    const supported = hasMust(name);
+    must[name] = supported;
+    if (!supported) missingMust.push(name);
+  }
+  return { must, may, missingMust };
+}
+
+/** Проверить major-версию контракта по заголовку клиента. Бросает UNSUPPORTED_VERSION при несовпадении major. */
+function checkTaskServiceVersion(headers) {
+  const header = headers['task-service-version'] ?? headers['Task-Service-Version'] ?? '';
+  const m = /^v(\d+)/.exec(String(header));
+  const clientMajor = m ? Number(m[1]) : null;
+  if (clientMajor !== null && clientMajor !== 1) {
+    throw new HttpError(
+      400,
+      'UNSUPPORTED_VERSION: версия контракта task-service не совпадает по major (ожидается v1)',
+      'UNSUPPORTED_VERSION',
+    );
+  }
+}
+
 /** Текущее время (мс). */
 function now() {
   return Date.now();
@@ -81,28 +169,38 @@ function taskView(task) {
  * Создать TaskService v1 API.
  * @param {object} taskStore — результат openTaskStore(...)
  * @param {object} _config — загруженный конфиг OCW сервера (зарезервировано)
- * @returns {{ handle(method, parts, params, body, who): Promise<[number, object]> | null }}
+ * @returns {{ handle(method, parts, params, body, who, headers?): Promise<[number, object]> | null, capabilities(): object }}
  */
 export function createTaskApi({ taskStore, _config }) {
   if (!taskStore) throw new Error('createTaskApi: taskStore обязателен');
 
+  const adapter = _config && _config.tasksAdapter ? _config.tasksAdapter : 'builtin';
+  const caps = getCapabilities(adapter, taskStore);
+  if (caps.missingMust.length) {
+    throw new HttpError(
+      422,
+      `UNSUPPORTED_ADAPTER: адаптер "${adapter}" не реализует обязательные capability: ${caps.missingMust.join(', ')}`,
+      'UNSUPPORTED_ADAPTER',
+    );
+  }
+
   // -------- хелперы с замыканием на taskStore --------
 
   /** Сбросить истёкшие аренды claim перед операцией (lazy expiration). */
-  function expireStaleClaims() {
+  async function expireStaleClaims() {
     try {
-      taskStore.expireStaleClaims();
+      await taskStore.expireStaleClaims();
     } catch {
       // хранилище недоступно — ошибку пробросит следующий вызов к taskStore
     }
   }
 
   /** Получить задачу с проверкой на 404 и сбросом истёкших аренд. */
-  function getTaskFresh(id) {
-    expireStaleClaims();
+  async function getTaskFresh(id) {
+    await expireStaleClaims();
     let task;
     try {
-      task = taskStore.getTask(id);
+      task = await taskStore.getTask(id);
     } catch {
       throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
     }
@@ -123,10 +221,10 @@ export function createTaskApi({ taskStore, _config }) {
   }
 
   /** Проверить delivery-readiness: все dependsOn в done/finished. */
-  function checkDeliveryReadiness(task) {
+  async function checkDeliveryReadiness(task) {
     const notDone = [];
     for (const depId of task.dependsOn) {
-      const dep = taskStore.getTask(depId);
+      const dep = await taskStore.getTask(depId);
       if (!dep || !DONE_STATES.has(dep.state)) notDone.push(depId);
     }
     if (notDone.length)
@@ -138,11 +236,11 @@ export function createTaskApi({ taskStore, _config }) {
   }
 
   /** Проверить идемпотентность ключа. Возвращает сохранённый результат или null. */
-  function idempotencyCheck(idempotencyKey, operation, taskId, bodyParams) {
+  async function idempotencyCheck(idempotencyKey, operation, taskId, bodyParams) {
     if (!idempotencyKey) return null;
     let existing;
     try {
-      existing = taskStore.idempotencyGet(idempotencyKey);
+      existing = await taskStore.idempotencyGet(idempotencyKey);
     } catch {
       throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
     }
@@ -158,10 +256,10 @@ export function createTaskApi({ taskStore, _config }) {
   }
 
   /** Сохранить результат идемпотентности. */
-  function idempotencySave(idempotencyKey, operation, taskId, result, requestParams, nowMs) {
+  async function idempotencySave(idempotencyKey, operation, taskId, result, requestParams, nowMs) {
     if (!idempotencyKey) return;
     try {
-      taskStore.idempotencyPut(idempotencyKey, {
+      await taskStore.idempotencyPut(idempotencyKey, {
         operation,
         task_id: taskId,
         result: { ...result, requestParams },
@@ -181,10 +279,21 @@ export function createTaskApi({ taskStore, _config }) {
      * @param {object} params — query-параметры
      * @param {object|null} body — тело запроса (для POST/PATCH)
      * @param {{ id, name, role }|null} who — результат auth.check (имя ключа = author/by)
+     * @param {object} [headers] — заголовки HTTP (Task-Service-Version и т.п.)
      * @returns {Promise<[number, object]>|null} [status, body] или null, если маршрут не task API
      */
-    async handle(method, parts, params, body, who) {
+    async handle(method, parts, params, body, who, headers = {}) {
       if (parts[0] !== 'tasks') return null;
+      if (parts.length > 1 && parts[1]) parts[1] = decodeURIComponent(parts[1]);
+
+      // Проверка major-версии контракта перед вызовами (§1.5, §1.11).
+      checkTaskServiceVersion(headers);
+
+      // ----------------------- GET /tasks/capabilities — отчёт возможностей адаптера -----------------------
+      if (method === 'GET' && parts.length === 2 && parts[1] === 'capabilities') {
+        requireRead(who);
+        return [200, { apiVersion: API_VERSION, adapter, capabilities: caps }];
+      }
 
       // ----------------------- GET /tasks — список -----------------------
       if (method === 'GET' && parts.length === 1) {
@@ -202,7 +311,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         let tasks;
         try {
-          tasks = taskStore.listTasks({
+          tasks = await taskStore.listTasks({
             state,
             project,
             executor,
@@ -242,15 +351,15 @@ export function createTaskApi({ taskStore, _config }) {
         if (idempotencyKey) {
           let existing;
           try {
-            existing = taskStore.idempotencyGet(idempotencyKey);
+            existing = await taskStore.idempotencyGet(idempotencyKey);
           } catch {
             throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
           }
           if (existing) {
             const sameParams =
               existing.task_id &&
-              (function () {
-                const t = taskStore.getTask(existing.task_id);
+              (async function () {
+                const t = await taskStore.getTask(existing.task_id);
                 return !!t && t.title === title && t.author === w.name;
               })();
             if (!sameParams)
@@ -259,7 +368,7 @@ export function createTaskApi({ taskStore, _config }) {
                 'IDEMPOTENCY_REPLAY: тот же ключ с другими параметрами задачи',
                 'IDEMPOTENCY_REPLAY',
               );
-            const task = taskStore.getTask(existing.task_id);
+            const task = await taskStore.getTask(existing.task_id);
             return [200, taskView(task)];
           }
         }
@@ -267,8 +376,8 @@ export function createTaskApi({ taskStore, _config }) {
         const id = genId();
         let created;
         try {
-          created = taskStore.tx(() => {
-            const t = taskStore.insertTask({
+          created = await taskStore.tx(async () => {
+            const t = await taskStore.insertTask({
               id,
               title,
               body: String(body.body ?? ''),
@@ -286,7 +395,7 @@ export function createTaskApi({ taskStore, _config }) {
               docs: Array.isArray(body.docs) ? body.docs : [],
               artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
             });
-            taskStore.insertNote(id, {
+            await taskStore.insertNote(t.id, {
               kind: 'system',
               author: w.name,
               text: `создана задача «${title}» (idempotencyKey=${idempotencyKey ?? '-'})`,
@@ -300,10 +409,10 @@ export function createTaskApi({ taskStore, _config }) {
 
         if (idempotencyKey) {
           try {
-            taskStore.idempotencyPut(idempotencyKey, {
+            await taskStore.idempotencyPut(idempotencyKey, {
               operation: 'create',
-              task_id: id,
-              result: { id, rev: created.rev },
+              task_id: created.id,
+              result: { id: created.id, rev: created.rev },
               createdAt: nowMs,
               expiresAt: nowMs + 24 * 60 * 60 * 1000,
             });
@@ -325,13 +434,13 @@ export function createTaskApi({ taskStore, _config }) {
         requireRead(who);
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
         if (!task) throw new HttpError(404, 'Задача не найдена', 'NOT_FOUND');
 
-        const notes = taskStore.listNotes(id);
+        const notes = await taskStore.listNotes(id);
         return [
           200,
           {
@@ -348,7 +457,7 @@ export function createTaskApi({ taskStore, _config }) {
         requireRead(who);
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -385,7 +494,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         let current;
         try {
-          current = taskStore.getTask(id);
+          current = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -397,7 +506,7 @@ export function createTaskApi({ taskStore, _config }) {
           if (deps.length) {
             const notDone = [];
             for (const depId of deps) {
-              const dep = taskStore.getTask(depId);
+              const dep = await taskStore.getTask(depId);
               if (!dep || !DONE_STATES.has(dep.state)) notDone.push(depId);
             }
             if (notDone.length)
@@ -412,10 +521,10 @@ export function createTaskApi({ taskStore, _config }) {
 
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.updateTask(id, changes, expectedRev, now());
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.updateTask(id, changes, expectedRev, now());
             if (changes.state !== undefined && changes.state !== current.state) {
-              taskStore.insertNote(id, {
+              await taskStore.insertNote(id, {
                 kind: 'status',
                 author: w.name,
                 text: `состояние задачи: ${current.state} → ${changes.state}`,
@@ -436,7 +545,7 @@ export function createTaskApi({ taskStore, _config }) {
         requireRead(who);
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -450,7 +559,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -507,9 +616,9 @@ export function createTaskApi({ taskStore, _config }) {
 
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.updateTask(id, { checklist }, task.rev, now());
-            taskStore.insertNote(id, { kind: 'system', author: w.name, text: text.join('; ') });
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.updateTask(id, { checklist }, task.rev, now());
+            await taskStore.insertNote(id, { kind: 'system', author: w.name, text: text.join('; ') });
             return u;
           });
         } catch (e) {
@@ -525,7 +634,7 @@ export function createTaskApi({ taskStore, _config }) {
         requireRead(who);
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -533,7 +642,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         const limit = params.limit !== undefined ? Number(params.limit) : JOURNAL_LIMIT_DEFAULT;
         const offset = params.offset !== undefined ? Number(params.offset) : 0;
-        const notes = taskStore.listNotes(id).slice().reverse();
+        const notes = await taskStore.listNotes(id).slice().reverse();
         const page = notes.slice(offset, offset + limit);
         return [
           200,
@@ -558,7 +667,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -566,8 +675,8 @@ export function createTaskApi({ taskStore, _config }) {
 
         let note;
         try {
-          note = taskStore.tx(() => {
-            const n = taskStore.insertNote(id, {
+          note = await taskStore.tx(async () => {
+            const n = await taskStore.insertNote(id, {
               kind: kind ?? 'note',
               author: author ?? w.name,
               text,
@@ -587,7 +696,7 @@ export function createTaskApi({ taskStore, _config }) {
         requireRead(who);
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -603,7 +712,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -612,9 +721,9 @@ export function createTaskApi({ taskStore, _config }) {
         const docs = [...task.docs, { title, type: type ?? 'plan', url, author: w.name, createdAt: now() }];
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.updateTask(id, { docs }, task.rev, now());
-            taskStore.insertNote(id, {
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.updateTask(id, { docs }, task.rev, now());
+            await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
               text: `документ добавлен: ${title} (${url})`,
@@ -633,7 +742,7 @@ export function createTaskApi({ taskStore, _config }) {
         requireRead(who);
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -649,7 +758,7 @@ export function createTaskApi({ taskStore, _config }) {
 
         let task;
         try {
-          task = taskStore.getTask(id);
+          task = await taskStore.getTask(id);
         } catch {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
@@ -669,9 +778,9 @@ export function createTaskApi({ taskStore, _config }) {
         ];
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.updateTask(id, { artifacts }, task.rev, now());
-            taskStore.insertNote(id, {
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.updateTask(id, { artifacts }, task.rev, now());
+            await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
               text: `артефакт добавлен: ${name} (${file_id})`,
@@ -692,10 +801,10 @@ export function createTaskApi({ taskStore, _config }) {
 
         const { claimId, claimTtl, idempotencyKey, executor } = body;
         const nowMs = now();
-        const task = getTaskFresh(id);
+        const task = await getTaskFresh(id);
 
         // Идемпотентность — проверяем до валидации состояния, чтобы повторить кэшированный результат.
-        const cached = idempotencyCheck(idempotencyKey, 'claim', id, { claimId, claimTtl, executor });
+        const cached = await idempotencyCheck(idempotencyKey, 'claim', id, { claimId, claimTtl, executor });
         if (cached) return [200, taskView(cached)];
 
         if (!CLAIM_FROM_STATES.has(task.state)) {
@@ -727,8 +836,8 @@ export function createTaskApi({ taskStore, _config }) {
 
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.claim(
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.claim(
               id,
               {
                 claimId: newClaimId,
@@ -741,7 +850,7 @@ export function createTaskApi({ taskStore, _config }) {
               },
               nowMs,
             );
-            taskStore.insertNote(id, {
+            await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
               text: `claim задачи: ${w.name} взял в работу (claimId=${newClaimId}, ttl=${ttlMs}мс)`,
@@ -753,7 +862,7 @@ export function createTaskApi({ taskStore, _config }) {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
 
-        idempotencySave(
+        await idempotencySave(
           idempotencyKey,
           'claim',
           id,
@@ -772,10 +881,10 @@ export function createTaskApi({ taskStore, _config }) {
         const { claimId, claimTtl, idempotencyKey } = body;
         if (!claimId) throw new HttpError(400, 'Нужен claimId');
         const nowMs = now();
-        const task = getTaskFresh(id);
+        const task = await getTaskFresh(id);
 
         // Идемпотентность — проверяем до валидации состояния.
-        const cached = idempotencyCheck(idempotencyKey, 'heartbeat', id, { claimId, claimTtl });
+        const cached = await idempotencyCheck(idempotencyKey, 'heartbeat', id, { claimId, claimTtl });
         if (cached) return [200, taskView(cached)];
 
         if (!HEARTBEAT_FROM_STATES.has(task.state))
@@ -795,8 +904,8 @@ export function createTaskApi({ taskStore, _config }) {
 
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.updateTask(
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.updateTask(
               id,
               {
                 state: 'in-progress',
@@ -808,7 +917,7 @@ export function createTaskApi({ taskStore, _config }) {
               task.rev,
               nowMs,
             );
-            taskStore.insertNote(id, {
+            await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
               text: `heartbeat задачи: аренда продлена (claimId=${claimId}, ttl=${ttlMs}мс)`,
@@ -820,7 +929,7 @@ export function createTaskApi({ taskStore, _config }) {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
 
-        idempotencySave(idempotencyKey, 'heartbeat', id, updated, { claimId, claimTtl: ttlMs }, nowMs);
+        await idempotencySave(idempotencyKey, 'heartbeat', id, updated, { claimId, claimTtl: ttlMs }, nowMs);
         return [200, taskView(updated)];
       }
 
@@ -831,10 +940,10 @@ export function createTaskApi({ taskStore, _config }) {
 
         const { claimId, result, idempotencyKey } = body;
         const nowMs = now();
-        const task = getTaskFresh(id);
+        const task = await getTaskFresh(id);
 
         // Идемпотентность — проверяем до валидации состояния.
-        const cached = idempotencyCheck(idempotencyKey, 'finish', id, { claimId, result });
+        const cached = await idempotencyCheck(idempotencyKey, 'finish', id, { claimId, result });
         if (cached) return [200, taskView(cached)];
 
         if (!FINISH_FROM_STATES.has(task.state)) {
@@ -861,18 +970,18 @@ export function createTaskApi({ taskStore, _config }) {
           );
 
         // Delivery-readiness: все dependsOn в done/finished.
-        checkDeliveryReadiness(task);
+        await checkDeliveryReadiness(task);
 
         // Идемпотентность (проверена выше перед валидацией состояния)
 
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.clearClaimFields(id, 'finished', nowMs, task.rev, {
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.clearClaimFields(id, 'finished', nowMs, task.rev, {
               doneAt: nowMs,
               result,
             });
-            taskStore.insertNote(id, {
+            await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
               text: `finish задачи: завершена (результат: ${result ?? '-'})`,
@@ -886,14 +995,14 @@ export function createTaskApi({ taskStore, _config }) {
 
         // Сохраняем результат finish в системной заметке (§3.5).
         try {
-          taskStore.insertNote(id, {
+          await taskStore.insertNote(id, {
             kind: 'system',
             author: w.name,
             text: `результат finish: ${typeof result === 'string' ? result : JSON.stringify(result ?? null)}`,
           });
         } catch {}
 
-        idempotencySave(idempotencyKey, 'finish', id, updated, { claimId, result }, nowMs);
+        await idempotencySave(idempotencyKey, 'finish', id, updated, { claimId, result }, nowMs);
         return [200, taskView(updated)];
       }
 
@@ -905,10 +1014,10 @@ export function createTaskApi({ taskStore, _config }) {
         const { claimId, idempotencyKey } = body;
         if (!claimId) throw new HttpError(400, 'Нужен claimId');
         const nowMs = now();
-        const task = getTaskFresh(id);
+        const task = await getTaskFresh(id);
 
         // Идемпотентность — проверяем до валидации состояния.
-        const cached = idempotencyCheck(idempotencyKey, 'release', id, { claimId });
+        const cached = await idempotencyCheck(idempotencyKey, 'release', id, { claimId });
         if (cached) return [200, taskView(cached)];
 
         if (!RELEASE_FROM_STATES.has(task.state))
@@ -924,9 +1033,9 @@ export function createTaskApi({ taskStore, _config }) {
 
         let updated;
         try {
-          updated = taskStore.tx(() => {
-            const u = taskStore.clearClaimFields(id, 'open', nowMs, task.rev);
-            taskStore.insertNote(id, {
+          updated = await taskStore.tx(async () => {
+            const u = await taskStore.clearClaimFields(id, 'open', nowMs, task.rev);
+            await taskStore.insertNote(id, {
               kind: 'system',
               author: w.name,
               text: `release задачи: освобождена из claim (claimId=${claimId})`,
@@ -938,11 +1047,40 @@ export function createTaskApi({ taskStore, _config }) {
           throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
         }
 
-        idempotencySave(idempotencyKey, 'release', id, updated, { claimId }, nowMs);
+        await idempotencySave(idempotencyKey, 'release', id, updated, { claimId }, nowMs);
         return [200, taskView(updated)];
       }
 
+      // ----------------------- POST /tasks/:id/prepare — prepareDependencies (doc:135) -----------------------
+      if (method === 'POST' && parts.length === 3 && sub === 'prepare') {
+        requireWrite(who);
+        if (!body || typeof body !== 'object') throw new HttpError(400, 'Тело запроса — не JSON');
+        const { executor, projects, expectedRev, idempotencyKey } = body;
+        const id = parts[1];
+        let current;
+        try {
+          current = await taskStore.getTask(id);
+        } catch {
+          throw new HttpError(503, 'Хранилище задач недоступен', 'SOURCE_UNAVAILABLE');
+        }
+        if (!current) throw new HttpError(404, 'Задача не найдена', 'NOT_FOUND');
+        if (expectedRev !== undefined && Number(current.rev) !== Number(expectedRev))
+          throw new HttpError(
+            409,
+            'REVISION_CONFLICT: задача изменилась, прочтите актуальную ревизию',
+            'REVISION_CONFLICT',
+          );
+        if (typeof taskStore.prepareDependencies !== 'function')
+          throw new HttpError(501, 'prepareDependencies не поддерживается этим адаптером', 'UNSUPPORTED');
+        const result = await taskStore.prepareDependencies(id, { executor, projects, idempotencyKey });
+        return [200, { ...taskView(current), prepareResult: result, apiVersion: API_VERSION }];
+      }
+
       return null;
+    },
+    /** Отчёт возможностей адаптера (§1.10). */
+    capabilities() {
+      return { apiVersion: API_VERSION, adapter, capabilities: caps };
     },
   };
 }
