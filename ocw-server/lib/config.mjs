@@ -68,11 +68,7 @@ export function validateInstances(value) {
     if (typeof name !== 'string' || !name)
       throw new HttpError(400, `Инстанс ${id}: нужно непустое имя`, INVALID_INSTANCES);
     if (!INSTANCE_ROLES.has(role))
-      throw new HttpError(
-        400,
-        `Инстанс ${id}: роль должна быть ${[...INSTANCE_ROLES].join(' | ')}`,
-        INVALID_INSTANCES,
-      );
+      throw new HttpError(400, `Инстанс ${id}: роль должна быть ${[...INSTANCE_ROLES].join(' | ')}`, INVALID_INSTANCES);
     if (typeof provider !== 'string' || !provider)
       throw new HttpError(400, `Инстанс ${id}: нужен непустой провайдер`, INVALID_INSTANCES);
     if (modelPolicy !== null && (!Array.isArray(modelPolicy) || !modelPolicy.every((m) => typeof m === 'string' && m)))

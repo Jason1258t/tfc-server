@@ -836,11 +836,7 @@ export function createTaskApi({ taskStore, _config }) {
         // сервер лишь обеспечивает адресацию.
         const claimer = instanceId ?? w.name;
         if (task.executor && task.executor !== claimer)
-          throw new HttpError(
-            403,
-            'INSUFFICIENT_RIGHTS: задача адресована другому инстансу',
-            'INSUFFICIENT_RIGHTS',
-          );
+          throw new HttpError(403, 'INSUFFICIENT_RIGHTS: задача адресована другому инстансу', 'INSUFFICIENT_RIGHTS');
 
         // workerMayTake — допуск воркера к задаче (§3.4). Явно false блокирует claim; отсутствующее поле = true.
         if (task.workerMayTake === false) throw new HttpError(409, `Воркеру запрещено брать #${task.id}`);

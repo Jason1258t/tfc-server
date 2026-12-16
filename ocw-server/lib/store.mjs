@@ -109,8 +109,7 @@ export function openStore(dataDir, { packDataDir } = {}) {
           const { id, name, role, provider, status, current, queueLen } = inst;
           if (typeof id !== 'string' || !id) throw new HttpError(400, 'Инстанс instances[] нуждается в id');
           if (typeof name !== 'string' || !name) throw new HttpError(400, `Инстанс ${id}: нужно имя`);
-          if (role !== 'primary' && role !== 'test')
-            throw new HttpError(400, `Инстанс ${id}: роль primary или test`);
+          if (role !== 'primary' && role !== 'test') throw new HttpError(400, `Инстанс ${id}: роль primary или test`);
           if (typeof provider !== 'string' || !provider) throw new HttpError(400, `Инстанс ${id}: нужен провайдер`);
           if (status !== 'idle' && status !== 'busy' && status !== 'paused' && status !== 'offline')
             throw new HttpError(400, `Инстанс ${id}: недопустимый статус`);
