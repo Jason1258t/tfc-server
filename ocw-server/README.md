@@ -204,12 +204,15 @@ TaskService v1 разворачивается в одном из трёх про
 
 Переменные окружения профиля задач (все из `.env.example`):
 
-| Переменная                  | Значение по умолчанию    | Назначение                        |
-| --------------------------- | ------------------------ | --------------------------------- |
-| `OCW_TASKS_DB_FILE`         | `<DATA_DIR>/dev.db`      | файл хранилища задач (builtin)    |
-| `OCW_TASKS_BUSY_TIMEOUT_MS` | `5000`                   | busy retry при SQLITE_BUSY, мс    |
-| `OCW_TASKS_RETENTION_DAYS`  | `14`                     | хранение записей задач, дни       |
-| `OCW_TASKS_BACKUP_DIR`      | `<DATA_DIR>/task-backup` | директория резервных копий dev.db |
+| Переменная                            | Значение по умолчанию    | Назначение                                                        |
+| ------------------------------------- | ------------------------ | ----------------------------------------------------------------- |
+| `OCW_TASKS_STORAGE`                   | `sqlite`                 | `sqlite` \| `supabase` — выбирается при развёртывании             |
+| `OCW_TASKS_DB_FILE`                   | `<DATA_DIR>/dev.db`      | файл хранилища задач (builtin/sqlite)                             |
+| `OCW_TASKS_BUSY_TIMEOUT_MS`           | `5000`                   | busy retry при SQLITE_BUSY, мс                                    |
+| `OCW_TASKS_RETENTION_DAYS`            | `14`                     | хранение записей задач, дни                                       |
+| `OCW_TASKS_BACKUP_DIR`                | `<DATA_DIR>/task-backup` | директория резервных копий dev.db                                 |
+| `OCW_TASKS_SUPABASE_URL`              | —                        | URL Supabase project (только для storage=supabase)                |
+| `OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY` | —                        | service-role ключ Supabase, только на сервере (не в логи/браузер) |
 
 ### Без обязательной миграции текущего TFC deployment
 

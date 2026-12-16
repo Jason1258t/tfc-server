@@ -25,6 +25,7 @@
 
 import { openAuth } from './lib/auth.mjs';
 import { openTaskStore } from './lib/task-store.mjs';
+import { openTaskStoreSupabase } from './lib/task-store-supabase.mjs';
 import { HttpError } from './lib/util.mjs';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -32,6 +33,7 @@ import path from 'node:path';
 
 const dataDir = process.env.OCW_DATA_DIR ?? process.env.DATA_DIR ?? './data';
 const dbPath = path.join(dataDir, 'dev.db');
+const tasksStorage = process.env.OCW_TASKS_STORAGE ?? 'sqlite';
 const [cmd, sub, ...rest] = process.argv.slice(2);
 
 const KINDS = new Set(['feature', 'fix', 'refactor', 'docs', 'infra', 'idea']);
@@ -146,7 +148,20 @@ async function main() {
   // ---------------------------------------------------------------- task
   if (cmd === 'task') {
     const { flags, positionals } = parseFlags(rest);
-    const store = openTaskStore(dataDir);
+    let store;
+    if (tasksStorage === 'supabase') {
+      if (!process.env.OCW_TASKS_SUPABASE_URL || !process.env.OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY) {
+        throw new Error(
+          'OCW_TASKS_STORAGE=supabase требует OCW_TASKS_SUPABASE_URL и OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY',
+        );
+      }
+      store = openTaskStoreSupabase({
+        supabaseUrl: process.env.OCW_TASKS_SUPABASE_URL,
+        serviceRoleKey: process.env.OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY,
+      });
+    } else {
+      store = openTaskStore(dataDir);
+    }
     try {
       if (sub === 'create') {
         const who = requireWrite(await whoByKey(flags));

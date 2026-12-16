@@ -14,6 +14,8 @@ export function loadConfig(env = process.env) {
   const maxTotalBytes = Number(env.OCW_MAX_TOTAL_BYTES ?? 2 * 1024 ** 3);
   const minFreeBytes = Number(env.OCW_MIN_FREE_BYTES ?? 1024 ** 3);
 
+  /** TaskService v1 storage: sqlite | supabase. Выбирается при развёртывании. */
+  const tasksStorage = env.OCW_TASKS_STORAGE ?? 'sqlite';
   /** TaskService v1 builtin/sqlite — файл хранилища задач (по умолчанию <dataDir>/dev.db). */
   const tasksDbFile = env.OCW_TASKS_DB_FILE ?? path.join(dataDir, 'dev.db');
   /** Busy timeout для busy retry при SQLITE_BUSY (мс). */
@@ -22,6 +24,11 @@ export function loadConfig(env = process.env) {
   const tasksRetentionDays = Number(env.OCW_TASKS_RETENTION_DAYS ?? 14);
   /** Директория резервных копий файла задач. */
   const tasksBackupDir = env.OCW_TASKS_BACKUP_DIR ?? path.join(dataDir, 'task-backup');
+
+  /** TaskService v1 builtin/supabase — URL Supabase project. */
+  const tasksSupabaseUrl = env.OCW_TASKS_SUPABASE_URL ?? '';
+  /** service-role ключ Supabase — только на сервере, не в браузер/раннер/логи. */
+  const tasksSupabaseServiceRoleKey = env.OCW_TASKS_SUPABASE_SERVICE_ROLE_KEY ?? '';
 
   // Важно: файл dev.db (SQLite) должен лежать на локальном диске (постоянный volume),
   // не на общей сетевой FS. node:sqlite не поддерживает multiwriter (одновременную запись
@@ -65,10 +72,13 @@ export function loadConfig(env = process.env) {
     maxBlobSize,
     maxTotalBytes,
     minFreeBytes,
+    tasksStorage,
     tasksDbFile,
     tasksBusyTimeoutMs,
     tasksRetentionDays,
     tasksBackupDir,
+    tasksSupabaseUrl,
+    tasksSupabaseServiceRoleKey,
     origins,
     packBase,
     packToken,
