@@ -124,6 +124,8 @@ multiwriter (одновременную запись нескольких про
 | `GET /ratings/profile`            | ключ любой роль | последний снимок рейтинга по профилю (`?profile=`)                                                                 |
 | `GET /ratings/policy-version`     | ключ любой роль | текущая версия policy рейтинга (из Supabase или константа по умолчанию `ocw-rating/v1`)                            |
 | `GET /eligibility/:model?role=`   | ключ любой роль | профиль пригодности модели к роли (`?role=code                                                                     | lead | review`, по умолчанию `code`); без данных — `unverified`, не 404 |
+| `GET /route/assess`               | ключ любой роль | оценка задачи #763: кэш-ключ `project+taskId+revision+criteriaHash+policyVersion`, сложность, профиль, требуемые возможности |
+| `GET /route/availability`         | ключ любой роль | одна запись матрицы доступности model×gateway×executor×taskProfile с `state`, `ttl`, `reason` (#763) |
 
 Ответы — JSON, ошибка — `{ error, code }`. При недоступности Supabase — `503 { error, code: 'SOURCE_UNAVAILABLE' }`.
 

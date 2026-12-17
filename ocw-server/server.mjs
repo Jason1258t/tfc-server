@@ -45,6 +45,8 @@ import { openQualityStore } from './lib/quality-store.mjs';
 import { qualityProfile, checkEdgeCases, computeQlocal, qualityGate } from './lib/quality.mjs';
 import { DEFAULT_POLICY_VERSION } from './lib/ratings.mjs';
 import { eligibilityProfile } from './lib/eligibility.mjs';
+import { assessTask } from './lib/assessment.mjs';
+import { matrixEntry, capabilityCheck, availabilityCheck, AVAILABILITY_STATE } from './lib/availability.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
@@ -879,6 +881,107 @@ async function handle(req, res) {
         policyVersion,
       });
       return json(res, 200, { model, role, profile, eligible: profile.eligible });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // ---------------------------------------------------------------- маршрутизация (#763)
+  // Оценка задачи: кэш-ключ, сложность, профиль, требуемые возможности.
+  if (parts[0] === 'route' && parts[1] === 'assess' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    const policyVersion = q.get('policyVersion') || 'ocw-routing/v1';
+    const task = {
+      id: q.get('taskId') || undefined,
+      project: q.get('project') || undefined,
+      revision: q.get('revision') || undefined,
+      criteria: {
+        complexity: q.get('complexity') || undefined,
+        vision: q.get('vision') === 'true' ? true : q.get('vision') === 'false' ? false : undefined,
+        toolUse: q.get('toolUse') === 'true' ? true : q.get('toolUse') === 'false' ? false : undefined,
+        research: q.get('research') === 'true' ? true : q.get('research') === 'false' ? false : undefined,
+        contextSize: q.get('contextSize') ? Number(q.get('contextSize')) : undefined,
+      },
+      kind: q.get('kind') || undefined,
+    };
+    try {
+      const result = assessTask(task, { policyVersion });
+      return json(res, 200, result);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    }
+  }
+
+  // Одна запись матрицы доступности model×gateway×executor×taskProfile.
+  if (parts[0] === 'route' && parts[1] === 'availability' && parts.length === 2 && req.method === 'GET') {
+    await anyKey(req);
+    const url = new URL(req.url ?? '/', 'http://x');
+    const q = url.searchParams;
+    const policyVersion = q.get('policyVersion') || 'ocw-routing/v1';
+    const visionRequired = q.get('visionRequired') === 'true';
+    const supportsVision =
+      q.get('supportsVision') === 'true' ? true : q.get('supportsVision') === 'false' ? false : undefined;
+    const harnessRequired = q.get('harnessRequired') || undefined;
+    const supportsHarness = q.get('supportsHarness') || undefined;
+    const maxContextTokens = q.get('maxContextTokens') ? Number(q.get('maxContextTokens')) : undefined;
+    const contextTokens = q.get('contextTokens') ? Number(q.get('contextTokens')) : undefined;
+    const providerBlocked = q.get('providerBlocked') === 'true';
+    const gatewayDown = q.get('gatewayDown') === 'true';
+    const fresh = q.get('fresh') === 'true' ? true : q.get('fresh') === 'false' ? false : undefined;
+    const freshnessTTL = q.get('freshnessTTL') ? Number(q.get('freshnessTTL')) : undefined;
+    const measuredAt = q.get('measuredAt') ? Number(q.get('measuredAt')) : undefined;
+    const quotaRemaining = q.get('quotaRemaining') ? Number(q.get('quotaRemaining')) : undefined;
+    const quotaLimit = q.get('quotaLimit') ? Number(q.get('quotaLimit')) : undefined;
+    const quotaResetsAt = q.get('quotaResetsAt') ? Number(q.get('quotaResetsAt')) : undefined;
+    const concurrencyUsed = q.get('concurrencyUsed') ? Number(q.get('concurrencyUsed')) : undefined;
+    const concurrencyLimit = q.get('concurrencyLimit') ? Number(q.get('concurrencyLimit')) : undefined;
+    const disabledByAdmin = q.get('disabledByAdmin') === 'true';
+    try {
+      const entry = matrixEntry({
+        model: q.get('model') || undefined,
+        gateway: q.get('gateway') || undefined,
+        executor: q.get('executor') || undefined,
+        taskProfile: q.get('taskProfile') || 'code',
+        capabilityInput: {
+          model: q.get('model') || undefined,
+          gateway: q.get('gateway') || undefined,
+          executor: q.get('executor') || undefined,
+          taskProfile: q.get('taskProfile') || 'code',
+          visionRequired,
+          supportsVision,
+          toolsRequired: q.get('toolsRequired') ? String(q.get('toolsRequired')).split(',') : [],
+          supportsTools: q.get('supportsTools') ? String(q.get('supportsTools')).split(',') : [],
+          harnessRequired,
+          supportsHarness,
+          maxContextTokens,
+          contextTokens,
+          providerBlocked,
+          gatewayDown,
+        },
+        availabilityInput: {
+          model: q.get('model') || undefined,
+          gateway: q.get('gateway') || undefined,
+          executor: q.get('executor') || undefined,
+          taskProfile: q.get('taskProfile') || 'code',
+          quotaRemaining,
+          quotaLimit,
+          quotaResetsAt,
+          concurrencyUsed,
+          concurrencyLimit,
+          fresh,
+          freshnessTTL,
+          measuredAt,
+          disabledByAdmin,
+        },
+        policyVersion,
+      });
+      return json(res, 200, entry);
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 500;
       if (status === 500) console.error(e);

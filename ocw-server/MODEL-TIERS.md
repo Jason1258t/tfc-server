@@ -142,3 +142,60 @@ RLS, без сырых событий других проектов). Поля: 
   по умолчанию `code`); без данных — `unverified`, не 404.
 
 Ответы — JSON, ошибка — `{ error, code }`. При недоступности аналитики — `503 { code: 'SOURCE_UNAVAILABLE' }`.
+
+## 10. Маршрутизация и доступность (#763)
+
+Маршрутизация моделей и исполнителей реализована в `server/ocw-server/lib/availability.mjs`,
+`server/ocw-server/lib/gates.mjs`, `server/ocw-server/lib/assessment.mjs`,
+`server/ocw-server/lib/profiles.mjs`, `server/ocw-server/lib/executor-select.mjs`,
+`server/ocw-server/lib/cooldown.mjs`, `server/ocw-server/lib/shadow.mjs` и
+`server/ocw-server/lib/router.mjs` (функция `routeTask`).
+
+Последовательность допуска (doc:118 / #763):
+**hard eligibility → качественный профиль роли → оценка utility → резервирование квоты → выполнение → outcome telemetry**.
+Статический tier — bootstrap/fallback, не единственный сигнал.
+
+### 10.1 Матрица доступности
+
+Матрица `model × gateway × executor × taskProfile` с состояниями:
+`available`, `degraded`, `cooldown`, `quota_exhausted`, `unsupported`, `unverified`, `disabled`,
+каждая с `ttl` и `reason`. **Capability** (может ли модель технически выполнить задачу: visión,
+инструменты, harness, контекст) и **availability** (доступна ли сейчас: квота, cooldown, сеть,
+креды, конкуренция) разделены. Эндпоинт: `GET /route/availability`.
+
+### 10.2 Hard gates
+
+Проверяются перед маршрутизацией: creds, network, context, tools, vision, harness, provider,
+freshness, общая квотная база, concurrency. Неизвестная квота/качество ≠ бесконечности/100 —
+без данных модель не допускается (`unverified`/`fail`). Эндпоинт: `GET /eligibility/:model?role=`.
+
+### 10.3 Оценка задачи
+
+Читает полную карточку (checklist, ревизия, проект, критерии). Кэш-ключ оценки:
+`project + taskId + revision + criteriaHash + policyVersion`. Пустой ключ невозможен — отсутствующие
+поля получают явные маркеры, исключая коллизии. Текст-ссылка (только URL в карточке) помечается
+`link-only` и не заменяется на фиктивную оценку. Эндпоинт: `GET /route/assess`.
+
+### 10.4 Профили角色 и utility
+
+Профили `interactive / code / review / research / lead` с quality floor (QlocalLower) и reliability
+floor (Rlower), затем utility U по doc:118. `explain` включает отклонённых кандидатов,
+evidence/coverage и fallback reason.
+
+### 10.5 Выбор исполнителя
+
+Учитывает профиль задачи, версию harness/конфига, ресурсы исполнителя (maxConcurrentTasks,
+загрузка) и измеренное время принятого результата — отдельно по сложности simple/medium/complex
+(разные сложности не сравниваются одним средним).
+
+### 10.6 Cooldown / circuit-breaker
+
+Цепи `closed / open / half_open` для пары model×executor, backoff+jitter, Retry-After.
+Резерв общей квоты атомарный (`quotaPoolReserve`). Fallback не зацикливается (maxDepth).
+Неизвестные модели — только ограниченное exploration на безопасных задачах.
+
+### 10.7 Внедрение: shadow / canary / rollback
+
+До включения — shadow mode (маршрут вычисляется, не применяется), затем replay сценариев
+(slow-fast-but-wrong, 429, shared quota, stale, no data), canary и rollback. Рейтинговый gate
+не обходится в любом режиме — main и приёмку рейтинги не обходят.
