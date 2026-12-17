@@ -1035,6 +1035,13 @@ export function openDev(
       return [200, { stats: snap?.stats ?? [] }];
     }
 
+    /** Статистика одной модели: GET /dev/stats/models/:key (#672). Ключ модели — id из снимка воркера. */
+    if (res === 'stats' && id === 'models' && sub && !sub.includes('/') && method === 'GET') {
+      const snap = workerSnapshot.get();
+      const stat = (snap?.stats ?? []).find((s) => s.model === sub);
+      return [200, { model: sub, stat: stat ?? null }];
+    }
+
     /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
     function reorderQueue() {
       rejectUnknown(b, ['ids', 'by']);
