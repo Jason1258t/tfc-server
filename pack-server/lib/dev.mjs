@@ -1029,6 +1029,12 @@ export function openDev(
       return [200, await workerSnapshot.putMaintenance(b, who)];
     }
 
+    /** Статистика моделей из снимка воркера: GET /dev/stats */
+    if (res === 'stats' && !id && !sub && method === 'GET') {
+      const snap = workerSnapshot.get();
+      return [200, { stats: snap?.stats ?? [] }];
+    }
+
     /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
     function reorderQueue() {
       rejectUnknown(b, ['ids', 'by']);
