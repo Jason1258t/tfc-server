@@ -46,7 +46,7 @@ import { qualityProfile, checkEdgeCases, computeQlocal, qualityGate } from './li
 import { DEFAULT_POLICY_VERSION } from './lib/ratings.mjs';
 import { eligibilityProfile } from './lib/eligibility.mjs';
 import { assessTask } from './lib/assessment.mjs';
-import { matrixEntry, capabilityCheck, availabilityCheck, AVAILABILITY_STATE } from './lib/availability.mjs';
+import { matrixEntry } from './lib/availability.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
