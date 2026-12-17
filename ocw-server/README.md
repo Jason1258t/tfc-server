@@ -116,16 +116,16 @@ multiwriter (одновременную запись нескольких про
 
 ### Рейтинги Q/R/S (#675)
 
-| Запрос                            | Кто             | Что делает                                                                                                         |
-| --------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `GET /ratings/summary`            | ключ любой роли | список снимков рейтингов Q/R/S (фильтры: project, model, endpoint, profile, policy_version, limit, offset, cursor) |
-| `GET /ratings/model/:model`       | ключ любой роли | последний снимок рейтинга по модели                                                                                |
-| `GET /ratings/endpoint/:endpoint` | ключ любой роль | последний снимок рейтинга по эндпоинту                                                                             |
-| `GET /ratings/profile`            | ключ любой роль | последний снимок рейтинга по профилю (`?profile=`)                                                                 |
-| `GET /ratings/policy-version`     | ключ любой роль | текущая версия policy рейтинга (из Supabase или константа по умолчанию `ocw-rating/v1`)                            |
-| `GET /eligibility/:model?role=`   | ключ любой роль | профиль пригодности модели к роли (`?role=code                                                                     | lead | review`, по умолчанию `code`); без данных — `unverified`, не 404 |
+| Запрос                            | Кто             | Что делает                                                                                                                   |
+| --------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `GET /ratings/summary`            | ключ любой роли | список снимков рейтингов Q/R/S (фильтры: project, model, endpoint, profile, policy_version, limit, offset, cursor)           |
+| `GET /ratings/model/:model`       | ключ любой роли | последний снимок рейтинга по модели                                                                                          |
+| `GET /ratings/endpoint/:endpoint` | ключ любой роль | последний снимок рейтинга по эндпоинту                                                                                       |
+| `GET /ratings/profile`            | ключ любой роль | последний снимок рейтинга по профилю (`?profile=`)                                                                           |
+| `GET /ratings/policy-version`     | ключ любой роль | текущая версия policy рейтинга (из Supabase или константа по умолчанию `ocw-rating/v1`)                                      |
+| `GET /eligibility/:model?role=`   | ключ любой роль | профиль пригодности модели к роли (`?role=code                                                                               | lead | review`, по умолчанию `code`); без данных — `unverified`, не 404 |
 | `GET /route/assess`               | ключ любой роль | оценка задачи #763: кэш-ключ `project+taskId+revision+criteriaHash+policyVersion`, сложность, профиль, требуемые возможности |
-| `GET /route/availability`         | ключ любой роль | одна запись матрицы доступности model×gateway×executor×taskProfile с `state`, `ttl`, `reason` (#763) |
+| `GET /route/availability`         | ключ любой роль | одна запись матрицы доступности model×gateway×executor×taskProfile с `state`, `ttl`, `reason` (#763)                         |
 
 Ответы — JSON, ошибка — `{ error, code }`. При недоступности Supabase — `503 { error, code: 'SOURCE_UNAVAILABLE' }`.
 
