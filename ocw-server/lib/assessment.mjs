@@ -190,7 +190,7 @@ function requiredProfile(complexity, criteria, kind) {
 }
 
 /** Требуемые возможности задачи. */
-function requiredCapabilities(criteria, task) {
+function requiredCapabilities(criteria, _task) {
   const requires = [];
   if (criteria.vision === true) requires.push('vision');
   if (criteria.toolUse === true) requires.push('tools');

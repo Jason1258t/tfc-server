@@ -47,7 +47,7 @@ export const TASK_COMPLEXITY = { simple: 'simple', medium: 'medium', complex: 'c
  */
 export function instanceSuitable(
   inst,
-  { model, taskProfile, complexity, harnessVersionRequired = null, configVersion = null } = {},
+  { model, _taskProfile, _complexity, harnessVersionRequired = null, configVersion = null } = {},
 ) {
   const reasons = [];
 

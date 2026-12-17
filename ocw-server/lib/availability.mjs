@@ -79,10 +79,10 @@ export const TASK_PROFILE = {
  * @returns {Object} { capable, reasons: string[] }
  */
 export function capabilityCheck({
-  model,
-  gateway,
-  executor,
-  taskProfile,
+  _model: model,
+  _gateway: gateway,
+  _executor,
+  _taskProfile,
   visionRequired = false,
   toolsRequired = [],
   harnessRequired = null,
@@ -135,10 +135,10 @@ export function capabilityCheck({
  * @returns {Object} { state, ttl, reason, details }
  */
 export function availabilityCheck({
-  model,
-  gateway,
-  executor,
-  taskProfile,
+  _model,
+  _gateway,
+  _executor,
+  _taskProfile,
   quotaRemaining = null,
   quotaLimit = null,
   quotaResetsAt = null,

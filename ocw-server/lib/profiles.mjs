@@ -58,7 +58,7 @@ export function roleQualityProfile({
   policyVersion = DEFAULT_ELIGIBILITY_POLICY_VERSION,
   caseResults = [],
   externalEvidence = [],
-  target = {},
+  _target = {},
 } = {}) {
   if (!ROLE_PROFILES.includes(role)) {
     return {
@@ -114,7 +114,7 @@ export function roleQualityProfile({
   }
 
   // Evidence / coverage для explain.
-  const evidenceCoverage = evidenceCoverageOf({ q, r, s, volume, caseResults, externalEvidence, target });
+  const evidenceCoverage = evidenceCoverageOf({ q, r, s, volume, caseResults, externalEvidence, _target });
 
   const explain = {
     rejected: eligible ? [] : [{ model, reason: reasons.join(' ') }],
@@ -141,7 +141,7 @@ export function roleQualityProfile({
 }
 
 /** Покрытие доказательств для explain. */
-function evidenceCoverageOf({ q, r, s, volume, caseResults, externalEvidence, target }) {
+function evidenceCoverageOf({ q, r, s, volume, caseResults, externalEvidence, _target }) {
   const sources = [];
   let n = 0;
   if (q && q.components && q.components.local) {

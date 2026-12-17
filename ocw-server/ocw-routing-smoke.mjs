@@ -466,8 +466,11 @@ function assert(condition, message) {
   const d4 = deployMode({ mode: DEPLOY_MODE.live });
   assert(d4.mode === DEPLOY_MODE.live && d4.share === 1, `live: share=1`);
 
-  // taskInCanary: детерминистично.
-  assert(taskInCanary('t1', 0.5) !== taskInCanary('t2', 0.5), `разные задачи → разное попадание в canary`);
+  // taskInCanary: детерминистично (одна и та же задача → тот же результат).
+  assert(taskInCanary('t1', 0.5) === taskInCanary('t1', 0.5), `детерминизм canary`);
+  // share=0 → никогда не попадает, share=1 → всегда попадает.
+  assert(taskInCanary('t1', 0) === false, `share=0 → никогда`);
+  assert(taskInCanary('t1', 1) === true, `share=1 → всегда`);
 
   // Gate не обходится.
   const gb1 = gateNotBypassed({ mode: 'live', modelEligible: true, gateVerdict: 'pass' });
