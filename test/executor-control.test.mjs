@@ -29,11 +29,14 @@ test('pack server routes scoped executor commands before compatibility proxy and
   await writeFile(path.join(temp, 'keys.json'), JSON.stringify(keys));
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const pub = publicKey.export({ type: 'spki', format: 'pem' });
+  const appCheckJwk = { ...publicKey.export({ format: 'jwk' }), kid: 'fixture' };
   await writeFile(
     path.join(temp, 'preload.mjs'),
     `globalThis.fetch = async (url) => {
       if (String(url) === 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com')
         return Response.json({fixture: ${JSON.stringify(pub)}});
+      if (String(url) === 'https://firebaseappcheck.googleapis.com/v1/jwks')
+        return Response.json({keys: [${JSON.stringify(appCheckJwk)}]});
       throw Error('unapproved network request in fixture');
     };`,
   );
@@ -48,6 +51,7 @@ test('pack server routes scoped executor commands before compatibility proxy and
     })}`;
     return `${input}.${sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
   }
+  const appCheck = jwt({ aud: ['projects/24680'], iss: 'https://firebaseappcheck.googleapis.com/24680' });
   const relayed = [];
   const worker = http.createServer((req, res) => {
     relayed.push([req.method, req.url, req.headers.authorization, req.headers['content-length']]);
@@ -86,7 +90,7 @@ test('pack server routes scoped executor commands before compatibility proxy and
         REPO_MANAGED: '0',
         AUTO_BUILD: 'off',
         FIREBASE_PROJECT_ID: 'local-fixture',
-        APP_CHECK_PROJECT_NUMBER: '',
+        APP_CHECK_PROJECT_NUMBER: '24680',
         WORKER_CONTROL_HOST: '127.0.0.1',
         WORKER_CONTROL_PORT: String(workerPort),
         WORKER_CONTROL_TOKEN: 'server-owned-fixture',
@@ -96,7 +100,10 @@ test('pack server routes scoped executor commands before compatibility proxy and
     },
   );
   t.after(() => server.kill());
-  function send(pathname, { token = 'fixture-admin', method = 'POST', body, authorization } = {}) {
+  function send(
+    pathname,
+    { token = 'fixture-admin', method = 'POST', body, authorization, attestation = appCheck } = {},
+  ) {
     return new Promise((resolve, reject) => {
       const req = http.request(
         {
@@ -106,6 +113,7 @@ test('pack server routes scoped executor commands before compatibility proxy and
           method,
           headers: {
             ...(token ? { Authorization: authorization ?? `Bearer ${token}` } : {}),
+            ...(attestation && token?.includes('.') ? { 'X-Firebase-AppCheck': attestation } : {}),
             ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}),
           },
         },
@@ -182,6 +190,22 @@ test('pack server routes scoped executor commands before compatibility proxy and
   assert.deepEqual(compatibility, []);
   assert.deepEqual(await send('/dev/worker/pause'), [200, { legacy: true }]);
   assert.deepEqual(compatibility, ['/dev/worker/pause']);
+
+  // The actual loopback pack server dispatches known fixture identities through its existing auth boundary.
+  const reader = jwt({});
+  const sitePlayer = jwt({ role: 'player', player: true });
+  const devAttachment = '/dev/tasks/7/files';
+  assert.deepEqual(await send('/files', { token: reader, method: 'GET' }), [200, []]);
+  assert.equal((await send('/files', { token: reader, method: 'GET', attestation: null }))[0], 401);
+  assert.equal((await send(devAttachment, { token: sitePlayer, attestation: null }))[0], 401);
+  assert.deepEqual(await send('/files', { token: 'fixture-worker', method: 'GET' }), [200, []]);
+  assert.equal((await send('/files', { token: reader }))[0], 403);
+  assert.deepEqual(await send('/files', { token: 'fixture-admin', method: 'GET' }), [200, []]);
+  assert.equal((await send(devAttachment, { token: reader }))[0], 403);
+  assert.deepEqual(compatibility, ['/dev/worker/pause']);
+  assert.deepEqual(await send(devAttachment, { token: sitePlayer }), [200, { legacy: true }]);
+  assert.deepEqual(await send('/dev/worker/session', { token: 'fixture-worker' }), [200, { legacy: true }]);
+  assert.deepEqual(compatibility, ['/dev/worker/pause', devAttachment, '/dev/worker/session']);
 });
 
 test('both snapshot stores retain bounded executor state and legacy behavior', async () => {

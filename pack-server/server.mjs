@@ -76,6 +76,7 @@ import { fileURLToPath } from 'node:url';
 import { openDev } from './lib/dev.mjs';
 import { isExecutorControlAdmin, isExecutorControlNamespace, parseExecutorControl } from './lib/dev-worker.mjs';
 import { verifyAppCheck, verifyIdTokenClaims } from './lib/firebase-auth.mjs';
+import { authorizeAttachmentRequest, isAttachmentWrite } from './lib/attachment-write-policy.mjs';
 import { openJobs, PUBLISH } from './lib/jobs.mjs';
 import { deploymentsOf } from './lib/datapacks.mjs';
 import { changeDatapacks, snapshotDatapacks } from './lib/datapack-deployment.mjs';
@@ -487,6 +488,9 @@ async function handle(req, res) {
       res.writeHead(204);
       return res.end();
     }
+    if (isAttachmentWrite(req.method, parts)) {
+      await authorizeAttachmentRequest(req.method, parts, () => authorizeDev(req));
+    }
     const forwarded = await proxyDev(req, res, config.ocwProxyBase);
     if (forwarded) return;
   }
@@ -515,7 +519,7 @@ async function handle(req, res) {
       res.writeHead(204);
       return res.end();
     }
-    await authorizeDev(req);
+    await authorizeAttachmentRequest(req.method, parts, () => authorizeDev(req));
     return media.route(req, res, parts.map(decodeURIComponent));
   }
 
@@ -526,9 +530,9 @@ async function handle(req, res) {
       res.writeHead(204);
       return res.end();
     }
-    const who = await authorizeDev(req);
-    if (await devFileRoute(req, res, parts.slice(1).map(decodeURIComponent), who)) return;
+    const who = await authorizeAttachmentRequest(req.method, parts, () => authorizeDev(req));
     const devPath = parts.slice(1).map(decodeURIComponent);
+    if (await devFileRoute(req, res, devPath, who)) return;
     // Пауза/возобновление, техстатус и обновление CLI — не канал сессий, идут напрямую в dev.route.
     const skipSession =
       devPath[0] === 'worker' &&
