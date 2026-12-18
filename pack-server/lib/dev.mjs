@@ -359,10 +359,10 @@ export function openDev(
 
   /** Транзакция: всё или ничего; вложенная (перенос → создание задачи) идёт внутри внешней */
   let depth = 0;
-  const tx = (fn) => {
+  const tx = (fn, immediate = false) => {
     if (depth) return fn();
+    db.exec(immediate ? 'begin immediate' : 'begin');
     depth++;
-    db.exec('begin');
     try {
       const r = fn();
       db.exec('commit');
@@ -701,9 +701,87 @@ export function openDev(
     });
   }
 
+  // The explicit top-level marker is intentional: older trackers reject it instead of
+  // silently ignoring the nested immutable admission context and claiming an edited task.
+  function startArtifactOnlyTask(id, b, by, who) {
+    const claim = b.queueClaim;
+    const admission = claim?.admission;
+    const exactObject = (value, keys) =>
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Object.keys(value).length === keys.length &&
+      keys.every((key) => Object.hasOwn(value, key));
+    if (
+      b.artifactOnlyAdmission !== true ||
+      ['branch', 'reopen', 'takeover'].some((key) => Object.hasOwn(b, key)) ||
+      !exactObject(claim, ['id', 'generation', 'admission']) ||
+      typeof claim.id !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(claim.id) ||
+      !Number.isSafeInteger(claim.generation) ||
+      claim.generation < 1 ||
+      !exactObject(admission, ['devId', 'project', 'rev']) ||
+      !Number.isSafeInteger(admission.devId) ||
+      admission.devId < 1 ||
+      typeof admission.project !== 'string' ||
+      admission.project.length < 1 ||
+      admission.project.length > 40 ||
+      admission.project !== admission.project.trim() ||
+      !Number.isSafeInteger(admission.rev) ||
+      admission.rev < 1
+    )
+      throw bad('Не подтверждены поля назначения задачи документации');
+    if (!isWorkerKey(who) || by.toLowerCase() !== 'ocworker')
+      throw new HttpError(403, 'Допуск документации требует ключа воркера');
+    const note = text(b.note, 'note', LIMITS.note);
+    return tx(() => {
+      const t = getTask(id);
+      const now = Date.now();
+      if (
+        t.id !== admission.devId ||
+        t.project !== admission.project ||
+        t.rev !== admission.rev ||
+        t.queue_generation !== claim.generation ||
+        t.status !== 'queued' ||
+        !t.worker_may_take ||
+        !(isWorker(t.assignee) || t.assignee?.toLowerCase() === 'opencode')
+      )
+        throw new HttpError(409, 'Постановка задачи документации изменилась');
+      const snapshot = workerSnapshot.get();
+      const entries = [
+        snapshot?.current,
+        ...Object.values(snapshot?.currentByExecutor ?? {}),
+        ...Object.values(snapshot?.activeByProvider ?? {}),
+        ...(snapshot?.waiting ?? []),
+      ];
+      if (
+        snapshot?.publishedBy !== who.name ||
+        !Number.isSafeInteger(snapshot.publishedAt) ||
+        snapshot.publishedAt > now ||
+        now - snapshot.publishedAt >= 120_000 ||
+        !entries.some(
+          (entry) =>
+            entry?.devId === t.id &&
+            entry.queueId === claim.id &&
+            entry.queueGeneration === claim.generation &&
+            entry.project === admission.project,
+        )
+      )
+        throw new HttpError(409, 'Не подтверждён снимок очереди задачи документации');
+      const br = blockedReasonFor(t.id);
+      if (br) throw new HttpError(409, br, { blockedReason: br });
+      checks.migrate(t);
+      setStatus(t, 'doing', by, now, { assignee: by });
+      if (note) q.addNote.run(t.id, by, 'note', note, now);
+      return t.id;
+    }, true);
+  }
+
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who) {
-    rejectUnknown(b, ['branch', 'reopen', 'takeover', 'note', 'by', 'queueClaim']);
+    rejectUnknown(b, ['branch', 'reopen', 'takeover', 'note', 'by', 'queueClaim', 'artifactOnlyAdmission']);
+    if (Object.hasOwn(b, 'artifactOnlyAdmission') || (b.queueClaim && Object.hasOwn(b.queueClaim, 'admission')))
+      return startArtifactOnlyTask(id, b, by, who);
     const t = getTask(id);
     if (CLOSED.has(t.status) && b.reopen !== true)
       throw new HttpError(409, `Задача #${t.id} закрыта (${t.status}): переоткрыть — reopen=true`);
