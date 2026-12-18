@@ -77,6 +77,12 @@ import { openDev } from './lib/dev.mjs';
 import { isExecutorControlAdmin, isExecutorControlNamespace, parseExecutorControl } from './lib/dev-worker.mjs';
 import { verifyAppCheck, verifyIdTokenClaims } from './lib/firebase-auth.mjs';
 import { authorizeAttachmentRequest, isAttachmentWrite } from './lib/attachment-write-policy.mjs';
+import {
+  isQueueExecutorNamespace,
+  parseQueueExecutorPath,
+  parseQueueExecutorBody,
+  relayQueueExecutor,
+} from './lib/queue-executor.mjs';
 import { openJobs, PUBLISH } from './lib/jobs.mjs';
 import { deploymentsOf } from './lib/datapacks.mjs';
 import { changeDatapacks, snapshotDatapacks } from './lib/datapack-deployment.mjs';
@@ -214,14 +220,14 @@ async function authorizeDev(req) {
   return { ...(await authorize(req, 'player')), via: 'key' };
 }
 
-function devCors(req, res) {
+function devCors(req, res, { allowPut = false } = {}) {
   const origin = req.headers.origin;
   // dev-сервер сайта на любом порту (у агентов и превью порты разные); вход всё равно по токену Firebase
   const local = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin ?? '');
   if (!origin || !(local || devSite.origins.includes(origin))) return;
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', allowPut ? 'PUT, OPTIONS' : 'GET, POST, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     'Authorization, Content-Type, X-Firebase-AppCheck, X-File-Name, X-File-Sha256, X-File-By, X-File-Meta',
@@ -272,14 +278,14 @@ async function readRawBody(req, max) {
   return Buffer.concat(chunks);
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, max = config.maxJsonBody) {
   const len = Number(req.headers['content-length']);
-  if (Number.isFinite(len) && len > config.maxJsonBody) throw new HttpError(413, 'Слишком большой запрос');
+  if (Number.isFinite(len) && len > max) throw new HttpError(413, 'Слишком большой запрос');
   const chunks = [];
   let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > config.maxJsonBody) throw new HttpError(413, 'Слишком большой запрос');
+    if (size > max) throw new HttpError(413, 'Слишком большой запрос');
     chunks.push(c);
   }
   try {
@@ -462,6 +468,26 @@ async function handle(req, res) {
     const r = await siteLogins.login(who, c.sub);
     console.log(`→ вход сайта ${c.sub.slice(0, 8)}… ключом «${who.name}» (${who.role})`);
     return json(res, 200, r);
+  }
+
+  // Перенос очереди всегда проверяется и проксируется здесь, даже при включённом старом /dev proxy.
+  if (isQueueExecutorNamespace(req.url ?? '/', url.pathname)) {
+    const queueId = parseQueueExecutorPath(req);
+    devCors(req, res, { allowPut: true });
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
+    const who = await authorizeDev(req);
+    if (!isExecutorControlAdmin(who)) throw new HttpError(403, 'Нужен администратор для переноса в очереди');
+    if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? ''))
+      throw new HttpError(400, 'Нужно JSON-тело команды');
+    const transferBody = await readJsonBody(req, 2048).catch((error) => {
+      if (error.status === 413) throw new HttpError(400, 'Слишком большая команда переноса');
+      throw error;
+    });
+    const command = parseQueueExecutorBody(transferBody);
+    return json(res, 200, await relayQueueExecutor(queueId, command));
   }
 
   // The new scoped command belongs to pack-server even with the legacy /dev proxy enabled.

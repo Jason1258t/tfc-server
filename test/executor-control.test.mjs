@@ -52,8 +52,33 @@ test('pack server routes scoped executor commands before compatibility proxy and
     return `${input}.${sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
   }
   const appCheck = jwt({ aud: ['projects/24680'], iss: 'https://firebaseappcheck.googleapis.com/24680' });
+  const queueId = 'c0e8e103-cabe-416d-9e90-d898c330f0d7';
+  const requestId = 'b3a31e5f-54d8-466e-a747-b4f3ef895d86';
+  const move = { devId: 55, queueGeneration: 3, expectedRevision: 7, executorId: 'freellmapi', requestId };
+  const received = [];
   const relayed = [];
   const worker = http.createServer((req, res) => {
+    if (req.url.startsWith('/queue/')) {
+      const chunks = [];
+      req.on('data', (part) => chunks.push(part));
+      req.on('end', () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        received.push({ method: req.method, path: req.url, auth: req.headers.authorization, payload });
+        const { expectedRevision, ...fields } = payload;
+        const code = [400, 403, 404, 409, 500].includes(expectedRevision) ? expectedRevision : 200;
+        res.writeHead(code);
+        res.end(
+          JSON.stringify({
+            ok: true,
+            queueId: req.url.split('/')[2],
+            ...fields,
+            queueAssignmentRev: expectedRevision === 99 ? 1000 : expectedRevision + 1,
+            private: 'do not relay this upstream value',
+          }),
+        );
+      });
+      return;
+    }
     relayed.push([req.method, req.url, req.headers.authorization, req.headers['content-length']]);
     const [, , id, action] = req.url.split('/');
     res.writeHead({ unknown: 404, busy: 409, broken: 503 }[id] ?? 200);
@@ -102,7 +127,15 @@ test('pack server routes scoped executor commands before compatibility proxy and
   t.after(() => server.kill());
   function send(
     pathname,
-    { token = 'fixture-admin', method = 'POST', body, authorization, attestation = appCheck } = {},
+    {
+      token = 'fixture-admin',
+      method = 'POST',
+      body,
+      authorization,
+      attestation = appCheck,
+      origin,
+      receipt = false,
+    } = {},
   ) {
     return new Promise((resolve, reject) => {
       const req = http.request(
@@ -114,7 +147,8 @@ test('pack server routes scoped executor commands before compatibility proxy and
           headers: {
             ...(token ? { Authorization: authorization ?? `Bearer ${token}` } : {}),
             ...(attestation && token?.includes('.') ? { 'X-Firebase-AppCheck': attestation } : {}),
-            ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}),
+            ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+            ...(origin ? { Origin: origin, 'Access-Control-Request-Method': 'PUT' } : {}),
           },
         },
         (res) => {
@@ -122,7 +156,9 @@ test('pack server routes scoped executor commands before compatibility proxy and
           res.on('data', (chunk) => {
             chunks += chunk;
           });
-          res.on('end', () => resolve([res.statusCode, JSON.parse(chunks)]));
+          res.on('end', () =>
+            resolve([res.statusCode, chunks ? JSON.parse(chunks) : null, ...(receipt ? [res.headers] : [])]),
+          );
         },
       );
       req.on('error', reject);
@@ -190,6 +226,89 @@ test('pack server routes scoped executor commands before compatibility proxy and
   assert.deepEqual(compatibility, []);
   assert.deepEqual(await send('/dev/worker/pause'), [200, { legacy: true }]);
   assert.deepEqual(compatibility, ['/dev/worker/pause']);
+  const transfer = '/dev/worker/queue/' + queueId + '/executor';
+  const put = (pathname = transfer, value = move, token = proper) =>
+    send(pathname, { method: 'PUT', body: JSON.stringify(value), token });
+  assert.equal((await put(transfer, move, null))[0], 401);
+  assert.equal(
+    (await send(transfer, { method: 'PUT', body: JSON.stringify(move), token: proper, attestation: null }))[0],
+    401,
+  );
+  assert.equal((await put(transfer, move, 'fixture-player'))[0], 403);
+  assert.equal((await put(transfer, move, 'fixture-worker'))[0], 403);
+  assert.equal((await put(transfer, move, jwt({ role: 'admin' })))[0], 403);
+  assert.equal((await put(transfer, move, jwt({ role: 'player', player: true })))[0], 403);
+  assert.equal((await send(transfer, { method: 'GET', token: proper }))[0], 404);
+  assert.equal((await send(transfer, { token: proper }))[0], 404);
+  const [corsStatus, , cors] = await send(transfer, {
+    method: 'OPTIONS',
+    token: null,
+    origin: 'http://127.0.0.1:5000',
+    receipt: true,
+  });
+  assert.equal(corsStatus, 204);
+  assert.equal(cors['access-control-allow-methods'], 'PUT, OPTIONS');
+  for (const invalid of [
+    transfer + '?other=/dev/worker/pause',
+    transfer + '/extra',
+    transfer.replace(queueId, queueId.toUpperCase()),
+    transfer.replace(queueId, '%2e%2e'),
+    transfer.replace(queueId, '%2f'),
+    transfer.replace(queueId, '%252f'),
+    transfer.replace('/queue/', '/qu%65ue/'),
+    transfer.replace('/queue/', '//queue/'),
+    '/dev/worker/queue/../pause',
+  ])
+    assert.ok([400, 404].includes((await put(invalid))[0]), invalid);
+  for (const invalid of [
+    { ...move, actor: 'admin' },
+    { ...move, executorId: 'nvidia' },
+    { ...move, devId: 0 },
+    { ...move, queueGeneration: 0 },
+    { ...move, queueGeneration: Number.MAX_SAFE_INTEGER + 1 },
+    { ...move, expectedRevision: -1 },
+    { ...move, requestId: requestId.toUpperCase() },
+    { ...move, requestId: null },
+    ['freellmapi'],
+    null,
+  ])
+    assert.equal((await put(transfer, invalid))[0], 400);
+  assert.equal((await put(transfer, { ...move, requestId: 'a'.repeat(2100) }))[0], 400);
+  assert.deepEqual(received, []);
+  const { expectedRevision, ...identity } = move;
+  assert.deepEqual(await put(), [200, { ok: true, queueId, ...identity, queueAssignmentRev: expectedRevision + 1 }]);
+  assert.deepEqual(await put(transfer, { ...move, executorId: 'shared' }, 'fixture-admin'), [
+    200,
+    {
+      ok: true,
+      queueId,
+      ...identity,
+      executorId: 'shared',
+      queueAssignmentRev: expectedRevision + 1,
+    },
+  ]);
+  assert.deepEqual(received, [
+    { method: 'PUT', path: '/queue/' + queueId + '/executor', auth: 'Bearer server-owned-fixture', payload: move },
+    {
+      method: 'PUT',
+      path: '/queue/' + queueId + '/executor',
+      auth: 'Bearer server-owned-fixture',
+      payload: { ...move, executorId: 'shared' },
+    },
+  ]);
+  for (const [rev, code] of [
+    [400, 400],
+    [403, 403],
+    [404, 404],
+    [409, 409],
+    [500, 503],
+    [99, 503],
+  ]) {
+    const [status, response] = await put(transfer, { ...move, expectedRevision: rev });
+    assert.equal(status, code);
+    assert.ok(!JSON.stringify(response).includes('do not relay'));
+  }
+  assert.deepEqual(compatibility, ['/dev/worker/pause']);
 
   // The actual loopback pack server dispatches known fixture identities through its existing auth boundary.
   const reader = jwt({});
@@ -230,7 +349,21 @@ test('both snapshot stores retain bounded executor state and legacy behavior', a
         {
           current,
           currentByExecutor: { [id]: current, 'invalid/id': current },
-          waiting: [{ devId: 8, executorId: id, eligibleExecutorIds: [id] }, { devId: 0 }],
+          waiting: [
+            {
+              devId: 8,
+              executorId: id,
+              eligibleExecutorIds: [id],
+              requestedExecutorId: 'freellmapi',
+              queueGeneration: 3,
+              queueAssignmentRev: 7,
+            },
+            { devId: 11, requestedExecutorId: 'shared', queueGeneration: 1, queueAssignmentRev: 0 },
+            { devId: 12, requestedExecutorId: 'main', queueGeneration: 1, queueAssignmentRev: -1 },
+            { devId: 13, requestedExecutorId: 'invalid', queueGeneration: 1, queueAssignmentRev: 0 },
+            { devId: 14, queueGeneration: 2 },
+            { devId: 0 },
+          ],
           history: [{ devId: 9, executorId: id }],
           instances: [
             { ...instance, paused: false },
@@ -246,7 +379,20 @@ test('both snapshot stores retain bounded executor state and legacy behavior', a
       assert.deepEqual(result.currentByExecutor, {
         [id]: { devId: 7, progress: { plan: { steps: [{ text: 'keep' }] } } },
       });
-      assert.deepEqual(result.waiting, [{ devId: 8, executorId: id, eligibleExecutorIds: [id] }]);
+      assert.deepEqual(result.waiting, [
+        {
+          devId: 8,
+          executorId: id,
+          eligibleExecutorIds: [id],
+          requestedExecutorId: 'freellmapi',
+          queueGeneration: 3,
+          queueAssignmentRev: 7,
+        },
+        { devId: 11, requestedExecutorId: 'shared', queueGeneration: 1, queueAssignmentRev: 0 },
+        { devId: 12 },
+        { devId: 13 },
+        { devId: 14, queueGeneration: 2 },
+      ]);
       assert.deepEqual(result.history, [{ devId: 9, executorId: id }]);
       assert.deepEqual(result.instances, [
         { ...instance, paused: false },

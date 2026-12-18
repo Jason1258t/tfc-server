@@ -160,6 +160,24 @@ export function relayExecutorControl(id, action) {
   });
 }
 
+// У старых снимков нет метаданных переноса; не превращаем частичный ответ в доступную команду.
+function stripIncompleteQueueAssignments(waiting) {
+  for (const row of waiting ?? []) {
+    if (!Object.hasOwn(row, 'requestedExecutorId') && !Object.hasOwn(row, 'queueAssignmentRev')) continue;
+    if (
+      ['shared', 'main', 'freellmapi'].includes(row.requestedExecutorId) &&
+      Number.isSafeInteger(row.queueGeneration) &&
+      row.queueGeneration > 0 &&
+      Number.isSafeInteger(row.queueAssignmentRev) &&
+      row.queueAssignmentRev >= 0
+    )
+      continue;
+    delete row.requestedExecutorId;
+    delete row.queueGeneration;
+    delete row.queueAssignmentRev;
+  }
+}
+
 const MAX_STRING = 2000;
 const MAX_ARRAY = 100;
 const MAX_TOTAL = 256 * 1024;
@@ -250,6 +268,7 @@ export function openWorkerSnapshot(db) {
       const withDev = (list) =>
         list.filter((x) => x && typeof x === 'object' && Number.isInteger(x.devId) && x.devId > 0);
       const snapshot = limited({ ...body, waiting: withDev(waiting), history: withDev(history) });
+      stripIncompleteQueueAssignments(snapshot.waiting);
       // Keep the existing top-level key limit and deepen only this map's run shape to match current.
       if (Object.hasOwn(snapshot, 'currentByExecutor'))
         snapshot.currentByExecutor = limitedExecutorRuns(body.currentByExecutor);
