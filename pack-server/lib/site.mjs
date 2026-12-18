@@ -53,11 +53,11 @@ export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl 
   const filesDir = path.join(dataDir, 'site-files');
   let rest = null;
 
-  /** Модуль ядра из копии репозитория: packages/core/src, в копии до переноса ядра — src/lib (dev #138) */
+  /** Модуль ядра — установленный выпуск @tfc/core из копии репозитория (архив релиза tfc-core, dev #895) */
   function coreModule(name) {
-    const file = path.join(repoDir, 'packages/core/src', `${name}.ts`);
-    const old = path.join(repoDir, 'src/lib', `${name}.ts`);
-    return import(pathToFileURL(fs.existsSync(file) || !fs.existsSync(old) ? file : old).href);
+    const file = path.join(repoDir, 'node_modules', '@tfc', 'core', 'dist', `${name}.js`);
+    if (!fs.existsSync(file)) throw new Error(`нет ${file} — запустите сборку копии репозитория (npm ci)`);
+    return import(pathToFileURL(file).href);
   }
 
   async function firestore() {
