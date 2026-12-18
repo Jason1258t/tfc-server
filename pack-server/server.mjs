@@ -74,6 +74,7 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { openDev } from './lib/dev.mjs';
+import { isExecutorControlAdmin, isExecutorControlNamespace, parseExecutorControl } from './lib/dev-worker.mjs';
 import { verifyAppCheck, verifyIdTokenClaims } from './lib/firebase-auth.mjs';
 import { openJobs, PUBLISH } from './lib/jobs.mjs';
 import { deploymentsOf } from './lib/datapacks.mjs';
@@ -207,7 +208,7 @@ async function authorizeDev(req) {
     const c = await siteClaims(req, m[1]);
     // Вход в дев-раздел уже требует Firebase-авторизацию — достаточно валидного ID-токена.
     // Дополнительно лочить по ключу сервера сборки не имеет смысла: без входа в дев-раздел сюда и так не попасть.
-    return { id: c.sub, name: c.keyName ?? 'сайт', role: c.role ?? 'site', via: 'site' };
+    return { id: c.sub, name: c.keyName ?? 'сайт', role: c.role ?? 'site', player: c.player === true, via: 'site' };
   }
   return { ...(await authorize(req, 'player')), via: 'key' };
 }
@@ -460,6 +461,20 @@ async function handle(req, res) {
     const r = await siteLogins.login(who, c.sub);
     console.log(`→ вход сайта ${c.sub.slice(0, 8)}… ключом «${who.name}» (${who.role})`);
     return json(res, 200, r);
+  }
+
+  // The new scoped command belongs to pack-server even with the legacy /dev proxy enabled.
+  if (isExecutorControlNamespace(req.url ?? '/', url.pathname)) {
+    devCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
+    const who = await authorizeDev(req);
+    if (!isExecutorControlAdmin(who)) throw new HttpError(403, 'Нужен администратор для управления исполнителем');
+    const [id, action] = parseExecutorControl(req);
+    const [status, out] = await dev.route(req.method, ['worker', 'executors', id, action], url.searchParams, null, who);
+    return json(res, status, out);
   }
 
   // --- compatibility proxy: pack server больше не владеет worker_snapshot / worker_sessions,
