@@ -703,7 +703,7 @@ export function openDev(
 
   // The explicit top-level marker is intentional: older trackers reject it instead of
   // silently ignoring the nested immutable admission context and claiming an edited task.
-  function startArtifactOnlyTask(id, b, by, who) {
+  function startPinnedQueueTask(id, b, by, who, ordinary) {
     const claim = b.queueClaim;
     const admission = claim?.admission;
     const exactObject = (value, keys) =>
@@ -713,14 +713,22 @@ export function openDev(
       Object.keys(value).length === keys.length &&
       keys.every((key) => Object.hasOwn(value, key));
     if (
-      b.artifactOnlyAdmission !== true ||
-      ['branch', 'reopen', 'takeover'].some((key) => Object.hasOwn(b, key)) ||
+      (ordinary ? b.executorAdmission !== true : b.artifactOnlyAdmission !== true) ||
+      Object.hasOwn(b, ordinary ? 'artifactOnlyAdmission' : 'executorAdmission') ||
+      (ordinary ? ['reopen', 'takeover'] : ['branch', 'reopen', 'takeover']).some((key) => Object.hasOwn(b, key)) ||
       !exactObject(claim, ['id', 'generation', 'admission']) ||
       typeof claim.id !== 'string' ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(claim.id) ||
       !Number.isSafeInteger(claim.generation) ||
       claim.generation < 1 ||
-      !exactObject(admission, ['devId', 'project', 'rev']) ||
+      !exactObject(
+        admission,
+        ordinary ? ['devId', 'project', 'rev', 'executorId', 'profileId'] : ['devId', 'project', 'rev'],
+      ) ||
+      (ordinary &&
+        (!['main', 'freellmapi'].includes(admission.executorId) ||
+          typeof admission.profileId !== 'string' ||
+          !/^[a-z][a-z0-9-]{0,47}$/.test(admission.profileId))) ||
       !Number.isSafeInteger(admission.devId) ||
       admission.devId < 1 ||
       typeof admission.project !== 'string' ||
@@ -730,9 +738,10 @@ export function openDev(
       !Number.isSafeInteger(admission.rev) ||
       admission.rev < 1
     )
-      throw bad('Не подтверждены поля назначения задачи документации');
+      throw bad('Не подтверждены поля назначения задачи');
     if (!isWorkerKey(who) || by.toLowerCase() !== 'ocworker')
-      throw new HttpError(403, 'Допуск документации требует ключа воркера');
+      throw new HttpError(403, 'Допуск задачи требует ключа воркера');
+    const branch = ordinary ? short(b.branch, 'branch', 120) : undefined;
     const note = text(b.note, 'note', LIMITS.note);
     return tx(() => {
       const t = getTask(id);
@@ -746,32 +755,47 @@ export function openDev(
         !t.worker_may_take ||
         !(isWorker(t.assignee) || t.assignee?.toLowerCase() === 'opencode')
       )
-        throw new HttpError(409, 'Постановка задачи документации изменилась');
-      const snapshot = workerSnapshot.get();
-      const entries = [
-        snapshot?.current,
-        ...Object.values(snapshot?.currentByExecutor ?? {}),
-        ...Object.values(snapshot?.activeByProvider ?? {}),
-        ...(snapshot?.waiting ?? []),
-      ];
-      if (
-        snapshot?.publishedBy !== who.name ||
-        !Number.isSafeInteger(snapshot.publishedAt) ||
-        snapshot.publishedAt > now ||
-        now - snapshot.publishedAt >= 120_000 ||
-        !entries.some(
-          (entry) =>
-            entry?.devId === t.id &&
-            entry.queueId === claim.id &&
-            entry.queueGeneration === claim.generation &&
-            entry.project === admission.project,
+        throw new HttpError(409, 'Постановка задачи изменилась');
+      const sameQueue = (entry) =>
+        entry?.devId === t.id &&
+        entry.queueId === claim.id &&
+        entry.queueGeneration === claim.generation &&
+        entry.project === admission.project;
+      if (ordinary) {
+        const snapshot = workerSnapshot.getForExecutorAdmission(who, now);
+        const other = admission.executorId === 'main' ? 'freellmapi' : 'main';
+        const selected = snapshot?.currentByExecutor?.[admission.executorId];
+        const competing = snapshot?.currentByExecutor?.[other];
+        if (
+          !sameQueue(selected) ||
+          selected.executorId !== admission.executorId ||
+          selected.executionProfileId !== admission.profileId ||
+          selected.trackerRev !== admission.rev ||
+          competing?.queueId === claim.id ||
+          competing?.devId === t.id
         )
-      )
-        throw new HttpError(409, 'Не подтверждён снимок очереди задачи документации');
+          throw new HttpError(409, 'Не подтверждены исполнитель и профиль задачи');
+      } else {
+        const snapshot = workerSnapshot.get();
+        const entries = [
+          snapshot?.current,
+          ...Object.values(snapshot?.currentByExecutor ?? {}),
+          ...Object.values(snapshot?.activeByProvider ?? {}),
+          ...(snapshot?.waiting ?? []),
+        ];
+        if (
+          snapshot?.publishedBy !== who.name ||
+          !Number.isSafeInteger(snapshot.publishedAt) ||
+          snapshot.publishedAt > now ||
+          now - snapshot.publishedAt >= 120_000 ||
+          !entries.some(sameQueue)
+        )
+          throw new HttpError(409, 'Не подтверждён снимок очереди задачи документации');
+      }
       const br = blockedReasonFor(t.id);
       if (br) throw new HttpError(409, br, { blockedReason: br });
       checks.migrate(t);
-      setStatus(t, 'doing', by, now, { assignee: by });
+      setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
       if (note) q.addNote.run(t.id, by, 'note', note, now);
       return t.id;
     }, true);
@@ -779,9 +803,19 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who) {
-    rejectUnknown(b, ['branch', 'reopen', 'takeover', 'note', 'by', 'queueClaim', 'artifactOnlyAdmission']);
+    rejectUnknown(b, [
+      'branch',
+      'reopen',
+      'takeover',
+      'note',
+      'by',
+      'queueClaim',
+      'artifactOnlyAdmission',
+      'executorAdmission',
+    ]);
+    if (Object.hasOwn(b, 'executorAdmission')) return startPinnedQueueTask(id, b, by, who, true);
     if (Object.hasOwn(b, 'artifactOnlyAdmission') || (b.queueClaim && Object.hasOwn(b.queueClaim, 'admission')))
-      return startArtifactOnlyTask(id, b, by, who);
+      return startPinnedQueueTask(id, b, by, who, false);
     const t = getTask(id);
     if (CLOSED.has(t.status) && b.reopen !== true)
       throw new HttpError(409, `Задача #${t.id} закрыта (${t.status}): переоткрыть — reopen=true`);
