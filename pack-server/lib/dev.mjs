@@ -15,7 +15,13 @@ import { devLogRoutes } from './dev-log.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
-import { isWorkerKey, openWorkerSnapshot, workerOpencodeUpdate } from './dev-worker.mjs';
+import {
+  isExecutorControlAdmin,
+  isWorkerKey,
+  openWorkerSnapshot,
+  relayExecutorControl,
+  workerOpencodeUpdate,
+} from './dev-worker.mjs';
 import { openSessionChannel } from './dev-session.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
@@ -1003,6 +1009,13 @@ export function openDev(
         return [200, { worker: workerSnapshot.put(b, who) }];
       }
       if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
+    }
+
+    if (res === 'worker' && id === 'executors') {
+      if (method !== 'POST' || parts.length !== 4) throw new HttpError(404, 'Нет такого адреса');
+      if (!isExecutorControlAdmin(who)) throw new HttpError(403, 'Нужен администратор для управления исполнителем');
+      if (body != null) throw new HttpError(400, 'Тело команды должно быть пустым');
+      return [200, await relayExecutorControl(sub, parts[3])];
     }
 
     /** Пауза/возобновление воркера: прокси к его loopback API. Достаточно валидного ключа сервера сборки

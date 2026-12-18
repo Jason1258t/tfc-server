@@ -77,6 +77,89 @@ export function workerOpencodeUpdate(body = {}) {
     req.end(data);
   });
 }
+const EXECUTOR_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const executorAction = (action) => action === 'pause' || action === 'resume';
+export const isExecutorControlAdmin = (who) =>
+  who.role === 'admin' && (who.via === 'key' || (who.via === 'site' && who.player === true));
+
+/** Detect namespace before WHATWG URL can erase dot segments or translate backslashes. */
+export function isExecutorControlNamespace(raw, pathname) {
+  return [raw.split('?')[0], pathname].some((candidate) => {
+    const prefix = [];
+    for (const rawPart of candidate.split(/[\\/]/)) {
+      let part = rawPart;
+      try {
+        part = decodeURIComponent(rawPart);
+      } catch {
+        // Canonical route parsing will reject malformed IDs and actions.
+      }
+      if (!part || part === '.') continue;
+      if (part === '..') prefix.pop();
+      else prefix.push(part);
+      if (prefix.length === 3 && prefix[0] === 'dev' && prefix[1] === 'worker' && prefix[2] === 'executors')
+        return true;
+    }
+    return false;
+  });
+}
+
+/** Only an empty request body is accepted; the upstream target is synthesized, never forwarded. */
+export function parseExecutorControl(req) {
+  const match = /^\/dev\/worker\/executors\/([^/]+)\/([^/]+)$/.exec(req.url ?? '');
+  if (!match || !executorAction(match[2]) || req.method !== 'POST') throw new HttpError(404, 'Нет такого адреса');
+  if (!EXECUTOR_ID.test(match[1])) throw bad('Некорректный ID исполнителя');
+  if (req.headers['transfer-encoding'] || (req.headers['content-length'] ?? '0') !== '0')
+    throw bad('Тело команды должно быть пустым');
+  return [match[1], match[2]];
+}
+
+export function relayExecutorControl(id, action) {
+  if (!EXECUTOR_ID.test(id) || !executorAction(action)) throw bad('Некорректная команда исполнителя');
+  const token = process.env.WORKER_CONTROL_TOKEN;
+  const unavailable = () => new HttpError(503, 'Управление исполнителем недоступно');
+  const port = Number(process.env.WORKER_CONTROL_PORT || 8790);
+  if (!token || /[^\x21-\x7e]/.test(token) || !Number.isInteger(port) || port < 1 || port > 65_535) throw unavailable();
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: process.env.WORKER_CONTROL_HOST || '127.0.0.1',
+        port,
+        path: `/executors/${id}/${action}`,
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Length': 0 },
+        timeout: 10_000,
+      },
+      (res) => {
+        let bytes = 0;
+        const chunks = [];
+        res.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes > 16_384) return req.destroy(new Error('worker response too large'));
+          chunks.push(chunk);
+        });
+        res.on('error', () => reject(unavailable()));
+        res.on('end', () => {
+          if (res.statusCode === 404) return reject(new HttpError(404, 'Исполнитель не найден или команда недоступна'));
+          if (res.statusCode === 409)
+            return reject(new HttpError(409, 'Команда несовместима с состоянием исполнителя'));
+          if (res.statusCode !== 200) return reject(unavailable());
+          try {
+            const out = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (out?.executorId === id && out.paused === (action === 'pause'))
+              return resolve({ ok: true, executorId: id, paused: out.paused });
+          } catch {
+            // Never disclose worker response details.
+          }
+          return reject(unavailable());
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('worker control timeout')));
+    req.on('error', () => reject(unavailable()));
+    req.end();
+  });
+}
+
 const MAX_STRING = 2000;
 const MAX_ARRAY = 100;
 const MAX_TOTAL = 256 * 1024;
@@ -107,6 +190,24 @@ function limited(value, depth = 0) {
     return out;
   }
   return undefined;
+}
+
+// An executor run is the shape of top-level current, nested in a bounded ID map.
+function limitedExecutorRuns(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return limited(value, 1);
+  return Object.fromEntries(
+    Object.entries(value)
+      .slice(0, 40)
+      .filter(([id]) => EXECUTOR_ID.test(id))
+      .map(([id, run]) => {
+        const bounded = limited(run, 1);
+        // A plan has a nested steps[] shape; keep its step records, not arbitrary deeper run fields.
+        const progress = bounded?.progress;
+        if (progress && Object.hasOwn(progress, 'plan')) progress.plan = limited(run.progress.plan, 2);
+        return [id, bounded];
+      })
+      .filter(([, run]) => run !== undefined),
+  );
 }
 
 export function openWorkerSnapshot(db) {
@@ -149,6 +250,9 @@ export function openWorkerSnapshot(db) {
       const withDev = (list) =>
         list.filter((x) => x && typeof x === 'object' && Number.isInteger(x.devId) && x.devId > 0);
       const snapshot = limited({ ...body, waiting: withDev(waiting), history: withDev(history) });
+      // Keep the existing top-level key limit and deepen only this map's run shape to match current.
+      if (Object.hasOwn(snapshot, 'currentByExecutor'))
+        snapshot.currentByExecutor = limitedExecutorRuns(body.currentByExecutor);
       const json = JSON.stringify(snapshot);
       if (json.length > MAX_TOTAL) throw bad('Снимок слишком большой');
       putRow.run(json, who.name, now);
