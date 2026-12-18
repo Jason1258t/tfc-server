@@ -9,8 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { openWorkerSnapshot } from '../lib/dev-worker.mjs';
-import { openStore } from '../../ocw-server/lib/store.mjs';
+import { openWorkerSnapshot } from '../pack-server/lib/dev-worker.mjs';
+import { openStore } from '../ocw-server/lib/store.mjs';
 
 const listen = async (server) => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -75,7 +75,7 @@ test('pack server routes scoped executor commands before compatibility proxy and
   await new Promise((resolve) => reservation.close(resolve));
   const server = spawn(
     process.execPath,
-    ['--import', path.join(temp, 'preload.mjs'), fileURLToPath(new URL('../server.mjs', import.meta.url))],
+    ['--import', path.join(temp, 'preload.mjs'), fileURLToPath(new URL('../pack-server/server.mjs', import.meta.url))],
     {
       env: {
         ...process.env,
