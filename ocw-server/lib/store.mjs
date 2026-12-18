@@ -87,6 +87,24 @@ function limitedExecutorRuns(value) {
   );
 }
 
+// У старых снимков нет метаданных переноса; не превращаем частичный ответ в доступную команду.
+function stripIncompleteQueueAssignments(waiting) {
+  for (const row of waiting ?? []) {
+    if (!Object.hasOwn(row, 'requestedExecutorId') && !Object.hasOwn(row, 'queueAssignmentRev')) continue;
+    if (
+      ['shared', 'main', 'freellmapi'].includes(row.requestedExecutorId) &&
+      Number.isSafeInteger(row.queueGeneration) &&
+      row.queueGeneration > 0 &&
+      Number.isSafeInteger(row.queueAssignmentRev) &&
+      row.queueAssignmentRev >= 0
+    )
+      continue;
+    delete row.requestedExecutorId;
+    delete row.queueGeneration;
+    delete row.queueAssignmentRev;
+  }
+}
+
 export function openStore(dataDir, { packDataDir } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'dev.db'));
@@ -118,6 +136,7 @@ export function openStore(dataDir, { packDataDir } = {}) {
       const withDev = (list) =>
         list.filter((x) => x && typeof x === 'object' && Number.isInteger(x.devId) && x.devId > 0);
       const snap = limited({ ...body, waiting: withDev(waiting), history: withDev(history) });
+      stripIncompleteQueueAssignments(snap.waiting);
       if (Object.hasOwn(snap, 'currentByExecutor'))
         snap.currentByExecutor = limitedExecutorRuns(body.currentByExecutor);
       // instances[] — реестр инстансов в живом снимке (статус, текущая задача, длина очереди).
