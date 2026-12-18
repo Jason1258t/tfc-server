@@ -238,15 +238,26 @@ export function openWorkerSnapshot(db) {
       .some((c) => c.name === 'maintenance')
   )
     db.exec('alter table worker_snapshot add column maintenance text');
+  // Private scope for pinned claims. Older snapshots or writes from a rolled-back
+  // server have no corroborated key and receipt time; they cannot admit a new claim.
+  const columns = db
+    .prepare('pragma table_info(worker_snapshot)')
+    .all()
+    .map((column) => column.name);
+  if (!columns.includes('claim_author_id')) db.exec('alter table worker_snapshot add column claim_author_id text');
+  if (!columns.includes('claim_received_at'))
+    db.exec('alter table worker_snapshot add column claim_received_at integer');
   const putRow = db.prepare(
-    `insert into worker_snapshot (id, data, author, updated_at) values (1, ?, ?, ?)
-     on conflict(id) do update set data = excluded.data, author = excluded.author, updated_at = excluded.updated_at`,
+    `insert into worker_snapshot (id, data, author, updated_at, claim_author_id, claim_received_at)
+     values (1, ?, ?, ?, ?, ?)
+     on conflict(id) do update set data = excluded.data, author = excluded.author, updated_at = excluded.updated_at,
+       claim_author_id = excluded.claim_author_id, claim_received_at = excluded.claim_received_at`,
   );
-  const getRow = db.prepare('select data, author, updated_at, maintenance from worker_snapshot where id = 1');
+  const getRow = db.prepare(
+    'select data, author, updated_at, maintenance, claim_author_id, claim_received_at from worker_snapshot where id = 1',
+  );
 
-  /** GET /dev/worker — снимок с моментом публикации и статусом техработ; нет ни одного — null */
-  const get = () => {
-    const row = getRow.get();
+  function snapshotOut(row) {
     if (!row) return null;
     try {
       const snapshot = { ...JSON.parse(row.data), publishedAt: row.updated_at, publishedBy: row.author };
@@ -255,7 +266,9 @@ export function openWorkerSnapshot(db) {
     } catch {
       return null;
     }
-  };
+  }
+  /** GET /dev/worker — снимок с моментом публикации и статусом техработ; нет ни одного — null */
+  const get = () => snapshotOut(getRow.get());
 
   return {
     /** PUT /dev/worker — тело воркера; who — ключ, которым пришёл воркер.
@@ -279,7 +292,7 @@ export function openWorkerSnapshot(db) {
       }
       const json = JSON.stringify(snapshot);
       if (json.length > MAX_TOTAL) throw bad('Снимок слишком большой');
-      putRow.run(json, who.name, now);
+      putRow.run(json, who.name, now, who.id ?? null, now);
       return get();
     },
     /**
@@ -299,6 +312,24 @@ export function openWorkerSnapshot(db) {
       );
       mRow.run(now, maintenance);
       return get();
+    },
+    /** Internal only: maintenance cannot renew or validate an old publication. */
+    getForExecutorAdmission(who, now) {
+      const row = getRow.get();
+      const received = row?.claim_received_at;
+      if (
+        !row ||
+        typeof who.id !== 'string' ||
+        !who.id ||
+        row.claim_author_id !== who.id ||
+        row.author !== who.name ||
+        received !== row.updated_at ||
+        !Number.isSafeInteger(received) ||
+        received > now ||
+        now - received >= 120_000
+      )
+        return null;
+      return snapshotOut(row);
     },
     get,
   };
