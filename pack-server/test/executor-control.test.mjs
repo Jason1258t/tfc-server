@@ -10,6 +10,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { openWorkerSnapshot } from '../lib/dev-worker.mjs';
+import { openStore } from '../../ocw-server/lib/store.mjs';
 
 const listen = async (server) => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -183,51 +184,77 @@ test('pack server routes scoped executor commands before compatibility proxy and
   assert.deepEqual(compatibility, ['/dev/worker/pause']);
 });
 
-test('snapshot retains bounded executor fields and gives executor progress the same scope as current', () => {
-  const db = new DatabaseSync(':memory:');
+test('both snapshot stores retain bounded executor state and legacy behavior', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-executor-snapshot-'));
+  const pack = new DatabaseSync(':memory:');
+  const ocw = openStore(temp);
   try {
-    const store = openWorkerSnapshot(db);
     const id = 'x'.repeat(64);
     const current = { devId: 7, progress: { plan: { steps: [{ text: 'keep', arbitrary: { hidden: true } }] } } };
-    const result = store.put(
-      {
-        current,
-        currentByExecutor: { [id]: current, 'invalid/id': current },
-        waiting: [{ devId: 8, executorId: id, eligibleExecutorIds: [id] }, { devId: 0 }],
-        history: [{ devId: 9, executorId: id }],
-        instances: [{ id, paused: false }],
-        capabilities: { executorControl: true },
-        unrelated: { a: { b: { c: { d: { e: 42 } } } } },
-      },
-      { name: 'fixture' },
-    );
-    assert.deepEqual(result.current, { devId: 7, progress: { plan: { steps: [null] } } });
-    assert.deepEqual(result.currentByExecutor, {
-      [id]: { devId: 7, progress: { plan: { steps: [{ text: 'keep' }] } } },
-    });
-    assert.deepEqual(result.waiting, [{ devId: 8, executorId: id, eligibleExecutorIds: [id] }]);
-    assert.deepEqual(result.history, [{ devId: 9, executorId: id }]);
-    assert.deepEqual(result.instances, [{ id, paused: false }]);
-    assert.deepEqual(result.capabilities, { executorControl: true });
-    assert.deepEqual(result.unrelated, { a: { b: { c: {} } } });
-    const bounded = store.put(
-      { currentByExecutor: Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`id${i}`, null])) },
-      { name: 'fixture' },
-    );
-    assert.equal(Object.keys(bounded.currentByExecutor).length, 40);
-    assert.throws(
-      () =>
-        store.put(
-          {
-            currentByExecutor: Object.fromEntries(
-              Array.from({ length: 40 }, (_, i) => [`id${i}`, { text: Array(100).fill('x'.repeat(2000)) }]),
-            ),
-          },
-          { name: 'fixture' },
-        ),
-      { status: 400 },
-    );
+    const instance = {
+      id,
+      name: 'fixture',
+      role: 'test',
+      provider: 'fixture',
+      status: 'idle',
+      current: null,
+      queueLen: 0,
+    };
+    const owner = { name: 'fixture' };
+    for (const store of [openWorkerSnapshot(pack), ocw.snapshot]) {
+      const result = store.put(
+        {
+          current,
+          currentByExecutor: { [id]: current, 'invalid/id': current },
+          waiting: [{ devId: 8, executorId: id, eligibleExecutorIds: [id] }, { devId: 0 }],
+          history: [{ devId: 9, executorId: id }],
+          instances: [
+            { ...instance, paused: false },
+            { ...instance, id: 'legacy', paused: 'invalid' },
+          ],
+          capabilities: { executorControl: true },
+          unrelated: { a: { b: { c: { d: { e: 42 } } } } },
+        },
+        owner,
+      );
+      assert.deepEqual(store.get(), result);
+      assert.deepEqual(result.current, { devId: 7, progress: { plan: { steps: [null] } } });
+      assert.deepEqual(result.currentByExecutor, {
+        [id]: { devId: 7, progress: { plan: { steps: [{ text: 'keep' }] } } },
+      });
+      assert.deepEqual(result.waiting, [{ devId: 8, executorId: id, eligibleExecutorIds: [id] }]);
+      assert.deepEqual(result.history, [{ devId: 9, executorId: id }]);
+      assert.deepEqual(result.instances, [
+        { ...instance, paused: false },
+        { ...instance, id: 'legacy' },
+      ]);
+      assert.deepEqual(result.capabilities, { executorControl: true });
+      assert.deepEqual(result.unrelated, { a: { b: { c: {} } } });
+      const legacy = store.put({ current, instances: [instance] }, owner);
+      assert.ok(!Object.hasOwn(legacy, 'currentByExecutor'));
+      assert.ok(!Object.hasOwn(legacy.instances[0], 'paused'));
+      const bounded = store.put(
+        { currentByExecutor: Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`id${i}`, null])) },
+        owner,
+      );
+      assert.equal(Object.keys(bounded.currentByExecutor).length, 40);
+      assert.throws(
+        () =>
+          store.put(
+            {
+              currentByExecutor: Object.fromEntries(
+                Array.from({ length: 40 }, (_, i) => [`id${i}`, { text: Array(100).fill('x'.repeat(2000)) }]),
+              ),
+            },
+            owner,
+          ),
+        { status: 400 },
+      );
+      assert.deepEqual(store.get(), bounded);
+    }
   } finally {
-    db.close();
+    ocw.close();
+    pack.close();
+    await rm(temp, { recursive: true, force: true });
   }
 });

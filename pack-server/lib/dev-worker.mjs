@@ -253,6 +253,11 @@ export function openWorkerSnapshot(db) {
       // Keep the existing top-level key limit and deepen only this map's run shape to match current.
       if (Object.hasOwn(snapshot, 'currentByExecutor'))
         snapshot.currentByExecutor = limitedExecutorRuns(body.currentByExecutor);
+      if (Array.isArray(snapshot.instances)) {
+        for (const run of snapshot.instances) {
+          if (run && typeof run === 'object' && typeof run.paused !== 'boolean') delete run.paused;
+        }
+      }
       const json = JSON.stringify(snapshot);
       if (json.length > MAX_TOTAL) throw bad('Снимок слишком большой');
       putRow.run(json, who.name, now);

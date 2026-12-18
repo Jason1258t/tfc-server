@@ -68,6 +68,25 @@ function limited(value, depth = 0) {
   return undefined;
 }
 
+const EXECUTOR_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+// An executor run is the shape of top-level current, nested in a bounded ID map.
+function limitedExecutorRuns(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return limited(value, 1);
+  return Object.fromEntries(
+    Object.entries(value)
+      .slice(0, 40)
+      .filter(([id]) => EXECUTOR_ID.test(id))
+      .map(([id, run]) => {
+        const bounded = limited(run, 1);
+        // A plan has a nested steps[] shape; keep its step records, not arbitrary deeper run fields.
+        const progress = bounded?.progress;
+        if (progress && Object.hasOwn(progress, 'plan')) progress.plan = limited(run.progress.plan, 2);
+        return [id, bounded];
+      })
+      .filter(([, run]) => run !== undefined),
+  );
+}
+
 export function openStore(dataDir, { packDataDir } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'dev.db'));
@@ -99,6 +118,8 @@ export function openStore(dataDir, { packDataDir } = {}) {
       const withDev = (list) =>
         list.filter((x) => x && typeof x === 'object' && Number.isInteger(x.devId) && x.devId > 0);
       const snap = limited({ ...body, waiting: withDev(waiting), history: withDev(history) });
+      if (Object.hasOwn(snap, 'currentByExecutor'))
+        snap.currentByExecutor = limitedExecutorRuns(body.currentByExecutor);
       // instances[] — реестр инстансов в живом снимке (статус, текущая задача, длина очереди).
       // Оptional: старые снимки без него читаются как есть (совместимость клиентов).
       if (body.instances !== undefined) {
@@ -106,7 +127,7 @@ export function openStore(dataDir, { packDataDir } = {}) {
         snap.instances = body.instances.map((inst) => {
           if (!inst || typeof inst !== 'object' || Array.isArray(inst))
             throw new HttpError(400, 'Каждый элемент instances — объект');
-          const { id, name, role, provider, status, current, queueLen } = inst;
+          const { id, name, role, provider, status, current, queueLen, paused } = inst;
           if (typeof id !== 'string' || !id) throw new HttpError(400, 'Инстанс instances[] нуждается в id');
           if (typeof name !== 'string' || !name) throw new HttpError(400, `Инстанс ${id}: нужно имя`);
           if (role !== 'primary' && role !== 'test') throw new HttpError(400, `Инстанс ${id}: роль primary или test`);
@@ -117,7 +138,16 @@ export function openStore(dataDir, { packDataDir } = {}) {
             throw new HttpError(400, `Инстанс ${id}: current — объект или null`);
           if (!Number.isInteger(queueLen) || queueLen < 0)
             throw new HttpError(400, `Инстанс ${id}: queueLen — целое >= 0`);
-          return { id, name, role, provider, status, current: current ?? null, queueLen };
+          return {
+            id,
+            name,
+            role,
+            provider,
+            status,
+            current: current ?? null,
+            queueLen,
+            ...(typeof paused === 'boolean' && { paused }),
+          };
         });
       }
       const json = JSON.stringify(snap);
