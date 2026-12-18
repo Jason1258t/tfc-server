@@ -230,3 +230,15 @@ npm run dev                            # http://127.0.0.1:8788, данные —
 с условием на ревизию; сбой до этого убирает загруженные части. Прежний исходник при обновлении остаётся
 в хранилище, чтобы не оборвать начатые загрузки. Списки кешируются, публикации обрабатываются последовательно
 и перечитывают библиотеку; Firestore-права браузера этим API не меняются.
+
+### Media and development attachment permissions
+
+The site still sends its Firebase ID token plus App Check (where configured).
+Recognized site accounts, including authenticated anonymous readers, retain the
+existing read-only media and dev attachment paths. The four attachment mutation
+routes require a verified site's `player: true` claim **and** player/admin role,
+or an already authorized player/admin pack key. Raw worker keys keep their
+existing read paths and separate worker-channel/print-check permissions; they
+are not attachment writers. The compatibility /dev proxy checks this policy
+before forwarding an attachment mutation. Existing admin-only explicit import
+ID/timestamp fields and download/report routes are unchanged.
