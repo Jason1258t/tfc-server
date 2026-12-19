@@ -1,0 +1,46 @@
+{
+  "name": "daily-report-delivery",
+  "contract": "DailyWorkerReport v1 delivery into Dev-отчёты (tfc-server pack-server)",
+  "description": "Входной payload и ожидаемый ответ для UI и scheduler fake. schemaVersion=1, reportKey formas daily-worker-report:v1|<TZ>|<YYYY-MM-DD>.",
+  "input": {
+    "schemaVersion": 1,
+    "key": "daily-worker-report:v1|Europe/Moscow|2026-12-19",
+    "payload": {
+      "date": "2026-12-19",
+      "timeZone": "Europe/Moscow",
+      "periodStart": "2026-12-19T00:00:00+03:00",
+      "periodEnd": "2026-12-20T00:00:00+03:00",
+      "generatedAt": "2026-12-19T06:00:00Z",
+      "provenance": { "sources": ["tracker-client", "worker-snapshot"], "coverage": "full", "sourceUnavailable": [] },
+      "totals": { "uniqueTasks": 3, "attempts": 5, "outcomes": { "completed": 3, "failed": 1, "cancelled": 1 }, "acceptance": { "confirmed": 3, "manual-pending": 1, "not-recorded": 1 } },
+      "entries": [
+        { "devId": 961, "attemptId": "961#1", "commit": null, "reason": "ok", "acceptance": "confirmed", "finishedAt": "2026-12-19T05:30:00Z" },
+        { "devId": 960, "attemptId": "960#2", "commit": null, "reason": "caveat", "acceptance": "manual-pending", "finishedAt": "2026-12-19T04:10:00Z" }
+      ],
+      "truncated": false
+    },
+    "metadata": { "source": "scheduler", "runId": "run-001" },
+    "links": ["#961", "#960", "doc:150"]
+  },
+  "output": {
+    "id": "<20-буквенный стабильный id>",
+    "reportKey": "daily-worker-report:v1|Europe/Moscow|2026-12-19",
+    "schemaVersion": 1,
+    "payload": "<тот же payload>",
+    "metadata": { "source": "scheduler", "runId": "run-001" },
+    "links": ["#961", "#960", "doc:150"],
+    "author": "<имя ключа администратора>",
+    "createdAt": "<мс>",
+    "updatedAt": "<мс>"
+  },
+  "idempotency": {
+    "sameKeySamePayload": "прежний id, existed: true",
+    "sameKeyDiffPayload": "409 без перезаписи",
+    "concurrent": "без дублей"
+  },
+  "acl": {
+    "write": "только ключ администратора",
+    "read": "закрытый контур Dev-auth (ключ любой роли или вход сайта)",
+    "guest": "401/403"
+  }
+}

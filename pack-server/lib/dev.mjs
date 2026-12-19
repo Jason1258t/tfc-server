@@ -12,6 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
+import { openDailyReports, inputFields } from './daily-reports.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
@@ -388,6 +389,7 @@ export function openDev(
       });
     },
   });
+  const dailyReports = openDailyReports(dataDir);
   /**
    * Машинный допуск по blocks: возвращает blockedReason, если у задачи есть невыполненные
    * предшественники (связи kind='blocks', где эта задача — target). Источник = предшественник.
@@ -1484,6 +1486,24 @@ export function openDev(
       const r = importLegacy(b);
       console.log(`+ dev перенос: задач ${r.tasks}, планов ${r.docs}, пропущено ${r.skipped} — ${who.name}`);
       return [200, r];
+    }
+
+    /** Операторские ежедневные сводки DailyWorkerReport v1 — закрытая идемпотентная доставка. */
+    if (res === 'daily-reports') {
+      if (!id && method === 'GET') {
+        const limit = params.get('limit') ? Number(params.get('limit')) : undefined;
+        return [200, { reports: dailyReports.list({ limit }) }];
+      }
+      if (id && !sub && method === 'GET') return [200, { report: dailyReports.getById(id) }];
+      if (!id && method === 'POST') {
+        if (who.role !== 'admin')
+          throw new HttpError(403, 'Запись ежедневной сводки — только ключом администратора');
+        const fields = inputFields(b);
+        const r = dailyReports.put(fields, who.name);
+        console.log(`+ ежедневная сводка ${r.report.id} ключ ${fields.key} ${r.existed ? 'существовала' : 'создана'} — ${who.name}`);
+        return [r.existed ? 200 : 201, { report: r.report, existed: r.existed }];
+      }
+      throw new HttpError(404, 'Нет такого адреса');
     }
 
     throw new HttpError(404, 'Нет такого адреса');
