@@ -809,21 +809,35 @@ export function openDev(
 
   const startReceiptGet = db.prepare('select * from worker_start_receipt where task_id=?');
   function readStartReceipt(id, identity, who) {
-    if (!isWorkerKey(who) || typeof who.id !== 'string' || !who.id)
-      throw new HttpError(403, 'Нужен ключ исполнителя');
+    if (!isWorkerKey(who) || typeof who.id !== 'string' || !who.id) throw new HttpError(403, 'Нужен ключ исполнителя');
     if (!/^[a-f0-9-]{36}$/.test(identity ?? '')) throw bad('Неверная идентичность запуска');
     const t = getTask(id);
     const r = startReceiptGet.get(t.id);
-    if (!r || r.principal !== who.id || r.identity !== identity || t.status !== 'doing' ||
-        t.rev !== r.committed_rev || t.project !== r.project || t.queue_generation !== r.generation ||
-        t.assignee !== r.holder || t.claim_id)
+    if (
+      !r ||
+      r.principal !== who.id ||
+      r.identity !== identity ||
+      t.status !== 'doing' ||
+      t.rev !== r.committed_rev ||
+      t.project !== r.project ||
+      t.queue_generation !== r.generation ||
+      t.assignee !== r.holder ||
+      t.claim_id
+    )
       throw new HttpError(404, 'Текущая квитанция запуска не найдена');
     return {
       task: taskView(t),
       startReceipt: {
-        schema: 1, state: 'current', devId: t.id, project: r.project, queueId: r.queue_id,
-        generation: r.generation, attempt: r.attempt, claimIdentity: r.identity,
-        holder: r.holder, committedRev: r.committed_rev,
+        schema: 1,
+        state: 'current',
+        devId: t.id,
+        project: r.project,
+        queueId: r.queue_id,
+        generation: r.generation,
+        attempt: r.attempt,
+        claimIdentity: r.identity,
+        holder: r.holder,
+        committedRev: r.committed_rev,
       },
     };
   }
@@ -850,20 +864,29 @@ export function openDev(
       throw new HttpError(409, `Воркеру запрещено брать #${t.id}`);
     // Переименование воркера не даёт права на ручной OpenCode или чужую работу.
     // Поколение защищает от снятия и повторной постановки, снимок — от выдуманного queue-id.
-    const requestedReceipt = Object.hasOwn(b.queueClaim ?? {}, 'claimIdentity') ||
-      Object.hasOwn(b.queueClaim ?? {}, 'attempt');
+    const requestedReceipt =
+      Object.hasOwn(b.queueClaim ?? {}, 'claimIdentity') || Object.hasOwn(b.queueClaim ?? {}, 'attempt');
     if (requestedReceipt) {
       const c = b.queueClaim;
       if (!isWorkerKey(who) || typeof who.id !== 'string' || !who.id || by.toLowerCase() !== 'ocworker')
         throw new HttpError(403, 'Нужен ключ исполнителя');
-      if (!/^[a-f0-9-]{36}$/.test(c.claimIdentity ?? '') ||
-          !/^[a-f0-9-]{36}$/.test(c.id ?? '') ||
-          !Number.isSafeInteger(c.attempt) || c.attempt < 1 || !t.project)
+      if (
+        !/^[a-f0-9-]{36}$/.test(c.claimIdentity ?? '') ||
+        !/^[a-f0-9-]{36}$/.test(c.id ?? '') ||
+        !Number.isSafeInteger(c.attempt) ||
+        c.attempt < 1 ||
+        !t.project
+      )
         throw bad('Неверная привязка попытки');
       if (t.status !== 'queued') {
         const existing = readStartReceipt(t.id, c.claimIdentity, who).startReceipt;
-        if (existing.queueId !== c.id || existing.generation !== c.generation || existing.attempt !== c.attempt ||
-            existing.holder !== by || (b.branch !== undefined && b.branch !== t.branch))
+        if (
+          existing.queueId !== c.id ||
+          existing.generation !== c.generation ||
+          existing.attempt !== c.attempt ||
+          existing.holder !== by ||
+          (b.branch !== undefined && b.branch !== t.branch)
+        )
           throw new HttpError(409, 'Запуск уже подтверждён для другой попытки');
         return t.id;
       }
@@ -871,7 +894,9 @@ export function openDev(
     let workerClaim = false;
     if (b.queueClaim !== undefined && t.status === 'queued') {
       const claim = b.queueClaim;
-      const snapshot = requestedReceipt ? workerSnapshot.getForExecutorAdmission(who, Date.now()) : workerSnapshot.get();
+      const snapshot = requestedReceipt
+        ? workerSnapshot.getForExecutorAdmission(who, Date.now())
+        : workerSnapshot.get();
       const entries = [
         snapshot?.current,
         ...Object.values(snapshot?.currentByExecutor ?? {}),
@@ -890,8 +915,12 @@ export function openDev(
         claim.generation === t.queue_generation &&
         snapshot?.publishedBy === who.name &&
         Date.now() - snapshot.publishedAt < 120_000 &&
-        entries.some((entry) => entry?.devId === t.id && entry.queueId === claim.id &&
-          (!requestedReceipt || (entry.queueGeneration === claim.generation && entry.project === t.project)));
+        entries.some(
+          (entry) =>
+            entry?.devId === t.id &&
+            entry.queueId === claim.id &&
+            (!requestedReceipt || (entry.queueGeneration === claim.generation && entry.project === t.project)),
+        );
       if (!workerClaim) throw new HttpError(409, `Не подтверждена запись очереди воркера для задачи #${t.id}`);
     }
     if (!workerClaim) checkOwner(t, by, b.takeover);
@@ -901,8 +930,11 @@ export function openDev(
     tx(() => {
       if (requestedReceipt) {
         const current = getTask(t.id);
-        if (current.status !== 'queued' || current.rev !== t.rev ||
-            current.queue_generation !== b.queueClaim.generation)
+        if (
+          current.status !== 'queued' ||
+          current.rev !== t.rev ||
+          current.queue_generation !== b.queueClaim.generation
+        )
           throw new HttpError(409, 'Постановка изменилась');
       }
       const br = blockedReasonFor(t.id);
@@ -913,11 +945,12 @@ export function openDev(
       if (requestedReceipt) {
         const after = getTask(t.id);
         const c = b.queueClaim;
-        db.prepare(`insert into worker_start_receipt values (?,?,?,?,?,?,?,?,?)
+        db.prepare(
+          `insert into worker_start_receipt values (?,?,?,?,?,?,?,?,?)
           on conflict(task_id) do update set principal=excluded.principal,queue_id=excluded.queue_id,
           generation=excluded.generation,attempt=excluded.attempt,identity=excluded.identity,
-          project=excluded.project,holder=excluded.holder,committed_rev=excluded.committed_rev`)
-          .run(t.id, who.id, c.id, c.generation, c.attempt, c.claimIdentity, after.project, by, after.rev);
+          project=excluded.project,holder=excluded.holder,committed_rev=excluded.committed_rev`,
+        ).run(t.id, who.id, c.id, c.generation, c.attempt, c.claimIdentity, after.project, by, after.rev);
       }
     }, requestedReceipt);
     return t.id;

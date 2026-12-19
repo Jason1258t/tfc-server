@@ -185,20 +185,47 @@ test('pack pinned admission: exact fresh signed identity and queued revision, at
   await t.test('protected exact receipt: atomic duplicate, wrong principal, and stale revision', async () => {
     const row = await create('Worker start receipt');
     const exact = {
-      id: randomUUID(), generation: row.queueGeneration, attempt: 6, claimIdentity: randomUUID(),
+      id: randomUUID(),
+      generation: row.queueGeneration,
+      attempt: 6,
+      claimIdentity: randomUUID(),
     };
     const endpoint = `tasks/${row.id}/start-receipt?claimIdentity=${exact.claimIdentity}`;
-    const claimNow = (queueClaim) => send('POST', `tasks/${row.id}/start`, {
-      by: 'ocworker', queueClaim, branch: 'feat/exact-receipt', note: 'unique receipt fixture',
-    });
+    const claimNow = (queueClaim) =>
+      send('POST', `tasks/${row.id}/start`, {
+        by: 'ocworker',
+        queueClaim,
+        branch: 'feat/exact-receipt',
+        note: 'unique receipt fixture',
+      });
     assert.equal((await send('GET', endpoint)).status, 404);
-    const snapshotEntry = { devId: row.id, queueId: exact.id, project: row.project, queueGeneration: row.queueGeneration };
+    const snapshotEntry = {
+      devId: row.id,
+      queueId: exact.id,
+      project: row.project,
+      queueGeneration: row.queueGeneration,
+    };
     assert.equal((await publish(snapshotEntry)).status, 200);
-    assert.equal((await send('POST', `tasks/${row.id}/start`, {
-      by: 'ocworker', queueClaim: exact, branch: 'feat/exact-receipt',
-    }, 'same-display')).status, 409);
+    assert.equal(
+      (
+        await send(
+          'POST',
+          `tasks/${row.id}/start`,
+          {
+            by: 'ocworker',
+            queueClaim: exact,
+            branch: 'feat/exact-receipt',
+          },
+          'same-display',
+        )
+      ).status,
+      409,
+    );
     const results = await Promise.all([claimNow(exact), claimNow(exact)]);
-    assert.deepEqual(results.map((r) => r.status), [200, 200]);
+    assert.deepEqual(
+      results.map((r) => r.status),
+      [200, 200],
+    );
     const read = await send('GET', endpoint);
     assert.equal(read.status, 200);
     assert.equal(read.startReceipt.claimIdentity, exact.claimIdentity);
@@ -209,7 +236,12 @@ test('pack pinned admission: exact fresh signed identity and queued revision, at
     assert.equal((await claimNow({ ...exact, attempt: 7 })).status, 409);
     const card = await send('GET', `tasks/${row.id}`);
     assert.equal(card.notes.filter((n) => n.text === 'unique receipt fixture').length, 1);
-    const edit = await send('PATCH', `tasks/${row.id}`, { baseRev: card.task.rev, title: 'Modified receipt task' }, 'admin');
+    const edit = await send(
+      'PATCH',
+      `tasks/${row.id}`,
+      { baseRev: card.task.rev, title: 'Modified receipt task' },
+      'admin',
+    );
     assert.equal(edit.status, 200);
     assert.equal((await send('GET', endpoint)).status, 404);
   });
