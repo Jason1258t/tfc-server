@@ -182,6 +182,38 @@ test('pack pinned admission: exact fresh signed identity and queued revision, at
   });
   assert.equal(legacyStart.status, 200, legacyStart.error);
 
+  await t.test('protected exact receipt: atomic duplicate, wrong principal, and stale revision', async () => {
+    const row = await create('Worker start receipt');
+    const exact = {
+      id: randomUUID(), generation: row.queueGeneration, attempt: 6, claimIdentity: randomUUID(),
+    };
+    const endpoint = `tasks/${row.id}/start-receipt?claimIdentity=${exact.claimIdentity}`;
+    const claimNow = (queueClaim) => send('POST', `tasks/${row.id}/start`, {
+      by: 'ocworker', queueClaim, branch: 'feat/exact-receipt', note: 'unique receipt fixture',
+    });
+    assert.equal((await send('GET', endpoint)).status, 404);
+    const snapshotEntry = { devId: row.id, queueId: exact.id, project: row.project, queueGeneration: row.queueGeneration };
+    assert.equal((await publish(snapshotEntry)).status, 200);
+    assert.equal((await send('POST', `tasks/${row.id}/start`, {
+      by: 'ocworker', queueClaim: exact, branch: 'feat/exact-receipt',
+    }, 'same-display')).status, 409);
+    const results = await Promise.all([claimNow(exact), claimNow(exact)]);
+    assert.deepEqual(results.map((r) => r.status), [200, 200]);
+    const read = await send('GET', endpoint);
+    assert.equal(read.status, 200);
+    assert.equal(read.startReceipt.claimIdentity, exact.claimIdentity);
+    assert.equal(read.startReceipt.attempt, 6);
+    assert.equal(read.startReceipt.committedRev, row.rev + 1);
+    assert.equal((await send('GET', endpoint, null, 'same-display')).status, 404);
+    assert.equal((await send('GET', endpoint, null, 'player')).status, 403);
+    assert.equal((await claimNow({ ...exact, attempt: 7 })).status, 409);
+    const card = await send('GET', `tasks/${row.id}`);
+    assert.equal(card.notes.filter((n) => n.text === 'unique receipt fixture').length, 1);
+    const edit = await send('PATCH', `tasks/${row.id}`, { baseRev: card.task.rev, title: 'Modified receipt task' }, 'admin');
+    assert.equal(edit.status, 200);
+    assert.equal((await send('GET', endpoint)).status, 404);
+  });
+
   await t.test(
     'ordinary execution binds common-pool admission to exact signed current slot and protected profile',
     async () => {
