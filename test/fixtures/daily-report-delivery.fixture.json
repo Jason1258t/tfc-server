@@ -1,0 +1,73 @@
+{
+  "name": "synthetic daily-report v1 from recovered worker builder",
+  "input": {
+    "schemaVersion": 1,
+    "key": "daily-worker-report:v1|Europe/Moscow|2026-06-15",
+    "payload": {
+      "schemaVersion": "1",
+      "reportKey": "daily-worker-report:v1|Europe/Moscow|2026-06-15",
+      "date": "2026-06-15",
+      "timeZone": "Europe/Moscow",
+      "periodStart": 1781470800000,
+      "periodEnd": 1781557200000,
+      "generatedAt": 1781560800000,
+      "provenance": {
+        "generatedAt": 1781560800000,
+        "sources": {
+          "workerStore": "ok",
+          "attemptResults": "unknown",
+          "tracker": "unknown"
+        },
+        "coverage": {
+          "tasksRead": 1,
+          "attemptsRead": 2,
+          "sourceUnavailable": ["attemptResults", "tracker"]
+        },
+        "workerVersion": "0.13.1",
+        "revision": "e9c049a"
+      },
+      "totals": {
+        "uniqueTasks": 1,
+        "attempts": 2,
+        "outcomes": {
+          "completed": 1,
+          "caveat": 0,
+          "failed": 1,
+          "cancelled": 0,
+          "unknown": 0
+        },
+        "acceptance": {
+          "confirmed": 0,
+          "manualPending": 0,
+          "notRecorded": 2
+        }
+      },
+      "entries": [
+        {
+          "devId": 1,
+          "attemptId": "1#2",
+          "commit": null,
+          "outcome": "completed",
+          "reason": "unknown",
+          "acceptance": "not-recorded",
+          "finishedAt": 1781510400000
+        },
+        {
+          "devId": 1,
+          "attemptId": "1#1",
+          "commit": null,
+          "outcome": "failed",
+          "reason": "failed",
+          "acceptance": "not-recorded",
+          "finishedAt": 1781506800000
+        }
+      ],
+      "truncated": false
+    },
+    "metadata": {
+      "source": "scheduler",
+      "runId": "fixture-1"
+    },
+    "links": ["#1", "doc:150"]
+  }
+}
