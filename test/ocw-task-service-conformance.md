@@ -2,13 +2,13 @@
 
 ## Результат
 
-| Поле | Значение |
-|------|----------|
-| Команда | `node test/ocw-task-service-conformance.mjs` |
-| Node | v24.22.3 |
-| SHA | `2374b536dc5745ebbfed314a909d111c53323d3d` |
-| Passed / Failed | 23 / 23 |
-|_EXIT code_ | `0` |
+| Поле            | Значение                                     |
+| --------------- | -------------------------------------------- |
+| Команда         | `node test/ocw-task-service-conformance.mjs` |
+| Node            | v24.22.3                                     |
+| SHA             | `2374b536dc5745ebbfed314a909d111c53323d3d`   |
+| Passed / Failed | 23 / 23                                      |
+| _EXIT code_     | `0`                                          |
 
 Все 23 проверки профиля `builtin/sqlite` пройдены.
 

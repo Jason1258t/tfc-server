@@ -23,23 +23,33 @@ import { HttpError } from '../ocw-server/lib/util.mjs';
 const dataDir = await mkdtemp(join(tmpdir(), 'ocw-task-conformance-'));
 const store = openTaskStore(dataDir);
 process.addListener('exit', () => {
-  try { store.close(); } catch {}
-  try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
+  try {
+    store.close();
+  } catch {}
+  try {
+    rmSync(dataDir, { recursive: true, force: true });
+  } catch {}
 });
 
 let total = 0;
 let passed = 0;
 
 await test('TaskService v1 builtin/sqlite conformance (23 проверки)', async (t) => {
-
   // ------------------------------------------------------------------ create
   await t.test('1. insertTask создаёт задачу: id, rev=1, state=open, все поля', () => {
     total++;
     const task = store.insertTask({
-      id: 't1', title: 'Создать задачу', body: 'тело задачи',
-      kind: 'feature', area: 'agents', priority: 2,
-      project: 'tfc-server', executor: 'ocw-server',
-      state: 'open', rev: 1, author: 'Codex',
+      id: 't1',
+      title: 'Создать задачу',
+      body: 'тело задачи',
+      kind: 'feature',
+      area: 'agents',
+      priority: 2,
+      project: 'tfc-server',
+      executor: 'ocw-server',
+      state: 'open',
+      rev: 1,
+      author: 'Codex',
     });
     assert.equal(task.id, 't1');
     assert.equal(task.rev, 1);
@@ -70,9 +80,18 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
   await t.test('3. insertTask с зависимостями dependsOn', () => {
     total++;
     store.insertTask({
-      id: 't2', title: 'Зависимая', body: '', kind: 'fix',
-      area: 'agents', priority: 1, project: 'tfc-server', executor: null,
-      state: 'open', rev: 1, author: 'Codex', dependsOn: ['t1'],
+      id: 't2',
+      title: 'Зависимая',
+      body: '',
+      kind: 'fix',
+      area: 'agents',
+      priority: 1,
+      project: 'tfc-server',
+      executor: null,
+      state: 'open',
+      rev: 1,
+      author: 'Codex',
+      dependsOn: ['t1'],
     });
     const task = store.getTask('t2');
     assert.deepEqual(task.dependsOn, ['t1']);
@@ -167,10 +186,17 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
     total++;
     const before = store.getTask('t1');
     const now = Date.now();
-    const claimed = store.claim('t1', {
-      claimId: 'claim-abc', claimHolder: 'ocw-server', claimTtl: 600000,
-      claimExpiresAt: now + 600000, executor: 'ocw-server',
-    }, now);
+    const claimed = store.claim(
+      't1',
+      {
+        claimId: 'claim-abc',
+        claimHolder: 'ocw-server',
+        claimTtl: 600000,
+        claimExpiresAt: now + 600000,
+        executor: 'ocw-server',
+      },
+      now,
+    );
     assert.equal(claimed.state, 'claimed');
     assert.equal(claimed.claimId, 'claim-abc');
     assert.equal(claimed.claimHolder, 'ocw-server');
@@ -184,10 +210,17 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
     total++;
     const before = store.getTask('t1');
     const now = Date.now();
-    const heartbeated = store.claim('t1', {
-      claimId: 'claim-abc', claimHolder: 'ocw-server', claimTtl: 600000,
-      claimExpiresAt: now + 600000, executor: 'ocw-server',
-    }, now);
+    const heartbeated = store.claim(
+      't1',
+      {
+        claimId: 'claim-abc',
+        claimHolder: 'ocw-server',
+        claimTtl: 600000,
+        claimExpiresAt: now + 600000,
+        executor: 'ocw-server',
+      },
+      now,
+    );
     assert.equal(heartbeated.state, 'claimed');
     assert.equal(heartbeated.claimId, 'claim-abc');
     assert.equal(heartbeated.rev, before.rev + 1);
@@ -199,7 +232,8 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
     total++;
     const before = store.getTask('t1');
     const finished = store.clearClaimFields('t1', 'finished', Date.now(), before.rev, {
-      doneAt: Date.now(), result: { status: 'ok' },
+      doneAt: Date.now(),
+      result: { status: 'ok' },
     });
     assert.equal(finished.state, 'finished');
     assert.equal(finished.claimId, null);
@@ -213,11 +247,23 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
   await t.test('16. release: clearClaimFields state=open, claim очищен (новая задача t3)', () => {
     total++;
     store.insertTask({
-      id: 't3', title: 'Для релиза', body: '', kind: 'docs',
-      area: 'agents', priority: 1, project: 'tfc-server', executor: null,
-      state: 'open', rev: 1, author: 'Codex',
+      id: 't3',
+      title: 'Для релиза',
+      body: '',
+      kind: 'docs',
+      area: 'agents',
+      priority: 1,
+      project: 'tfc-server',
+      executor: null,
+      state: 'open',
+      rev: 1,
+      author: 'Codex',
     });
-    const claimed = store.claim('t3', { claimId: 'claim-rel', claimHolder: 'ocw-server', claimTtl: 600000 }, Date.now());
+    const claimed = store.claim(
+      't3',
+      { claimId: 'claim-rel', claimHolder: 'ocw-server', claimTtl: 600000 },
+      Date.now(),
+    );
     assert.equal(claimed.state, 'claimed');
     const released = store.clearClaimFields('t3', 'open', Date.now(), claimed.rev);
     assert.equal(released.state, 'open');
@@ -241,9 +287,13 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
   await t.test('18. чек-лист: updateTask добавляет пункт, rev +1', () => {
     total++;
     const before = store.getTask('t1');
-    const updated = store.updateTask('t1', {
-      checklist: [...(before.checklist ?? []), { id: 'c1', text: 'Проверить конформ-тест', done: false }],
-    }, before.rev);
+    const updated = store.updateTask(
+      't1',
+      {
+        checklist: [...(before.checklist ?? []), { id: 'c1', text: 'Проверить конформ-тест', done: false }],
+      },
+      before.rev,
+    );
     assert.equal(updated.rev, before.rev + 1);
     assert.equal(updated.checklist.length, 1);
     assert.equal(updated.checklist[0].text, 'Проверить конформ-тест');
@@ -293,8 +343,12 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
   await t.test('22. insertArtifact создаёт запись артефакта, возвращает поля', () => {
     total++;
     const art = store.insertArtifact('t1', {
-      file_id: 'f1', name: 'report.md', mime: 'text/markdown',
-      sha256: 'abc123', size: 1024, author: 'Codex',
+      file_id: 'f1',
+      name: 'report.md',
+      mime: 'text/markdown',
+      sha256: 'abc123',
+      size: 1024,
+      author: 'Codex',
     });
     assert.equal(art.task_id, 't1');
     assert.equal(art.file_id, 'f1');
@@ -313,9 +367,11 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
     const key = 'idem-' + randomBytes(16).toString('hex');
     const now = Date.now();
     store.idempotencyPut(key, {
-      operation: 'create', task_id: 't1',
+      operation: 'create',
+      task_id: 't1',
       result: { id: 't1', rev: 1 },
-      createdAt: now, expiresAt: now + 86400000,
+      createdAt: now,
+      expiresAt: now + 86400000,
     });
     const cached = store.idempotencyGet(key);
     assert.ok(cached);
@@ -327,7 +383,6 @@ await test('TaskService v1 builtin/sqlite conformance (23 проверки)', as
     assert.deepEqual(cachedAgain, cached);
     passed++;
   });
-
 });
 
 // ------------------------------------------------------------------ итог
