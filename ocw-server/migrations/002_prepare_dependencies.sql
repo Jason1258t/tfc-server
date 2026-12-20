@@ -366,6 +366,13 @@ begin
 end;
 $$;
 
+-- Новые Supabase проекты больше не получают неявные grants для public.
+-- Data API и SECURITY INVOKER RPC доступны серверной роли по явному allowlist.
+grant select, insert, update on table public.ts_tasks, public.ts_idempotency to service_role;
+grant select, insert on table public.ts_notes, public.ts_docs, public.ts_artifacts to service_role;
+grant select on table public.ts_meta to service_role;
+grant usage on sequence public.ts_notes_id_seq, public.ts_docs_id_seq, public.ts_artifacts_id_seq to service_role;
+
 -- RPC доступны только серверу; прямой браузерный вызов не обходит OCW API.
 do $$ declare f record; begin
   for f in select p.oid::regprocedure as signature from pg_proc p join pg_namespace n on n.oid=p.pronamespace
