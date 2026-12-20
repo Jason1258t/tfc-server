@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { inputFields } from '../pack-server/lib/daily-reports.mjs';
+import { openKeys } from '../pack-server/lib/keys.mjs';
+import { DAILY_REPORT_AUTH_HEADER, openDailyReportKeys } from '../pack-server/lib/daily-report-keys.mjs';
+import { proxyDev } from '../pack-server/lib/ocw-proxy.mjs';
 
 const { input } = JSON.parse(
   await readFile(new URL('./fixtures/daily-report-delivery.fixture.json', import.meta.url), 'utf8'),
@@ -41,11 +46,53 @@ test('validates exact producer envelope; rejects unknown, malformed or oversized
   }
 });
 
+test('legacy compatibility proxy never forwards the dedicated credential header', async (t) => {
+  const listen = async (server) => {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    return `http://127.0.0.1:${server.address().port}`;
+  };
+  const seen = [];
+  const upstream = await listen(
+    createHttpServer((req, res) => {
+      seen.push({
+        path: req.url,
+        authorization: req.headers.authorization,
+        scoped: req.headers[DAILY_REPORT_AUTH_HEADER],
+      });
+      req.resume();
+      res.writeHead(401, { 'Content-Type': 'application/json' }).end('{}');
+    }),
+  );
+  const gateway = await listen(
+    createHttpServer((req, res) => {
+      void proxyDev(req, res, upstream);
+    }),
+  );
+  const response = await fetch(`${gateway}/dev/daily-reports`, {
+    method: 'POST',
+    headers: {
+      [DAILY_REPORT_AUTH_HEADER]: `Bearer tfc_daily_000000000000_${'x'.repeat(43)}`,
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+  assert.equal(response.status, 401);
+  assert.deepEqual(seen, [{ path: '/dev/daily-reports', authorization: undefined, scoped: undefined }]);
+});
+
 const encode = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
 
 test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe retry after restart', async (t) => {
   const temp = await mkdtemp(join(tmpdir(), 'daily-reports-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
+  const transfer = await mkdtemp(join(tmpdir(), 'daily-test-transfer-'));
+  t.after(() => rm(transfer, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../pack-server/cli.mjs', import.meta.url));
+  const runCli = (...args) =>
+    promisify(execFile)(process.execPath, [cli, 'daily-report-key', ...args], {
+      env: { DATA_DIR: temp, PATH: process.env.PATH },
+    });
   const keys = ['admin', 'player', 'worker'].map((role) => ({
     id: role,
     role,
@@ -101,9 +148,16 @@ test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe r
           FIREBASE_PROJECT_ID: 'daily-local',
           APP_CHECK_PROJECT_NUMBER: '24680',
         },
-        stdio: 'ignore',
+        stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
+    let log = '';
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8');
+      stream.on('data', (text) => {
+        if (log.length < 65_536) log += text;
+      });
+    }
     let closed = false;
     const exited = new Promise((resolve) => child.once('exit', resolve));
     const stop = async () => {
@@ -114,11 +168,22 @@ test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe r
       }
     };
     t.after(stop);
-    async function send(url, { method = 'GET', token, data, attestation = appCheck } = {}) {
+    async function send(
+      url,
+      {
+        method = 'GET',
+        token,
+        data,
+        attestation = appCheck,
+        scoped = token?.startsWith('tfc_daily_'),
+        ordinary = null,
+      } = {},
+    ) {
       const http = await fetch(`http://127.0.0.1:${port}${url}`, {
         method,
         headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(token ? { [scoped ? 'X-TFC-Daily-Report-Authorization' : 'Authorization']: `Bearer ${token}` } : {}),
+          ...(ordinary !== null ? { Authorization: `Bearer ${ordinary}` } : {}),
           ...(token?.includes('.') && attestation ? { 'X-Firebase-AppCheck': attestation } : {}),
           ...(data ? { 'Content-Type': 'application/json' } : {}),
         },
@@ -136,11 +201,67 @@ test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe r
         await sleep(20);
       }
     }
-    return { send, stop };
+    return { send, stop, log: () => log };
   }
   const path = '/dev/daily-reports';
-  const { send, stop } = await launch();
+  const { send, stop, log } = await launch();
   const post = (sender, token, data = input) => sender(path, { method: 'POST', token, data });
+  const missing = `tfc_daily_000000000000_${'a'.repeat(43)}`;
+  assert.equal((await post(send, missing))[0], 401);
+
+  const output = join(transfer, 'fixture-delivery');
+  const issue = await runCli('add', 'Synthetic delivery', '--out', output, '--ttl-days', '1');
+  const scoped = (await readFile(output, 'utf8')).trim();
+  assert.match(scoped, /^tfc_daily_[a-f0-9]{12}_[A-Za-z0-9_-]{43}$/);
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+  assert.ok(!issue.stdout.includes(scoped) && !issue.stderr.includes(scoped), 'one-time secret leaked in CLI');
+  assert.match(issue.stdout, /[a-f0-9]{12}/);
+  const registry = openDailyReportKeys(temp);
+  const [record] = await registry.list();
+  assert.equal(record.name, 'Synthetic delivery');
+  assert.equal(Date.parse(record.expiresAt) - Date.parse(record.createdAt), 86_400_000);
+  const storedPath = join(temp, 'daily-report-delivery-keys', `${record.id}.json`);
+  assert.ok(!(await readFile(storedPath, 'utf8')).includes(scoped));
+  assert.equal(await openKeys(temp).check(`Bearer ${scoped}`), null, 'legacy key registry must not see the identity');
+  assert.ok(!(await runCli('list')).stdout.includes(scoped));
+  assert.equal((await send(path, { method: 'POST', data: input, token: scoped, scoped: false }))[0], 403);
+  assert.equal((await send(path, { method: 'POST', data: input, token: scoped, ordinary: 'fixture-admin' }))[0], 403);
+  assert.equal((await send(path, { method: 'POST', data: input, token: 'fixture-admin', scoped: true }))[0], 401);
+
+  await assert.rejects(() => runCli('add', 'Synthetic delivery', '--out', output), 'must not overwrite escrow');
+  for (const [pathname, method] of [
+    [path, 'GET'],
+    [path, 'PUT'],
+    [path, 'OPTIONS'],
+    [`${path}?fixture=1`, 'POST'],
+    [`${path}/`, 'POST'],
+    ['/dev//daily-reports', 'POST'],
+    ['/dev/tasks', 'POST'],
+    ['/dev/worker', 'GET'],
+    ['/dev/worker/executors/main/pause', 'POST'],
+    ['/auth/me', 'GET'],
+    ['/admin/keys', 'GET'],
+    ['/health', 'GET'],
+  ])
+    assert.equal((await send(pathname, { method, token: scoped }))[0], 403, `${method} ${pathname}`);
+  const original = JSON.parse(await readFile(storedPath, 'utf8'));
+  const yesterday = Date.now() - 172_800_000;
+  const [badRow, expiredRow] = [
+    { ...original, role: 'admin' },
+    {
+      ...original,
+      createdAt: new Date(yesterday).toISOString(),
+      expiresAt: new Date(yesterday + 86_400_000).toISOString(),
+    },
+  ];
+  for (const invalid of [badRow, expiredRow, { ...original, fallbackRole: 'worker' }]) {
+    await writeFile(storedPath, JSON.stringify(invalid), { mode: 0o600 });
+    assert.equal((await post(send, scoped))[0], 401);
+  }
+  await writeFile(storedPath, JSON.stringify(original), { mode: 0o600 });
+  await chmod(storedPath, 0o644);
+  assert.equal((await post(send, scoped))[0], 401);
+  await chmod(storedPath, 0o600);
   for (const token of ['fixture-player', 'fixture-worker', sitePlayer, siteAdminOnly]) {
     assert.equal((await send(path, { token }))[0], 403);
     assert.equal((await post(send, token))[0], 403);
@@ -157,7 +278,7 @@ test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe r
   });
   assert.equal(made[0], 201);
   assert.equal(made[1].task.id, 1);
-  const sends = await Promise.all(Array.from({ length: 5 }, () => post(send, 'fixture-admin')));
+  const sends = await Promise.all(Array.from({ length: 5 }, () => post(send, scoped)));
   assert.equal(sends.filter(([status]) => status === 201).length, 1);
   assert.equal(sends.filter(([status]) => status === 200).length, 4);
   const id = sends[0][1].report.id;
@@ -226,6 +347,7 @@ test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe r
   assert.equal((await send(`${path}/${id}/extra`, { token: operator }))[0], 404);
   assert.equal((await send(`${path}/xxxxxxxxxxxxxxxxxxxx`, { token: operator }))[0], 404);
   assert.equal((await send(`${path}/${id}`, { token: sitePlayer }))[0], 403);
+  assert.equal((await send(`${path}/${id}`, { token: scoped }))[0], 403);
 
   // Backfilled historical dates do not reorder the portal by commit time.
   const earlier = structuredClone(input);
@@ -244,10 +366,17 @@ test('local HTTP/SQLite: operator-only typed portal, service receipt, and safe r
   );
 
   await stop();
+  assert.ok(!log().includes(scoped), 'scope secret leaked in Pack logs');
   const next = await launch();
-  const retry = await post(next.send, 'fixture-admin');
+  const retry = await post(next.send, scoped);
   assert.deepEqual(retry, [200, { report: { id }, existed: true }]);
   const [, reloaded] = await next.send(`${path}/${id}`, { token: operator });
   assert.deepEqual(reloaded, detail);
+  const revoked = await runCli('revoke', record.id);
+  assert.ok(!revoked.stdout.includes(scoped) && !revoked.stderr.includes(scoped));
+  assert.equal((await post(next.send, scoped))[0], 401);
+  assert.equal((await next.send(path, { token: operator }))[0], 200);
+  assert.equal((await post(next.send, 'fixture-admin'))[0], 200);
   await next.stop();
+  assert.ok(!next.log().includes(scoped), 'scope secret leaked in Pack logs after restart');
 });
