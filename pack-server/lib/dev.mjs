@@ -12,6 +12,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
+import { openDailyReports, inputFields } from './daily-reports.mjs';
+import { summarizeDailyReport, describeDailyReport } from './daily-report-contract.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
@@ -394,6 +396,8 @@ export function openDev(
       });
     },
   });
+  let dailyReports;
+  const dailyStore = () => (dailyReports ??= openDailyReports(dataDir));
   /**
    * Машинный допуск по blocks: возвращает blockedReason, если у задачи есть невыполненные
    * предшественники (связи kind='blocks', где эта задача — target). Источник = предшественник.
@@ -1199,6 +1203,25 @@ export function openDev(
    */
   async function route(method, parts, params, body, who) {
     const b = body ?? {};
+    if (parts[0] === 'daily-reports') {
+      if (!who) throw new HttpError(401, 'Нужен вход в Dev');
+      if (parts.length === 1 && method === 'POST') {
+        if (who.via !== 'key' || !isExecutorControlAdmin(who))
+          throw new HttpError(403, 'Запись сводки — только ключом администратора');
+        const fields = inputFields(b);
+        const { report, existed } = dailyStore().put(fields, who.name);
+        return [existed ? 200 : 201, { report: { id: report.id }, existed }];
+      }
+      if (!isExecutorControlAdmin(who)) throw new HttpError(403, 'Сводки доступны оператору');
+      if (parts.length === 1 && method === 'GET') {
+        const limit = params.get('limit') ? Number(params.get('limit')) : undefined;
+        return [200, { reports: dailyStore().list({ limit }).map(summarizeDailyReport) }];
+      }
+      const [, id] = parts;
+      if (parts.length === 2 && /^[A-Za-z0-9]{20}$/.test(id) && method === 'GET')
+        return [200, { report: describeDailyReport(dailyStore().getById(id), (taskId) => q.task.get(taskId)) }];
+      throw new HttpError(404, 'Нет такого адреса');
+    }
     const by = typeof b.by === 'string' && b.by.trim().length >= 2 && b.by.length <= 24 ? b.by.trim() : who.name;
     const [res, id, sub] = parts;
 
@@ -1586,5 +1609,14 @@ export function openDev(
     throw new HttpError(404, 'Нет такого адреса');
   }
 
-  return { route, files, sessions, getTask, close: () => db.close() };
+  return {
+    route,
+    files,
+    sessions,
+    getTask,
+    close: () => {
+      dailyReports?.close();
+      db.close();
+    },
+  };
 }
