@@ -14,6 +14,7 @@ import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
 import { openDailyReports, inputFields } from './daily-reports.mjs';
 import { summarizeDailyReport, describeDailyReport } from './daily-report-contract.mjs';
+import { DAILY_REPORT_WRITER } from './daily-report-keys.mjs';
 import { HttpError } from './util.mjs';
 import { CHECKS_SCHEMA, openChecks, rejectUnknown } from './dev-checks.mjs';
 import { openDevFiles } from './dev-files.mjs';
@@ -1206,8 +1207,9 @@ export function openDev(
     if (parts[0] === 'daily-reports') {
       if (!who) throw new HttpError(401, 'Нужен вход в Dev');
       if (parts.length === 1 && method === 'POST') {
-        if (who.via !== 'key' || !isExecutorControlAdmin(who))
-          throw new HttpError(403, 'Запись сводки — только ключом администратора');
+        const scoped = who.via === 'daily-report-key' && who.role === DAILY_REPORT_WRITER;
+        const admin = who.via === 'key' && isExecutorControlAdmin(who);
+        if (!scoped && !admin) throw new HttpError(403, 'Нужен служебный ключ сводок или ключ администратора');
         const fields = inputFields(b);
         const { report, existed } = dailyStore().put(fields, who.name);
         return [existed ? 200 : 201, { report: { id: report.id }, existed }];

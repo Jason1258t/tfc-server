@@ -12,7 +12,8 @@ import { HttpError, readJson, writeJsonAtomic } from './util.mjs';
 export const ROLES = ['player', 'admin', 'worker'];
 const NAME_RE = /^[\p{L}\p{N}_ .-]{2,32}$/u;
 
-const hashKey = (key) => createHash('sha256').update(String(key)).digest('hex');
+export const hashKey = (key) => createHash('sha256').update(String(key)).digest('hex');
+export const newKeySecret = () => randomBytes(32).toString('base64url');
 
 export function openKeys(dataDir) {
   const file = path.join(dataDir, 'keys.json');
@@ -59,7 +60,7 @@ export function openKeys(dataDir) {
       if (!NAME_RE.test(name)) throw new HttpError(400, 'Имя ключа — 2–32 символа: буквы, цифры, пробел, _ . -');
       if (!ROLES.includes(role)) throw new HttpError(400, `Роль — ${ROLES.join(' или ')}`);
       await load();
-      const key = `tfc_${randomBytes(32).toString('base64url')}`;
+      const key = `tfc_${newKeySecret()}`;
       const rec = {
         id: randomBytes(6).toString('hex'),
         name,

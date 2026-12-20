@@ -87,6 +87,12 @@ import { openJobs, PUBLISH } from './lib/jobs.mjs';
 import { deploymentsOf } from './lib/datapacks.mjs';
 import { changeDatapacks, snapshotDatapacks } from './lib/datapack-deployment.mjs';
 import { openKeys } from './lib/keys.mjs';
+import {
+  DAILY_REPORT_AUTH_HEADER,
+  isDailyReportCredential,
+  isDailyReportWrite,
+  openDailyReportKeys,
+} from './lib/daily-report-keys.mjs';
 import { openSite } from './lib/site.mjs';
 import { openSiteLogins } from './lib/site-login.mjs';
 import { openStore } from './lib/store.mjs';
@@ -114,6 +120,7 @@ const config = {
 const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
+const dailyReportKeys = openDailyReportKeys(config.dataDir);
 const dev = openDev(config.dataDir, {
   workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
   files: {
@@ -434,6 +441,21 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  // The legacy proxy forwards standard Authorization but never the dedicated header.
+  if (Object.hasOwn(req.headers, DAILY_REPORT_AUTH_HEADER)) {
+    if (!isDailyReportWrite(req) || Object.hasOwn(req.headers, 'authorization'))
+      throw new HttpError(403, 'Служебный ключ разрешает только отдельную доставку сводки');
+    const who = await dailyReportKeys.check(req.headers[DAILY_REPORT_AUTH_HEADER]);
+    if (!who) throw new HttpError(401, 'Ключ сводок не принят');
+    const body = await readJsonBody(req, 96 * 1024);
+    const [status, out] = await dev.route('POST', ['daily-reports'], new URLSearchParams(), body, {
+      ...who,
+      via: 'daily-report-key',
+    });
+    return json(res, status, out);
+  }
+  if (isDailyReportCredential(req.headers.authorization))
+    throw new HttpError(403, 'Служебный ключ сводок не допускается в общем заголовке');
   const url = new URL(req.url ?? '/', 'http://x');
   const parts = url.pathname.split('/').filter(Boolean);
   const route = `${req.method} /${parts[0] ?? ''}${parts[1] ? `/${parts[1]}` : ''}`;
