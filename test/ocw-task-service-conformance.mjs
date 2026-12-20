@@ -12,7 +12,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +29,6 @@ process.addListener('exit', () => {
 
 let total = 0;
 let passed = 0;
-let failed = 0;
 
 await test('TaskService v1 builtin/sqlite conformance (23 проверки)', async (t) => {
 
