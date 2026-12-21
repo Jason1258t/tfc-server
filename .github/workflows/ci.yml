@@ -29,3 +29,4 @@ jobs:
           test/attachment-write-policy.test.mjs
           test/artifact-only-admission.test.mjs
           test/daily-reports.test.mjs
+          test/attempt-reconciliation.test.mjs

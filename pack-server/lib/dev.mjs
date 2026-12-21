@@ -26,6 +26,7 @@ import {
   workerOpencodeUpdate,
 } from './dev-worker.mjs';
 import { openSessionChannel } from './dev-session.mjs';
+import { openAttemptReconciliation } from './attempt-reconciliation.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
 const emit = process.emitWarning;
@@ -273,6 +274,9 @@ export function openDev(
   dataDir,
   {
     backupDays = 14,
+    // Internal paired-rollout seam, intentionally not configured in server.mjs.
+    verifyReconciliationAuthority,
+    authorizeReconciliationController,
     /** Ник агента очереди OpenCode Worker: в queued задача принадлежит ему */
     workerNick = 'OpenCode',
     files: fileLimits = { maxFile: 50 * 1024 ** 2, maxTotal: 5 * 1024 ** 3, minFree: 1024 ** 3 },
@@ -847,6 +851,89 @@ export function openDev(
     };
   }
 
+  const attemptReconciliation = openAttemptReconciliation({
+    db,
+    tx,
+    checks,
+    getTask,
+    readStartReceipt,
+    setStatus,
+    getFreshSnapshot: workerSnapshot.getForExecutorAdmission,
+    verifyAuthority: verifyReconciliationAuthority,
+  });
+
+  function routeAttemptReconciliation(method, parts, params, b, who) {
+    // The production composition provides neither callback. A Pack worker/admin key by itself
+    // must not become controller authority by using this route, or by supplying "by".
+    const notFound = () => new HttpError(404, 'Нет такого адреса');
+    if (!attemptReconciliation || typeof authorizeReconciliationController !== 'function') throw notFound();
+    if (who?.role !== 'worker' || !isWorkerKey(who) || authorizeReconciliationController(who) !== true)
+      throw new HttpError(403, 'Нужна выделенная идентичность контроллера сверки');
+
+    const [resource, id, action] = parts;
+    if (resource === 'worker' && parts.length === 2 && method === 'GET' && ![...params].length)
+      return [200, { reconciliation: { version: 1, exactStartReceipt: true, terminalReceipt: true } }];
+    if (resource !== 'tasks' || parts.length !== 3 || !/^[1-9]\d*$/.test(id ?? '') || !Number.isSafeInteger(Number(id)))
+      throw notFound();
+    const devId = Number(id);
+    const one = (key) => params.getAll(key).length === 1 && [...params].length === 1;
+    if (action === 'reconcile-start' && method === 'POST' && ![...params].length) {
+      // The versioned URL is intentional: an older Pack must 404, never fall back to a
+      // generic start that might ignore fields intended to fence admission.
+      rejectUnknown(b, ['branch', 'queueClaim', 'executorId', 'profileId', 'baseRev']);
+      const c = b.queueClaim;
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+      if (
+        !c ||
+        Object.keys(c).sort().join(',') !== 'attempt,claimIdentity,generation,id' ||
+        !uuid.test(c.id ?? '') ||
+        !uuid.test(c.claimIdentity ?? '') ||
+        !Number.isSafeInteger(c.generation) ||
+        c.generation < 1 ||
+        !Number.isSafeInteger(c.attempt) ||
+        c.attempt < 1 ||
+        !Number.isSafeInteger(b.baseRev) ||
+        b.baseRev < 1 ||
+        !['main', 'freellmapi'].includes(b.executorId) ||
+        !/^[a-z][a-z0-9-]{0,47}$/.test(b.profileId ?? '')
+      )
+        throw bad('Не подтверждены поля назначения сверяемой попытки');
+      return tx(() => {
+        const card = getTask(devId);
+        const snapshot = workerSnapshot.getForExecutorAdmission(who, Date.now());
+        const selected = snapshot?.currentByExecutor?.[b.executorId];
+        const other = b.executorId === 'main' ? 'freellmapi' : 'main';
+        const competing = snapshot?.currentByExecutor?.[other];
+        if (
+          card.status !== 'queued' ||
+          card.rev !== b.baseRev ||
+          !card.project ||
+          !snapshot?.currentByExecutor ||
+          !Object.hasOwn(snapshot.currentByExecutor, other) ||
+          selected?.devId !== devId ||
+          selected.queueId !== c.id ||
+          selected.queueGeneration !== c.generation ||
+          selected.project !== card.project ||
+          selected.trackerRev !== b.baseRev ||
+          selected.executorId !== b.executorId ||
+          selected.executionProfileId !== b.profileId ||
+          competing?.devId === devId ||
+          competing?.queueId === c.id
+        )
+          throw new HttpError(409, 'Текущая постановка или исполнитель изменились');
+        startTask(devId, { branch: b.branch, queueClaim: c }, 'ocworker', who);
+        return [200, readStartReceipt(devId, c.claimIdentity, who)];
+      }, true);
+    }
+    if (action === 'reconciliation-fence' && method === 'GET' && one('claimIdentity'))
+      return [200, { fence: attemptReconciliation.fence(devId, who, params.get('claimIdentity')) }];
+    if (action === 'reconcile-attempt' && method === 'POST' && ![...params].length)
+      return [200, { receipt: attemptReconciliation.reconcile(devId, who, b) }];
+    if (action === 'reconcile-receipt' && method === 'GET' && one('completionId'))
+      return [200, { receipt: attemptReconciliation.read(devId, who, params.get('completionId')) }];
+    throw notFound();
+  }
+
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who) {
     rejectUnknown(b, [
@@ -1226,6 +1313,11 @@ export function openDev(
     }
     const by = typeof b.by === 'string' && b.by.trim().length >= 2 && b.by.length <= 24 ? b.by.trim() : who.name;
     const [res, id, sub] = parts;
+    const reconciliationRoute =
+      (res === 'worker' && id === 'reconciliation-capability') ||
+      (res === 'tasks' &&
+        ['reconcile-start', 'reconciliation-fence', 'reconcile-attempt', 'reconcile-receipt'].includes(sub));
+    if (reconciliationRoute) return routeAttemptReconciliation(method, parts, params, b, who);
 
     const linked = links.route(method, res, params, b, by);
     if (linked) return linked;
@@ -1613,6 +1705,7 @@ export function openDev(
 
   return {
     route,
+    attemptReconciliation,
     files,
     sessions,
     getTask,
