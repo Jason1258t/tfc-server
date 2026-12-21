@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { openPinnedOrdinaryCheck } from './ordinary-check-approval.mjs';
 import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
@@ -280,6 +281,7 @@ export function openDev(
     verifyReconciliationAuthority,
     ordinaryLaunchControl = false,
     ordinaryEvidenceKeys,
+    ordinaryCheckPolicy,
     authorizeReconciliationController,
     authorizeReconciliationControl,
     scopedReconciliation,
@@ -876,6 +878,7 @@ export function openDev(
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
   const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
+  const approveCheck = ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -1435,6 +1438,12 @@ export function openDev(
     }
     const by = typeof b.by === 'string' && b.by.trim().length >= 2 && b.by.length <= 24 ? b.by.trim() : who.name;
     const [res, id, sub] = parts;
+    if (res === 'tasks' && sub === 'reconciliation-check') {
+      if (!approveCheck || method !== 'POST' || parts.length !== 3 || [...params].length)
+        throw new HttpError(404, 'Нет такого адреса');
+      rejectUnknown(b, ['scope', 'signature']);
+      return [200, approveCheck(who, id, b)];
+    }
     const reconciliationRoute =
       (res === 'worker' && id === 'reconciliation-capability') ||
       (res === 'tasks' &&

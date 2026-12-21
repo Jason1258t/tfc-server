@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
 import { verify } from 'node:crypto';
+import { checkPinnedAcceptance } from './ordinary-check-approval.mjs';
 import { ordinaryTerminalVerifier } from './ordinary-terminal-proof.mjs';
 
 const roles = ['controller', 'witness'];
@@ -66,6 +67,7 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
     const proof = policy(binding);
     if (!proof) return null;
     const witness = read('witness', binding.completionId);
+    checkPinnedAcceptance(db, keys, binding, witness);
     const controllerRecord = read('controller', binding.completionId);
     return {
       ...proof,

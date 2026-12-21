@@ -83,3 +83,11 @@ An immediate SQLite transaction verifies the signature, consumed launch, live ow
 ## Signed evidence transport
 
 Only an isolated v3 controller with both authorization checks and explicitly pinned distinct Ed25519 public keys advertises `evidence: signed-pair-v1`. The built-in verifier and an external verification callback are mutually exclusive. Production does not supply these keys. The controller relays each signed envelope unchanged to `POST tasks/{id}/reconciliation-evidence`. The source selects a pinned verification key, never a caller-provided key. The server checks the current receipt, consumed invocation, principal, fence, latest report since launch and unarmed control inside one immediate transaction. One statement yields no proof. A matching pair returns the earlier deadline. An inconsistent second statement rolls back. Exact replay cannot extend the deadline. Publication cannot change task status. Terminal reconciliation checks the ledger again.
+
+## Operator approval in the isolated signed profile
+
+Supplying ordinaryCheckPolicy with the two public keys before launch pins one queue attempt, invocation, project, revision, branch, controller, operator, criterion, source commit and expected artifact digest in dev.db. Only the designated authenticated administrator can POST the witness ticket to tasks/{id}/reconciliation-check. Request fields cannot select a different policy. The operation marks one item and records the signed receipt. It never sets the task status.
+
+Once this database uses pinned acceptance, unpinned pairs cannot authorize a terminal transition. Reopening without the operator route retains the pin. A successful pair requires the current sole completed item, a matching operator receipt and witness signature, and the same artifact and report in the terminal evidence. Production supplies no policy.
+
+Any later checklist edit invalidates the operator receipt for terminal acceptance, including undo followed by a new mark. The invalidation survives process restart.

@@ -1,4 +1,4 @@
-import { verify } from 'node:crypto';
+import { createHash, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { openChecks } from './dev-checks.mjs';
 import { isExecutorControlAdmin } from './dev-worker.mjs';
@@ -7,6 +7,11 @@ import { HttpError } from './util.mjs';
 const conflict = () => {
   throw new HttpError(409, 'Пункт или разрешение приёмки изменились');
 };
+
+function requireOperator(who, operatorId) {
+  if (!who || who.via !== 'key' || !isExecutorControlAdmin(who) || who.id !== operatorId || !who.name)
+    throw new HttpError(403, 'Нужен назначенный оператор приёмки');
+}
 
 // Внутренняя операция для отдельного профиля. Оператор установлен до получения подписи.
 export function openOrdinaryCheck(db, { controller, witness, operatorId, principal, branch, criterion }) {
@@ -34,8 +39,7 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
       and s.holder=? and s.committed_rev=? and s.project=? and l.invocation=? and l.consumed>0
       and l.closed is null and c.revoked_at is null and c.completion_id is null`);
   return (who, expected, approval) => {
-    if (!who || who.via !== 'key' || !isExecutorControlAdmin(who) || who.id !== operatorId || !who.name)
-      throw new HttpError(403, 'Нужен назначенный оператор приёмки');
+    requireOperator(who, operatorId);
     const { scope, signature } = approval ?? {};
     if (!scope || typeof signature !== 'string' || signature.length !== 88) conflict();
     const payload = JSON.stringify(scope);
@@ -95,12 +99,12 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
         conflict();
       const now = Date.now();
       if (issuedAt > now || validUntil <= now) conflict();
+      const applied = checks.apply(row, { done: [1] }, who.name);
+      if (!isDeepStrictEqual(applied.done, [1]) || Date.now() >= validUntil) conflict();
       const saved = db
         .prepare('insert into ordinary_check_receipt values(?,?,?,?,?,?,?) on conflict do nothing')
         .run(r.claimIdentity, binding.invocation, r.devId, who.id, payload, bytes, now);
       if (saved.changes !== 1) conflict();
-      const applied = checks.apply(row, { done: [1] }, who.name);
-      if (!isDeepStrictEqual(applied.done, [1]) || Date.now() >= validUntil) conflict();
       db.exec('commit');
       return { applied };
     } catch (error) {
@@ -108,4 +112,171 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
       throw error;
     }
   };
+}
+
+// Политика изолированного оператора задаётся отдельно от запроса и от ключей доказательств.
+export function openPinnedOrdinaryCheck(db, keys, policy) {
+  const {
+    operatorId,
+    principal,
+    branch,
+    criterion,
+    devId,
+    project,
+    queueId,
+    generation,
+    attempt,
+    baseRev,
+    invocation,
+    commit,
+    artifact,
+  } = policy;
+  if (
+    !keys ||
+    ![devId, generation, attempt, baseRev].every((n) => Number.isSafeInteger(n) && n > 0) ||
+    ![project, queueId, invocation, commit, artifact].every((s) => typeof s === 'string' && s.trim()) ||
+    !/^[a-f0-9]{40}$/.test(commit) ||
+    !/^[a-f0-9]{64}$/.test(artifact)
+  )
+    conflict();
+  const apply = openOrdinaryCheck(db, {
+    controller: keys.controller,
+    witness: keys.witness,
+    operatorId,
+    principal,
+    branch,
+    criterion,
+  });
+  db.exec(`create table if not exists ordinary_check_policy(
+    invocation text primary key,queue_id text not null,attempt integer not null,policy text not null,
+    unique(queue_id,attempt));
+    create table if not exists ordinary_check_invalidated(invocation text primary key)`);
+  for (const action of ['insert', 'update', 'delete']) {
+    const ref = action === 'insert' ? 'new' : 'old';
+    db.exec(`create trigger if not exists ordinary_check_after_${action} after ${action} on checks begin
+      insert or ignore into ordinary_check_invalidated
+      select invocation from ordinary_check_receipt where task_id=${ref}.task_id;
+    end`);
+  }
+  const pin = JSON.stringify({
+    operatorId,
+    principal,
+    branch,
+    criterion,
+    devId,
+    project,
+    queueId,
+    generation,
+    attempt,
+    baseRev,
+    invocation,
+    commit,
+    artifact,
+    controller: keyId(keys.controller),
+    witness: keyId(keys.witness),
+  });
+  db.prepare(
+    `insert into ordinary_check_policy
+    select ?,?,?,? where not exists(select 1 from ordinary_launch where invocation=? or
+      (task_id=? and json_extract(receipt,'$.queueId')=? and json_extract(receipt,'$.attempt')=?))
+    on conflict do nothing`,
+  ).run(invocation, queueId, attempt, pin, invocation, devId, queueId, attempt);
+  if (db.prepare('select policy from ordinary_check_policy where invocation=?').get(invocation)?.policy !== pin)
+    conflict();
+  const read = db.prepare('select receipt from ordinary_launch where task_id=? and principal=? and invocation=?');
+  return (who, id, approval) => {
+    requireOperator(who, operatorId);
+    if (id !== String(devId)) conflict();
+    const row = read.get(devId, principal, invocation);
+    if (!row) conflict();
+    const receipt = JSON.parse(row.receipt);
+    if (
+      receipt.devId !== devId ||
+      receipt.project !== project ||
+      receipt.queueId !== queueId ||
+      receipt.generation !== generation ||
+      receipt.attempt !== attempt ||
+      receipt.committedRev !== baseRev + 1
+    )
+      conflict();
+    // В транзакции apply повторно сравнивает всю квитанцию и проверяет последний отчёт.
+    return apply(
+      who,
+      {
+        protocol: 'ordinary-check-fixture-v1',
+        receipt,
+        invocation,
+        reportId: approval.scope?.reportId,
+        commit,
+        artifact,
+        num: 1,
+        criterion,
+      },
+      approval,
+    );
+  };
+}
+
+const keyId = (key) => key.export({ type: 'spki', format: 'der' }).toString('base64');
+
+// Проверяется и после перезапуска без маршрута оператора, под блокировкой терминальной записи.
+export function checkPinnedAcceptance(db, keys, binding, record) {
+  if (!db.prepare("select 1 from sqlite_master where type='table' and name='ordinary_check_policy'").get()) {
+    if (record.acceptedCheck) conflict();
+    return;
+  }
+  const r = binding.start;
+  const rows = db
+    .prepare('select policy from ordinary_check_policy where invocation=? or (queue_id=? and attempt=?)')
+    .all(record.invocation, r.queueId, r.attempt);
+  if (!rows.length) conflict();
+  const pin = JSON.parse(rows[0].policy);
+  if (
+    rows.length !== 1 ||
+    pin.invocation !== record.invocation ||
+    pin.queueId !== r.queueId ||
+    pin.attempt !== r.attempt ||
+    pin.generation !== r.generation ||
+    pin.project !== r.project ||
+    pin.devId !== r.devId ||
+    pin.baseRev + 1 !== r.committedRev ||
+    pin.principal !== binding.principal ||
+    pin.controller !== keyId(keys.controller) ||
+    pin.witness !== keyId(keys.witness)
+  )
+    conflict();
+  if (record.outcome !== 'success') return;
+  if (db.prepare('select 1 from ordinary_check_invalidated where invocation=?').get(record.invocation)) conflict();
+  const items = db
+    .prepare(
+      `select k.num,k.text,k.done from checks k join tasks t on t.id=k.task_id
+    where t.id=? and t.branch=? and k.removed_at is null`,
+    )
+    .all(r.devId, pin.branch);
+  if (items.length !== 1 || items[0].num !== 1 || items[0].text !== pin.criterion || items[0].done !== 1) conflict();
+  const row = db
+    .prepare('select * from ordinary_check_receipt where claim=? and invocation=? and task_id=?')
+    .get(r.claimIdentity, record.invocation, r.devId);
+  if (!row || row.operator !== pin.operatorId || !verify(null, Buffer.from(row.payload), keys.witness, row.signature))
+    conflict();
+  const { issuedAt, validUntil, ...scope } = JSON.parse(row.payload);
+  if (
+    row.recorded_at < issuedAt ||
+    row.recorded_at >= validUntil ||
+    row.recorded_at > record.issuedAt ||
+    !isDeepStrictEqual(scope, {
+      protocol: 'ordinary-check-fixture-v1',
+      receipt: r,
+      invocation: record.invocation,
+      reportId: binding.reportId,
+      commit: pin.commit,
+      artifact: pin.artifact,
+      num: 1,
+      criterion: pin.criterion,
+    }) ||
+    !isDeepStrictEqual(record.acceptedCheck, scope) ||
+    record.artifact?.sourceCommit !== pin.commit ||
+    createHash('sha256').update(JSON.stringify(record.artifact)).digest('hex') !== pin.artifact
+  )
+    conflict();
 }

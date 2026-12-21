@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { openOrdinaryEvidence } from '../pack-server/lib/ordinary-evidence-ledger.mjs';
@@ -316,7 +316,17 @@ test('Публикация пары через контроллер v3 пров�
   const send = (method, path, body = {}, who = controller, query = {}) =>
     pack.route(method, path.split('/'), new URLSearchParams(query), body, who).then(([, data]) => data);
   const post = (path, body, who) => send('POST', path, body, who);
-  const { task } = await post('tasks', { title: 'local', project: 'fixture-docs', status: 'queued' }, admin);
+  const criterion = 'Проверить правку';
+  const { task } = await post(
+    'tasks',
+    {
+      title: 'local',
+      project: 'fixture-docs',
+      status: 'queued',
+      checklist: [criterion],
+    },
+    admin,
+  );
   const path = 'tasks/' + task.id + '/';
   const publish = (body, who) => post(path + 'reconciliation-evidence', body, who);
   await assert.rejects(publish({}), { status: 404 });
@@ -328,6 +338,27 @@ test('Публикация пары через контроллер v3 пров�
   const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
   const profileId = 'ordinary-local-code-v1',
     executorId = 'freellmapi';
+  const artifact = { sourceCommit: 'b'.repeat(40), changes: [] };
+  const digest = createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+  const approve = (body, who = admin) => post(path + 'reconciliation-check', body, who);
+  await assert.rejects(approve({}), { status: 404 });
+  const policy = {
+    operatorId: admin.id,
+    principal: controller.id,
+    branch: 'feat/fixture',
+    criterion,
+    devId: task.id,
+    project: task.project,
+    queueId: queueClaim.id,
+    generation: queueClaim.generation,
+    attempt: 1,
+    baseRev: task.rev,
+    invocation,
+    commit: 'b'.repeat(40),
+    artifact: digest,
+  };
+  pack.close();
+  pack = openDev(dir, { ...paired, ordinaryCheckPolicy: policy });
   const slot = {
     devId: task.id,
     project: task.project,
@@ -350,8 +381,41 @@ test('Публикация пары через контроллер v3 пров�
   await post(path + 'reconcile-launch', { invocation, claimIdentity });
   const { notes } = await post(path + 'notes', {
     kind: 'report',
-    text: 'ordinary-review.json sha256 ' + 'a'.repeat(64),
+    text: 'ordinary-review.json sha256 ' + digest,
   });
+  const issued = Date.now();
+  function ticket(fields = {}) {
+    const scope = {
+      protocol: 'ordinary-check-fixture-v1',
+      receipt: start,
+      invocation,
+      reportId: notes.find((n) => n.kind === 'report').id,
+      commit: policy.commit,
+      artifact: policy.artifact,
+      num: 1,
+      criterion,
+      issuedAt: issued,
+      validUntil: issued + 10000,
+      ...fields,
+    };
+    return {
+      scope,
+      signature: sign(null, Buffer.from(JSON.stringify(scope)), b.privateKey).toString('base64'),
+    };
+  }
+  const exact = ticket();
+  for (const who of [controller, { ...admin, id: 'foreign' }, { ...admin, via: 'site' }])
+    await assert.rejects(approve(exact, who), { status: 403 });
+  await assert.rejects(approve({ ...exact, by: admin.name }), { status: 400 });
+  await assert.rejects(post('tasks/99999/reconciliation-check', exact, admin), conflict);
+  policy.commit = 'c'.repeat(40);
+  await assert.rejects(approve(ticket()), conflict);
+  await assert.rejects(approve(ticket({ commit: exact.scope.commit, invocation: randomUUID() })), conflict);
+  assert.deepEqual((await approve(exact)).applied.done, [1]);
+  await assert.rejects(approve(exact), conflict);
+  const acceptedCheck = { ...exact.scope };
+  delete acceptedCheck.issuedAt;
+  delete acceptedCheck.validUntil;
   const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
   const binding = {
     principal: controller.id,
@@ -370,7 +434,13 @@ test('Публикация пары через контроллер v3 пров�
       outcome: 'success',
       ...(source === 'controller'
         ? { released: true, exclusiveTerminal: true }
-        : { noIrreversibleEffect: true, acceptance: 'verified', requiredDelivery: 'verified' }),
+        : {
+            noIrreversibleEffect: true,
+            acceptance: 'verified',
+            requiredDelivery: 'verified',
+            acceptedCheck,
+            artifact,
+          }),
       ...fields,
     };
     const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record });
@@ -401,11 +471,33 @@ test('Публикация пары через контроллер v3 пров�
     conflict,
   );
   await assert.rejects(publish(envelope('witness', b, { outcome: 'failed' })), conflict);
+  await assert.rejects(publish(envelope('witness', b, { acceptedCheck: null })), conflict);
+  await assert.rejects(publish(envelope('witness', b, { artifact: { ...artifact, changes: [1] } })), conflict);
+  const peer = new DatabaseSync(join(dir, 'dev.db'));
+  try {
+    peer.exec('begin immediate');
+    peer.prepare("update ordinary_check_receipt set operator='foreign'").run();
+    peer.exec('commit');
+    await assert.rejects(publish(envelope('witness', b)), conflict);
+    peer.prepare('update ordinary_check_receipt set operator=?').run(admin.id);
+  } finally {
+    peer.close();
+  }
   const pair = await publish(envelope('witness', b, { validUntil: issuedAt + 22000 }));
   assert.equal(pair.proof.kind, 'accepted');
   assert.equal(pair.validUntil, issuedAt + 22000);
   assert.deepEqual(await publish(first), pair);
   assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+  const audit = new DatabaseSync(join(dir, 'dev.db'));
+  try {
+    const ledger = openOrdinaryEvidence(audit, paired.ordinaryEvidenceKeys);
+    assert.equal(ledger.verify(binding).kind, 'accepted');
+    await post(path + 'checks', { undone: [1] }, admin);
+    await post(path + 'checks', { done: [1] }, admin);
+    assert.equal(ledger.verify(binding), null);
+  } finally {
+    audit.close();
+  }
   await post(path + 'reconciliation-revoke', {
     claimIdentity,
     baseRev: start.committedRev,
