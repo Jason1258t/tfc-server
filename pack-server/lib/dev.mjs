@@ -1447,7 +1447,7 @@ export function openDev(
     if (res === 'tasks' && sub === 'reconciliation-check') {
       if (!approveCheck || method !== 'POST' || parts.length !== 3 || [...params].length)
         throw new HttpError(404, 'Нет такого адреса');
-      rejectUnknown(b, ['scope', 'signature']);
+      rejectUnknown(b, ['scope', 'signature', 'operatorSignature']);
       return [200, approveCheck(who, id, b)];
     }
     const reconciliationRoute =

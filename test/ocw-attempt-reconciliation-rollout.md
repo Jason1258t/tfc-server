@@ -93,3 +93,5 @@ Once this database uses pinned acceptance, unpinned pairs cannot authorize a ter
 Any later checklist edit invalidates the operator receipt for terminal acceptance, including undo followed by a new mark. The invalidation survives process restart.
 
 The terminal transaction refuses a legacy verification callback once a policy exists, including on connections opened before enrollment.
+
+For an edit whose final bytes are unknown before dispatch, the isolated policy may pin an operator public key instead of an expected digest. The key must differ from both evidence keys. The designated authenticated operator countersigns the full witness scope, including the actual report and artifact digest, under the ordinary-operator-v1 domain with operator ID, controller principal and branch. Pack verifies both signatures in the checklist transaction and stores the countersignature under the same claim. Terminal acceptance checks the saved signature again and compares the artifact bytes with the signed digest. Fixed-digest policies reject this alternative input.

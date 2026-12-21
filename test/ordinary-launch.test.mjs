@@ -240,6 +240,8 @@ test('Атомарная отметка — чужой писатель, отк�
     branch,
     criterion,
   };
+  for (const operatorKey of [policy.controller, policy.witness, a.privateKey, null])
+    assert.throws(() => openOrdinaryCheck(db, { ...policy, operatorKey }), conflict);
   const apply = openOrdinaryCheck(db, policy);
   let issuedAt = Date.now();
   function ticket(extra = {}, key = b.privateKey) {
@@ -299,7 +301,11 @@ test('Атомарная отметка — чужой писатель, отк�
   }
 });
 
-test('Публикация пары через контроллер v3 проверяет подпись, происхождение, отзыв и повтор', async (t) => {
+for (const dynamic of [false, true])
+  test('Пара через v3 — ' + (dynamic ? 'отдельная подпись оператора' : 'заданный хеш'), (t) => checkPair(t, dynamic));
+
+async function checkPair(t, dynamic) {
+  const operator = generateKeyPairSync('ed25519');
   const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
   const a = generateKeyPairSync('ed25519'),
     b = generateKeyPairSync('ed25519');
@@ -365,7 +371,7 @@ test('Публикация пары через контроллер v3 пров�
     baseRev: task.rev,
     invocation,
     commit: 'b'.repeat(40),
-    artifact: digest,
+    ...(dynamic ? { operatorKey: operator.publicKey } : { artifact: digest }),
   };
   pack.close();
   pack = openDev(dir, { ...paired, ordinaryCheckPolicy: policy });
@@ -394,6 +400,13 @@ test('Публикация пары через контроллер v3 пров�
     text: 'ordinary-review.json sha256 ' + digest,
   });
   const issued = Date.now();
+  function countersign(scope, key = operator.privateKey) {
+    return sign(
+      null,
+      Buffer.from(JSON.stringify(['ordinary-operator-v1', policy.operatorId, policy.principal, policy.branch, scope])),
+      key,
+    ).toString('base64');
+  }
   function ticket(fields = {}) {
     const scope = {
       protocol: 'ordinary-check-fixture-v1',
@@ -401,7 +414,7 @@ test('Публикация пары через контроллер v3 пров�
       invocation,
       reportId: notes.find((n) => n.kind === 'report').id,
       commit: policy.commit,
-      artifact: policy.artifact,
+      artifact: digest,
       num: 1,
       criterion,
       issuedAt: issued,
@@ -410,10 +423,21 @@ test('Публикация пары через контроллер v3 пров�
     };
     return {
       scope,
+      ...(dynamic ? { operatorSignature: countersign(scope) } : {}),
       signature: sign(null, Buffer.from(JSON.stringify(scope)), b.privateKey).toString('base64'),
     };
   }
   const exact = ticket();
+  if (dynamic) {
+    for (const operatorSignature of [
+      undefined,
+      exact.signature,
+      countersign(exact.scope, a.privateKey),
+      countersign(exact.scope, b.privateKey),
+      countersign({ ...exact.scope, reportId: 99 }),
+    ])
+      await assert.rejects(approve({ ...exact, operatorSignature }), conflict);
+  } else await assert.rejects(approve({ ...exact, operatorSignature: countersign(exact.scope) }), conflict);
   for (const who of [controller, { ...admin, id: 'foreign' }, { ...admin, via: 'site' }])
     await assert.rejects(approve(exact, who), { status: 403 });
   await assert.rejects(approve({ ...exact, by: admin.name }), { status: 400 });
@@ -485,6 +509,11 @@ test('Публикация пары через контроллер v3 пров�
   await assert.rejects(publish(envelope('witness', b, { artifact: { ...artifact, changes: [1] } })), conflict);
   const peer = new DatabaseSync(join(dir, 'dev.db'));
   try {
+    if (dynamic) {
+      peer.prepare('update ordinary_operator_signature set signature=?').run(exact.signature);
+      await assert.rejects(publish(envelope('witness', b)), conflict);
+      peer.prepare('update ordinary_operator_signature set signature=?').run(exact.operatorSignature);
+    }
     peer.exec('begin immediate');
     peer.prepare("update ordinary_check_receipt set operator='foreign'").run();
     peer.exec('commit');
@@ -545,4 +574,4 @@ test('Публикация пары через контроллер v3 пров�
     queueId: queueClaim.id,
   });
   await assert.rejects(publish(first), conflict);
-});
+}

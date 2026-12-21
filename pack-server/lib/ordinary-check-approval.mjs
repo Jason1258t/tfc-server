@@ -1,4 +1,4 @@
-import { createHash, verify } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { openChecks } from './dev-checks.mjs';
 import { isExecutorControlAdmin } from './dev-worker.mjs';
@@ -13,11 +13,25 @@ function requireOperator(who, operatorId) {
     throw new HttpError(403, 'Нужен назначенный оператор приёмки');
 }
 
+function requireCounterSignature(key, policy, scope, signature) {
+  const data = Buffer.from(
+    JSON.stringify(['ordinary-operator-v1', policy.operatorId, policy.principal, policy.branch, scope]),
+  );
+  if (typeof signature !== 'string' || signature.length !== 88) conflict();
+  const bytes = Buffer.from(signature, 'base64');
+  if (bytes.length !== 64 || bytes.toString('base64') !== signature || !verify(null, data, key, bytes)) conflict();
+}
+
 // Внутренняя операция для отдельного профиля. Оператор установлен до получения подписи.
-export function openOrdinaryCheck(db, { controller, witness, operatorId, principal, branch, criterion }) {
+export function openOrdinaryCheck(db, { controller, witness, operatorId, principal, branch, criterion, operatorKey }) {
   if (
     ![controller, witness].every((k) => k?.type === 'public' && k.asymmetricKeyType === 'ed25519') ||
     controller.equals(witness) ||
+    (operatorKey !== undefined &&
+      (operatorKey?.type !== 'public' ||
+        operatorKey.asymmetricKeyType !== 'ed25519' ||
+        operatorKey.equals(controller) ||
+        operatorKey.equals(witness))) ||
     ![operatorId, principal, branch, criterion].every((s) => typeof s === 'string' && s.trim()) ||
     operatorId === principal
   )
@@ -25,6 +39,9 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
   db.exec(`create table if not exists ordinary_check_receipt(
     claim text primary key, invocation text unique not null, task_id integer not null,
     operator text not null, payload text not null, signature blob not null, recorded_at integer not null)`);
+  if (operatorKey)
+    db.exec(`create table if not exists ordinary_operator_signature(
+    claim text primary key,signature text not null)`);
   const checks = openChecks(db, (fn) => fn());
   const current =
     db.prepare(`select t.*, l.receipt as launch_receipt, l.consumed, n.text as report,n.created_at as report_time
@@ -66,6 +83,9 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
     db.exec('begin immediate');
     try {
       if (!verify(null, Buffer.from(payload), witness, bytes)) conflict();
+      if (operatorKey)
+        requireCounterSignature(operatorKey, { operatorId, principal, branch }, scope, approval.operatorSignature);
+      else if (approval.operatorSignature !== undefined) conflict();
       const row = current.get(
         binding.reportId,
         branch,
@@ -105,6 +125,11 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
         .prepare('insert into ordinary_check_receipt values(?,?,?,?,?,?,?) on conflict do nothing')
         .run(r.claimIdentity, binding.invocation, r.devId, who.id, payload, bytes, now);
       if (saved.changes !== 1) conflict();
+      if (operatorKey)
+        db.prepare('insert into ordinary_operator_signature values(?,?)').run(
+          r.claimIdentity,
+          approval.operatorSignature,
+        );
       db.exec('commit');
       return { applied };
     } catch (error) {
@@ -130,16 +155,20 @@ export function openPinnedOrdinaryCheck(db, keys, policy) {
     invocation,
     commit,
     artifact,
+    operatorKey,
   } = policy;
   if (
     !keys ||
     ![devId, generation, attempt, baseRev].every((n) => Number.isSafeInteger(n) && n > 0) ||
-    ![project, queueId, invocation, commit, artifact].every((s) => typeof s === 'string' && s.trim()) ||
+    ![project, queueId, invocation, commit].every((s) => typeof s === 'string' && s.trim()) ||
     !/^[a-f0-9]{40}$/.test(commit) ||
-    !/^[a-f0-9]{64}$/.test(artifact)
+    (operatorKey === undefined
+      ? typeof artifact !== 'string' || !/^[a-f0-9]{64}$/.test(artifact)
+      : artifact !== undefined)
   )
     conflict();
   const apply = openOrdinaryCheck(db, {
+    operatorKey,
     controller: keys.controller,
     witness: keys.witness,
     operatorId,
@@ -172,6 +201,7 @@ export function openPinnedOrdinaryCheck(db, keys, policy) {
     invocation,
     commit,
     artifact,
+    operatorKey: operatorKey && keyId(operatorKey),
     controller: keyId(keys.controller),
     witness: keyId(keys.witness),
   });
@@ -208,7 +238,7 @@ export function openPinnedOrdinaryCheck(db, keys, policy) {
         invocation,
         reportId: approval.scope?.reportId,
         commit,
-        artifact,
+        artifact: operatorKey ? approval.scope?.artifact : artifact,
         num: 1,
         criterion,
       },
@@ -259,7 +289,14 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
     .get(r.claimIdentity, record.invocation, r.devId);
   if (!row || row.operator !== pin.operatorId || !verify(null, Buffer.from(row.payload), keys.witness, row.signature))
     conflict();
-  const { issuedAt, validUntil, ...scope } = JSON.parse(row.payload);
+  const signed = JSON.parse(row.payload);
+  const { issuedAt, validUntil, ...scope } = signed;
+  if (pin.operatorKey) {
+    const key = createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pin.operatorKey, 'base64') });
+    const saved = db.prepare('select signature from ordinary_operator_signature where claim=?').get(r.claimIdentity);
+    requireCounterSignature(key, pin, signed, saved?.signature);
+  }
+  const digest = pin.operatorKey ? scope.artifact : pin.artifact;
   if (
     row.recorded_at < issuedAt ||
     row.recorded_at >= validUntil ||
@@ -270,13 +307,13 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
       invocation: record.invocation,
       reportId: binding.reportId,
       commit: pin.commit,
-      artifact: pin.artifact,
+      artifact: digest,
       num: 1,
       criterion: pin.criterion,
     }) ||
     !isDeepStrictEqual(record.acceptedCheck, scope) ||
     record.artifact?.sourceCommit !== pin.commit ||
-    createHash('sha256').update(JSON.stringify(record.artifact)).digest('hex') !== pin.artifact
+    createHash('sha256').update(JSON.stringify(record.artifact)).digest('hex') !== digest
   )
     conflict();
 }
