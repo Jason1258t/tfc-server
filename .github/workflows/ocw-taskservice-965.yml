@@ -1,0 +1,37 @@
+name: OCW #965 isolated TaskService acceptance
+
+'on':
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/ocw-taskservice-965.yml'
+      - 'test/ocw-taskservice-965/**'
+
+permissions:
+  contents: read
+
+jobs:
+  taskservice:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == 'Jason1258t/tfc-server' && github.head_ref == 'ci/ocw-965-synthetic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Read reviewed test recipe
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - name: Replay both real TaskService profiles
+        run: bash test/ocw-taskservice-965/acceptance.sh
+      - name: Retain successful run evidence only
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocw-taskservice-965
+          path: evidence-965/
+          if-no-files-found: error
+          retention-days: 7
