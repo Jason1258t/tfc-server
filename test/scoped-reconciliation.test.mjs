@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -208,6 +209,25 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
     ).status,
     409,
   );
+  // Имитируем старую запись: публичная запись уже запрещает такое сочетание статуса и флага.
+  const legacy = new DatabaseSync(join(temp, 'dev.db'));
+  try {
+    const setAllowed = legacy.prepare('UPDATE tasks SET worker_may_take = ? WHERE id = ?');
+    setAllowed.run(0, scope.devId);
+    const denied = await call('POST', startRoute, start, controller);
+    assert.equal(denied.status, 409);
+    assert.match(denied.body.error, /Воркеру запрещено брать/);
+    const untouched = await call('GET', task, null, admin.id);
+    assert.equal(untouched.body.task.status, 'queued');
+    assert.equal(untouched.body.task.rev, scope.baseRev);
+    assert.equal(
+      (await call('GET', task + '/start-receipt?claimIdentity=' + scope.claimIdentity, null, controller)).status,
+      404,
+    );
+    setAllowed.run(1, scope.devId);
+  } finally {
+    legacy.close();
+  }
   const before = await call('GET', 'worker', null, admin.id);
   const unrelatedBefore = await call('GET', `tasks/${unrelated.id}`, null, admin.id);
   assert.equal((await call('GET', cap, null, controller)).body.reconciliation.version, 2);
@@ -272,8 +292,54 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   await config({ expiresAt: Date.now() - 10 });
   call = await launch();
   assert.equal((await call('GET', cap, null, controller)).status, 404);
+  assert.equal((await call('POST', task + '/start', { branch }, admin.id)).status, 409);
+  assert.equal((await call('POST', task + '/claim', { by: 'another executor' }, admin.id)).status, 409);
+  assert.equal((await call('GET', task, null, admin.id)).body.task.status, 'queued');
   await stop();
   call = await launch(false);
+  assert.equal((await call('GET', task, null, admin.id)).body.task.status, 'queued');
   assert.equal((await call('GET', cap, null, controller)).status, 404);
   assert.equal((await call('GET', cap, null, ordinary.id)).status, 404);
+
+  // Изменение владельцем допуска после фиксации ревизии не разрешает старый старт.
+  const second = {
+    ...scope,
+    devId: unrelated.id,
+    queueId: randomUUID(),
+    claimIdentity: randomUUID(),
+    generation: unrelated.queueGeneration,
+    baseRev: unrelated.rev,
+  };
+  await stop();
+  await config({ scope: second });
+  call = await launch();
+  const secondPath = 'tasks/' + second.devId;
+  assert.equal((await call('PUT', 'worker', emptyLanes, ordinary.id)).status, 200);
+  const disallowed = await call(
+    'PATCH',
+    secondPath,
+    {
+      status: 'todo',
+      workerMayTake: false,
+      baseRev: second.baseRev,
+    },
+    admin.id,
+  );
+  assert.equal(disallowed.status, 200);
+  assert.ok(disallowed.body.task.rev > second.baseRev);
+  const secondStart = {
+    ...start,
+    baseRev: second.baseRev,
+    queueClaim: {
+      id: second.queueId,
+      generation: second.generation,
+      attempt: second.attempt,
+      claimIdentity: second.claimIdentity,
+    },
+  };
+  assert.equal((await call('POST', secondPath + '/reconcile-start-ordered', secondStart, controller)).status, 409);
+  const held = await call('GET', secondPath, null, admin.id);
+  assert.equal(held.body.task.status, 'todo');
+  assert.equal(held.body.task.workerMayTake, false);
+  assert.equal(held.body.task.rev, disallowed.body.task.rev);
 });
