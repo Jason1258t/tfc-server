@@ -1497,6 +1497,19 @@ export function openDev(
         const byQueue = params.get('order') === 'queue';
         let list = q.list.all();
         if (status) list = list.filter((t) => status.includes(t.status));
+        // Только точный запрос зарегистрированного публикатора, не обычный список задач или панель.
+        if (params.has('ocwQueuePoll') && scopedReconciliation?.ordinaryPublisher(who)) {
+          if (
+            [...params].length !== 3 ||
+            !['ocwQueuePoll', 'status', 'order'].every((key) => params.getAll(key).length === 1) ||
+            params.get('ocwQueuePoll') !== '1' ||
+            params.get('status') !== 'queued' ||
+            params.get('order') !== 'queue'
+          )
+            throw bad('Не подтверждён запрос очереди исполнителя');
+          // Даже после истечения срока карточка остаётся зарезервированной до явной сверки.
+          list = list.filter((t) => !scopedReconciliation.reserved(t.id));
+        }
         if (kind) list = list.filter((t) => kind.includes(t.kind));
         if (area) list = list.filter((t) => area.includes(t.area));
         if (assignee)

@@ -106,6 +106,12 @@ export function openScopedReconciliation(filename, directory) {
     name: c.ordinaryPublisherName,
   });
 
+  const ordinaryPublisher = (who) =>
+    who?.via === 'key' &&
+    ['admin', 'worker'].includes(who.role) &&
+    who.id === ordinaryPrincipal.id &&
+    who.name === ordinaryPrincipal.name;
+
   function snapshot(who, now, mode, readOrdinary, after) {
     if (!authorize(who)) return null;
     const source = readOrdinary(ordinaryPrincipal, now);
@@ -248,6 +254,7 @@ export function openScopedReconciliation(filename, directory) {
     proofReplay,
     putProof,
     principal,
+    ordinaryPublisher,
     reserved: (devId) => scope.devId === devId,
     verifyAuthority: ({ principal: actor, start, completionId, fence, reportId }) => {
       if (

@@ -25,6 +25,7 @@ const admin = {
   role: 'admin',
   via: 'key',
 };
+const otherWorker = { id: 'other-worker', name: ordinary.name, role: 'worker', via: 'key' };
 const controller = 'tfcr_' + 'c'.repeat(43);
 const verifier = 'tfcr_' + 'v'.repeat(43);
 const emptyLanes = {
@@ -80,7 +81,7 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   seed.close();
   await writeFile(
     join(temp, 'keys.json'),
-    JSON.stringify([ordinary, admin].map(({ id, name, role }) => ({ id, name, role, hash: hash(id) }))),
+    JSON.stringify([ordinary, admin, otherWorker].map(({ id, name, role }) => ({ id, name, role, hash: hash(id) }))),
   );
   const opt = {
     scope,
@@ -143,6 +144,21 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   }
 
   let call = await launch();
+  const uiQuery = 'tasks?status=queued&order=queue';
+  const queuePoll = uiQuery + '&ocwQueuePoll=1';
+  async function listed(path, who) {
+    const reply = await call('GET', path, null, who.id);
+    assert.equal(reply.status, 200);
+    return reply.body.tasks.map((t) => t.id);
+  }
+  assert.deepEqual(await listed(queuePoll, ordinary), [unrelated.id]);
+  assert.deepEqual(await listed(uiQuery, ordinary), [target.id, unrelated.id]);
+  assert.deepEqual(await listed(queuePoll, otherWorker), [target.id, unrelated.id]); // Одинаковое имя, другой ID.
+  assert.deepEqual(await listed(uiQuery, admin), [target.id, unrelated.id]);
+  assert.deepEqual(await listed(queuePoll, admin), [target.id, unrelated.id]);
+  for (const suffix of ['&ocwQueuePoll=1', '&status=queued', '&limit=1'])
+    assert.equal((await call('GET', queuePoll + suffix, null, ordinary.id)).status, 400);
+  assert.equal((await call('GET', uiQuery + '&ocwQueuePoll=0', null, ordinary.id)).status, 400);
   const task = `tasks/${scope.devId}`;
   const cap = 'worker/reconciliation-capability';
   const branch = 'feat/one-card';
@@ -296,6 +312,8 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   assert.equal((await call('POST', startRoute, start, controller)).status, 409);
   assert.deepEqual(await call('POST', deliverRoute, intent, controller), done);
   assert.equal((await call('GET', task, null, admin.id)).body.task.status, 'queued');
+  assert.deepEqual(await listed(queuePoll, ordinary), [unrelated.id]);
+  assert.deepEqual(await listed(uiQuery, admin), [unrelated.id, target.id]);
   await stop();
   await config({ expiresAt: Date.now() - 10 });
   call = await launch();
@@ -303,9 +321,13 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   assert.equal((await call('POST', task + '/start', { branch }, admin.id)).status, 409);
   assert.equal((await call('POST', task + '/claim', { by: 'another executor' }, admin.id)).status, 409);
   assert.equal((await call('GET', task, null, admin.id)).body.task.status, 'queued');
+  assert.deepEqual(await listed(queuePoll, ordinary), [unrelated.id]);
+  assert.deepEqual(await listed(uiQuery, admin), [unrelated.id, target.id]);
   await stop();
   call = await launch(false);
   assert.equal((await call('GET', task, null, admin.id)).body.task.status, 'queued');
+  assert.deepEqual(await listed(queuePoll, ordinary), [unrelated.id, target.id]);
+  assert.deepEqual(await listed(queuePoll + '&ocwQueuePoll=1', ordinary), [unrelated.id, target.id]);
   assert.equal((await call('GET', cap, null, controller)).status, 404);
   assert.equal((await call('GET', cap, null, ordinary.id)).status, 404);
 
