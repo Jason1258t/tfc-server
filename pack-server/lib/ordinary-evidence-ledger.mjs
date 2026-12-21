@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { verify } from 'node:crypto';
 import { ordinaryTerminalVerifier } from './ordinary-terminal-proof.mjs';
 
@@ -68,9 +69,38 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
       if (!result.changes && get.get(id, role).payload !== payload) invalid();
       return result.changes === 1;
     },
+    confirmStopped(binding) {
+      db.exec('begin immediate');
+      try {
+        const proof = policy(binding);
+        if (!proof) invalid();
+        const invocation = read('witness', binding.completionId).invocation;
+        const row = db.prepare('select * from ordinary_launch where claim=?').get(binding.start.claimIdentity);
+        if (
+          !row ||
+          row.principal !== binding.principal ||
+          row.invocation !== invocation ||
+          !row.consumed ||
+          !isDeepStrictEqual(JSON.parse(row.receipt), binding.start)
+        )
+          invalid();
+        const closed = db
+          .prepare(
+            `update ordinary_launch set closed='stopped' where claim=? and closed is null
+          and exists(select 1 from worker_reconcile_control where task_id=? and start_identity=? and revoked_at is not null)`,
+          )
+          .run(row.claim, row.task_id, row.claim);
+        if (closed.changes !== 1 && row.closed !== 'stopped') invalid();
+        db.exec('commit');
+      } catch (error) {
+        db.exec('rollback');
+        throw error;
+      }
+    },
     verify(binding) {
       try {
-        return policy(binding);
+        const proof = policy(binding);
+        return proof ? { ...proof, invocation: read('witness', binding.completionId).invocation } : null;
       } catch {
         return null;
       }
