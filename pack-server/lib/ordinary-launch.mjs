@@ -22,23 +22,39 @@ export function openOrdinaryLaunch(db, enabled) {
     return db.prepare('select * from ordinary_launch where task_id=? and closed is null').get(id);
   }
   return {
-    assigned(start, snapshot) {
+    assigned(start, snapshot, terminal = false) {
       const slots = snapshot?.currentByExecutor;
       const slot = slots?.freellmapi;
       const other = (x) => x?.devId === start.devId || x?.queueId === start.queueId;
+      const providers = snapshot?.activeByProvider ?? {};
+      const instances = snapshot?.instances ?? [];
+      const same = (x) => x?.devId === start.devId && x.queueId === start.queueId;
+      const exact = (x) =>
+        same(x) &&
+        x.project === start.project &&
+        x.queueGeneration === start.generation &&
+        x.trackerRev === start.committedRev - 1 &&
+        x.executorId === 'freellmapi' &&
+        x.executionProfileId === 'ordinary-local-code-v1' &&
+        x.attempt?.number === start.attempt;
       if (
         !slots ||
         !Object.hasOwn(slots, 'main') ||
+        !Object.hasOwn(slots, 'freellmapi') ||
+        Object.keys(slots).length >= 40 ||
+        Object.keys(providers).length >= 40 ||
+        !Array.isArray(instances) ||
+        instances.length >= 100 ||
         !Array.isArray(snapshot.waiting) ||
+        snapshot.waiting.length >= 100 ||
         snapshot.waiting.some(other) ||
-        other(slots.main) ||
-        slot?.devId !== start.devId ||
-        slot.project !== start.project ||
-        slot.queueId !== start.queueId ||
-        slot.queueGeneration !== start.generation ||
-        slot.trackerRev !== start.committedRev - 1 ||
-        slot.executorId !== 'freellmapi' ||
-        slot.executionProfileId !== 'ordinary-local-code-v1'
+        (!terminal && !exact(slot)) ||
+        Object.entries(slots).some(([id, x]) => (terminal || id !== 'freellmapi') && other(x)) ||
+        (other(snapshot.current) && (terminal || !exact(snapshot.current))) ||
+        Object.entries(providers).some(
+          ([id, x]) => other(x) && (terminal || id !== 'freellmapi' || !same(x) || x.attempt?.number !== start.attempt),
+        ) ||
+        instances.some((x) => other(x?.current) && (terminal || x.id !== 'freellmapi' || !same(x.current)))
       )
         conflict();
     },
@@ -73,10 +89,10 @@ export function openOrdinaryLaunch(db, enabled) {
         conflict();
       const result = db
         .prepare(
-          `update ordinary_launch set consumed=1 where claim=? and consumed=0 and closed is null
+          `update ordinary_launch set consumed=? where claim=? and consumed=0 and closed is null
        and exists(select 1 from worker_reconcile_control where task_id=? and start_identity=? and revoked_at is null and completion_id is null)`,
         )
-        .run(row.claim, start.devId, row.claim);
+        .run(Date.now(), row.claim, start.devId, row.claim);
       if (result.changes !== 1) conflict();
       return { claimIdentity: row.claim, invocation };
     },
@@ -91,6 +107,8 @@ export function openOrdinaryLaunch(db, enabled) {
         !row.consumed ||
         row.principal !== binding.principal ||
         row.invocation !== proof?.invocation ||
+        !Number.isSafeInteger(proof?.earliestStatement) ||
+        proof.earliestStatement < row.consumed ||
         !isDeepStrictEqual(JSON.parse(row.receipt), binding.start)
       )
         conflict();

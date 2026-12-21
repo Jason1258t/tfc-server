@@ -880,7 +880,11 @@ export function openDev(
     setStatus,
     getFreshSnapshot: scopedReconciliation
       ? (who, now, { task }) => scopedSnapshot(who, now, 'terminal', task.updated_at)
-      : workerSnapshot.getForExecutorAdmission,
+      : (who, now, { startReceipt }) => {
+          const snapshot = workerSnapshot.getForExecutorAdmission(who, now);
+          if (ordinaryLaunchControl) launch.assigned(startReceipt, snapshot, true);
+          return snapshot;
+        },
     verifyAuthority:
       typeof verifyReconciliationAuthority === 'function'
         ? (binding) => {

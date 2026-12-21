@@ -42,27 +42,39 @@ for (const consumed of [false, true])
       profileId: 'ordinary-local-code-v1',
       branch: 'feat/fixture',
     };
-    await current.route(
-      'PUT',
-      ['worker'],
-      new URLSearchParams(),
-      {
-        currentByExecutor: {
-          main: null,
-          freellmapi: {
-            devId: task.id,
-            project: task.project,
-            queueId: queueClaim.id,
-            queueGeneration: task.queueGeneration,
-            trackerRev: task.rev,
-            executorId: start.executorId,
-            executionProfileId: start.profileId,
-          },
-        },
-        waiting: [],
-      },
-      controller,
-    );
+    const selected = {
+      devId: task.id,
+      project: task.project,
+      queueId: queueClaim.id,
+      queueGeneration: task.queueGeneration,
+      trackerRev: task.rev,
+      executorId: start.executorId,
+      executionProfileId: start.profileId,
+      attempt: { number: 1 },
+    };
+    const slots = { main: null, freellmapi: selected };
+    const publish = (extra = {}) =>
+      current.route(
+        'PUT',
+        ['worker'],
+        new URLSearchParams(),
+        { current: selected, currentByExecutor: slots, waiting: [], ...extra },
+        controller,
+      );
+    const rival = { ...selected, queueId: randomUUID() };
+    const conflicts = [
+      { current: rival },
+      { currentByExecutor: { ...slots, another: rival } },
+      { current: { ...selected, attempt: { number: 2 } } },
+      { activeByProvider: { nvidia: rival } },
+      { instances: [{ id: 'other', current: rival }] },
+      { waiting: [rival] },
+    ];
+    for (const bad of conflicts) {
+      await publish(bad);
+      await assert.rejects(post(endpoint + 'reconcile-start-exclusive', start), conflict);
+    }
+    await publish();
     await assert.rejects(post(endpoint + 'reconcile-start-exclusive', { ...start, invocation: 'invalid' }), conflict);
     const { startReceipt } = await post(endpoint + 'reconcile-start-exclusive', start);
     const launch = () => post(endpoint + 'reconcile-launch', { invocation, claimIdentity });
@@ -71,6 +83,11 @@ for (const consumed of [false, true])
       post(endpoint + 'reconcile-launch', { invocation, claimIdentity }, { ...controller, id: 'other' }),
       { status: 403 },
     );
+    for (const bad of conflicts) {
+      await publish(bad);
+      await assert.rejects(launch(), conflict);
+    }
+    await publish();
     if (consumed) {
       assert.deepEqual((await launch()).launch, { invocation, claimIdentity });
       current.close();

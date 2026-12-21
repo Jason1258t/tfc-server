@@ -61,6 +61,17 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
     (id) => read('controller', id),
     (id) => read('witness', id),
   );
+  function verified(binding) {
+    const proof = policy(binding);
+    if (!proof) return null;
+    const witness = read('witness', binding.completionId);
+    const controllerRecord = read('controller', binding.completionId);
+    return {
+      ...proof,
+      invocation: witness.invocation,
+      earliestStatement: Math.min(controllerRecord.issuedAt, witness.issuedAt),
+    };
+  }
   return {
     append(role, payload, signature) {
       const record = decode(role, payload, signature);
@@ -72,14 +83,14 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
     confirmStopped(binding) {
       db.exec('begin immediate');
       try {
-        const proof = policy(binding);
+        const proof = verified(binding);
         if (!proof) invalid();
-        const invocation = read('witness', binding.completionId).invocation;
         const row = db.prepare('select * from ordinary_launch where claim=?').get(binding.start.claimIdentity);
         if (
           !row ||
           row.principal !== binding.principal ||
-          row.invocation !== invocation ||
+          row.invocation !== proof.invocation ||
+          proof.earliestStatement < row.consumed ||
           !row.consumed ||
           !isDeepStrictEqual(JSON.parse(row.receipt), binding.start)
         )
@@ -99,8 +110,7 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
     },
     verify(binding) {
       try {
-        const proof = policy(binding);
-        return proof ? { ...proof, invocation: read('witness', binding.completionId).invocation } : null;
+        return verified(binding);
       } catch {
         return null;
       }
