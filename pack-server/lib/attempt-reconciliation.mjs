@@ -6,6 +6,10 @@ import { isWorkerKey } from './dev-worker.mjs';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HEX = /^[0-9a-f]{64}$/;
 const SHAPE = ['attempt', 'baseRev', 'claimIdentity', 'completionId', 'fence', 'generation', 'queueId'];
+const CLAIM = ['attempt', 'baseRev', 'claimIdentity', 'generation', 'queueId'];
+const CONTROL_TTL_MS = 45_000;
+const claimValues = (b) => CLAIM.map((k) => b[k]);
+const claimDigest = (id, b) => digest([id, ...claimValues(b)]);
 const digest = (x) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const pos = (x) => Number.isSafeInteger(x) && x > 0;
 const uuid = (x) => typeof x === 'string' && UUID.test(x);
@@ -27,6 +31,38 @@ create table if not exists worker_reconcile_receipt (
   unique (task_id,start_identity)
 )`;
 
+// Guard tombstones are retained for the exact accepted claim; never reset them on retry.
+const CONTROL_SCHEMA = `
+create table if not exists worker_reconcile_control (
+  task_id integer not null,
+  start_identity text not null,
+  principal text not null,
+  claim_digest text not null,
+  completion_id text,
+  intent_digest text,
+  expires_at integer,
+  revoked_at integer,
+  primary key (task_id,start_identity)
+)`;
+
+function checked(id, who, b, full) {
+  const shape = full ? SHAPE : CLAIM;
+  if (
+    !pos(id) ||
+    !workerPrincipal(who) ||
+    !b ||
+    typeof b !== 'object' ||
+    Object.keys(b).sort().join(',') !== shape.join(',') ||
+    !pos(b.attempt) ||
+    !pos(b.generation) ||
+    !pos(b.baseRev) ||
+    !uuid(b.claimIdentity) ||
+    !uuid(b.queueId) ||
+    (full && (!uuid(b.completionId) || typeof b.fence !== 'string' || !HEX.test(b.fence)))
+  )
+    throw new HttpError(400, 'Не подтверждены поля сверки попытки');
+}
+
 export function openAttemptReconciliation({
   db,
   tx,
@@ -36,15 +72,32 @@ export function openAttemptReconciliation({
   setStatus,
   getFreshSnapshot,
   verifyAuthority,
+  orderedControl = false,
 }) {
   // An explicit server-side authority implementation is required even in a fixture.
   // Never authorize via claim payload/display name, injected model output or presence of a worker key alone.
   if (typeof verifyAuthority !== 'function') return null;
   db.exec(SCHEMA);
-  const getReceipt = db.prepare('select * from worker_reconcile_receipt where principal=? and completion_id=?');
-  const getAttemptReceipt = db.prepare(
-    'select completion_id from worker_reconcile_receipt where task_id=? and start_identity=?',
+  if (orderedControl) db.exec(CONTROL_SCHEMA);
+  const controlStored = db.prepare(
+    "select 1 from sqlite_master where name='worker_reconcile_control' and type='table'",
   );
+  const newControlReader = () =>
+    db.prepare('select * from worker_reconcile_control where task_id=? and start_identity=?');
+  let controlGet = controlStored.get() ? newControlReader() : null;
+  const controlPut = controlGet && db.prepare('insert into worker_reconcile_control values (?,?,?,?,?,?,?,?)');
+  const controlArm =
+    controlGet &&
+    db.prepare(
+      'update worker_reconcile_control set completion_id=?,intent_digest=?,expires_at=? where task_id=? and start_identity=? and completion_id is null and revoked_at is null',
+    );
+  const controlRevoke =
+    controlGet &&
+    db.prepare(
+      'update worker_reconcile_control set revoked_at=? where task_id=? and start_identity=? and revoked_at is null',
+    );
+  const getReceipt = db.prepare('select * from worker_reconcile_receipt where principal=? and completion_id=?');
+  const getAttemptReceipt = db.prepare('select * from worker_reconcile_receipt where task_id=? and start_identity=?');
   const putReceipt = db.prepare('insert into worker_reconcile_receipt values (?,?,?,?,?,?,?,?)');
   const lastNote = db.prepare('select id, kind from notes where task_id=? order by id desc limit 1');
   const lastReport = db.prepare(
@@ -88,23 +141,93 @@ export function openAttemptReconciliation({
       return postClaimState(task).fence;
     }, true);
   }
-  function reconcile(id, who, b) {
+  function matchCurrent(id, who, b) {
+    const found = current(id, who, b.claimIdentity);
+    const r = found.startReceipt;
     if (
-      !pos(id) ||
-      !workerPrincipal(who) ||
-      !b ||
-      typeof b !== 'object' ||
-      Object.keys(b).sort().join(',') !== SHAPE.join(',') ||
-      !pos(b.attempt) ||
-      !pos(b.generation) ||
-      !pos(b.baseRev) ||
-      !uuid(b.claimIdentity) ||
-      !uuid(b.completionId) ||
-      !uuid(b.queueId) ||
-      typeof b.fence !== 'string' ||
-      !HEX.test(b.fence)
+      r.queueId !== b.queueId ||
+      r.generation !== b.generation ||
+      r.attempt !== b.attempt ||
+      r.committedRev !== b.baseRev
     )
-      throw new HttpError(400, 'Не подтверждены поля сверки попытки');
+      throw conflict();
+    return found;
+  }
+  function guard(id, who, b) {
+    const row = controlGet.get(id, b.claimIdentity);
+    if (row && (row.principal !== who.id || row.claim_digest !== claimDigest(id, b))) throw conflict();
+    return row;
+  }
+  function controlView(row) {
+    const prior = getAttemptReceipt.get(row.task_id, row.start_identity);
+    if (prior) return { state: 'committed', receipt: publicReceipt(prior) };
+    if (row.revoked_at !== null) return { state: 'revoked' };
+    if (row.completion_id === null) return { state: 'unarmed' };
+    if (row.expires_at <= Date.now()) return { state: 'expired', completionId: row.completion_id };
+    return { state: 'armed', completionId: row.completion_id, expiresAt: row.expires_at };
+  }
+  function enroll(id, who, start) {
+    // Caller owns the same active start transaction; rollback enrollment and start together.
+    const b = { ...start, baseRev: start.committedRev };
+    controlPut.run(id, b.claimIdentity, who.id, claimDigest(id, b), null, null, null, null);
+  }
+  function arm(id, who, b) {
+    checked(id, who, b, true);
+    const payloadDigest = digest([id, ...SHAPE.map((k) => b[k])]);
+    return tx(() => {
+      const row = guard(id, who, b);
+      if (!row) throw conflict();
+      if (row.revoked_at !== null) return controlView(row);
+      if (row.completion_id !== null) {
+        if (row.intent_digest !== payloadDigest || row.completion_id !== b.completionId) throw conflict();
+        return controlView(row); // Retry is readback, not a TTL refresh or a new arm.
+      }
+      const { task } = matchCurrent(id, who, b);
+      if (postClaimState(task).fence !== b.fence || getAttemptReceipt.get(id, b.claimIdentity)) throw conflict();
+      const expiresAt = Date.now() + CONTROL_TTL_MS;
+      controlArm.run(b.completionId, payloadDigest, expiresAt, id, b.claimIdentity);
+      return controlView(controlGet.get(id, b.claimIdentity));
+    }, true);
+  }
+  function revoke(id, who, b) {
+    checked(id, who, b, false);
+    return tx(() => {
+      const row = guard(id, who, b);
+      const now = Date.now();
+      if (!row) throw conflict();
+      // If terminal won the transaction ordering, report that historical fact. A late stop
+      // does not mutate an already committed transition or make the client report it revoked.
+      if (getAttemptReceipt.get(id, b.claimIdentity) || row.revoked_at !== null) return controlView(row);
+      controlRevoke.run(now, id, b.claimIdentity);
+      return controlView(controlGet.get(id, b.claimIdentity));
+    }, true);
+  }
+  function readControl(id, who, claimIdentity) {
+    if (!pos(id) || !workerPrincipal(who) || !uuid(claimIdentity)) throw missing();
+    const row = controlGet.get(id, claimIdentity);
+    if (!row || row.principal !== who.id) throw missing();
+    return controlView(row);
+  }
+  function requireGuard(id, who, b, payloadDigest) {
+    // A v1 connection opened before another producer enabled the guard must still honor
+    // an enrollment once the table appears. The check is inside the same immediate transaction.
+    if (!controlGet && controlStored.get()) controlGet = newControlReader();
+    if (!controlGet) return;
+    const row = guard(id, who, b);
+    // Now-disabled ordered composition is not a downgrade override for previously enrolled claims.
+    if (!orderedControl && row) throw conflict();
+    if (!orderedControl) return;
+    if (
+      !row ||
+      row.revoked_at !== null ||
+      row.expires_at <= Date.now() ||
+      row.completion_id !== b.completionId ||
+      row.intent_digest !== payloadDigest
+    )
+      throw conflict();
+  }
+  function reconcile(id, who, b) {
+    checked(id, who, b, true);
     const payloadDigest = digest([id, ...SHAPE.map((k) => b[k])]);
     return tx(() => {
       const prior = getReceipt.get(who.id, b.completionId);
@@ -113,14 +236,8 @@ export function openAttemptReconciliation({
         return publicReceipt(prior);
       }
       if (getAttemptReceipt.get(id, b.claimIdentity)) throw conflict();
-      const { task, startReceipt } = current(id, who, b.claimIdentity);
-      if (
-        startReceipt.queueId !== b.queueId ||
-        startReceipt.generation !== b.generation ||
-        startReceipt.attempt !== b.attempt ||
-        startReceipt.committedRev !== b.baseRev
-      )
-        throw conflict();
+      requireGuard(id, who, b, payloadDigest);
+      const { task, startReceipt } = matchCurrent(id, who, b);
       // A fresh worker publication can veto the mutation, never authorize one.
       const snapshot = getFreshSnapshot(who, Date.now());
       const slots = snapshot?.currentByExecutor;
@@ -160,11 +277,17 @@ export function openAttemptReconciliation({
       else if (proof.kind === 'releasable' && proof.safeToReturn === true) status = 'todo';
       else throw conflict();
       const now = Date.now();
+      requireGuard(id, who, b, payloadDigest);
       // setStatus uses the enclosing transaction and writes one status audit note.
       setStatus(task, status, startReceipt.holder, now, status === 'todo' ? { assignee: null } : {});
       putReceipt.run(who.id, b.completionId, payloadDigest, id, b.claimIdentity, getTask(id).rev, status, now);
       return read(id, who, b.completionId);
     }, true);
   }
-  return { fence, reconcile, read };
+  return {
+    fence,
+    reconcile,
+    read,
+    ...(orderedControl && { orderedControl: { arm, revoke, read: readControl, enroll } }),
+  };
 }
