@@ -278,9 +278,14 @@ export function openDev(
     verifyReconciliationAuthority,
     authorizeReconciliationController,
     authorizeReconciliationControl,
+    scopedReconciliation,
     /** Ник агента очереди OpenCode Worker: в queued задача принадлежит ему */
     workerNick = 'OpenCode',
-    files: fileLimits = { maxFile: 50 * 1024 ** 2, maxTotal: 5 * 1024 ** 3, minFree: 1024 ** 3 },
+    files: fileLimits = {
+      maxFile: 50 * 1024 ** 2,
+      maxTotal: 5 * 1024 ** 3,
+      minFree: 1024 ** 3,
+    },
   } = {},
 ) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -852,6 +857,8 @@ export function openDev(
     };
   }
 
+  const scopedSnapshot = (who, now, mode, after) =>
+    scopedReconciliation?.snapshot(who, now, mode, workerSnapshot.getForExecutorAdmission, after);
   const attemptReconciliation = openAttemptReconciliation({
     db,
     tx,
@@ -859,7 +866,9 @@ export function openDev(
     getTask,
     readStartReceipt,
     setStatus,
-    getFreshSnapshot: workerSnapshot.getForExecutorAdmission,
+    getFreshSnapshot: scopedReconciliation
+      ? (who, now, { task }) => scopedSnapshot(who, now, 'terminal', task.updated_at)
+      : workerSnapshot.getForExecutorAdmission,
     verifyAuthority: verifyReconciliationAuthority,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
@@ -921,7 +930,9 @@ export function openDev(
         throw bad('Не подтверждены поля назначения сверяемой попытки');
       return tx(() => {
         const card = getTask(devId);
-        const snapshot = workerSnapshot.getForExecutorAdmission(who, Date.now());
+        const snapshot = scopedReconciliation
+          ? scopedSnapshot(who, Date.now(), 'start')
+          : workerSnapshot.getForExecutorAdmission(who, Date.now());
         const selected = snapshot?.currentByExecutor?.[b.executorId];
         const other = b.executorId === 'main' ? 'freellmapi' : 'main';
         const competing = snapshot?.currentByExecutor?.[other];
@@ -942,7 +953,13 @@ export function openDev(
           competing?.queueId === c.id
         )
           throw new HttpError(409, 'Текущая постановка или исполнитель изменились');
-        startTask(devId, { branch: b.branch, queueClaim: c }, 'ocworker', who);
+        startTask(
+          devId,
+          { branch: b.branch, queueClaim: c },
+          'ocworker',
+          who,
+          scopedReconciliation ? snapshot : undefined,
+        );
         const body = readStartReceipt(devId, c.claimIdentity, who);
         if (ordered) ordered.enroll(devId, who, body.startReceipt);
         return [200, body];
@@ -968,7 +985,10 @@ export function openDev(
   }
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
-  function startTask(id, b, by, who) {
+  function startTask(id, b, by, who, protectedSnapshot) {
+    if (scopedReconciliation?.reserved(Number(id)) && (!protectedSnapshot || !scopedReconciliation.authorize(who)))
+      throw new HttpError(409, 'Задача зарезервирована для отдельной сверки');
+    if (protectedSnapshot && getTask(id).claim_id) throw new HttpError(409, 'У задачи уже есть активный исполнитель');
     rejectUnknown(b, [
       'branch',
       'reopen',
@@ -1019,9 +1039,9 @@ export function openDev(
     let workerClaim = false;
     if (b.queueClaim !== undefined && t.status === 'queued') {
       const claim = b.queueClaim;
-      const snapshot = requestedReceipt
-        ? workerSnapshot.getForExecutorAdmission(who, Date.now())
-        : workerSnapshot.get();
+      const snapshot =
+        protectedSnapshot ??
+        (requestedReceipt ? workerSnapshot.getForExecutorAdmission(who, Date.now()) : workerSnapshot.get());
       const entries = [
         snapshot?.current,
         ...Object.values(snapshot?.currentByExecutor ?? {}),
@@ -1537,6 +1557,8 @@ export function openDev(
       }
       /** Атомарный claim: взять задачу в работу с lease/fencing token claimId (два воркера не получают право одновременно). */
       if (id && sub === 'claim' && method === 'POST') {
+        if (scopedReconciliation?.reserved(Number(id)))
+          throw new HttpError(409, 'Задача зарезервирована для отдельной сверки');
         if (!isWorkerKey(who))
           throw new HttpError(403, 'Claim требует ключ администратора или исполнителя (admin/worker)');
         rejectUnknown(b, ['claimId', 'claimTtl', 'by', 'baseRev', 'idempotencyKey']);
