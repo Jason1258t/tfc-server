@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { HttpError } from './util.mjs';
 import { verify } from 'node:crypto';
 import { ordinaryTerminalVerifier } from './ordinary-terminal-proof.mjs';
 
@@ -72,13 +73,54 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
       earliestStatement: Math.min(controllerRecord.issuedAt, witness.issuedAt),
     };
   }
+  function append(role, payload, signature) {
+    const record = decode(role, payload, signature);
+    const id = record.binding.completionId;
+    const result = insert.run(id, role, record.binding.start.claimIdentity, record.invocation, payload, signature);
+    if (!result.changes && get.get(id, role).payload !== payload) invalid();
+    return result.changes === 1;
+  }
   return {
-    append(role, payload, signature) {
-      const record = decode(role, payload, signature);
-      const id = record.binding.completionId;
-      const result = insert.run(id, role, record.binding.start.claimIdentity, record.invocation, payload, signature);
-      if (!result.changes && get.get(id, role).payload !== payload) invalid();
-      return result.changes === 1;
+    append,
+    // Вызывается внутри BEGIN IMMEDIATE после сверки действующей квитанции запуска.
+    publish({ source, payload, signature }, principal, start, fence) {
+      try {
+        if (typeof signature !== 'string' || signature.length !== 88) invalid();
+        const bytes = Buffer.from(signature, 'base64');
+        if (bytes.toString('base64') !== signature) invalid();
+        const record = decode(source, payload, bytes);
+        const row = db
+          .prepare(
+            `select l.invocation,l.receipt,l.consumed,n.id as report
+          from ordinary_launch l join worker_reconcile_control c
+          on c.task_id=l.task_id and c.start_identity=l.claim and c.principal=l.principal
+          join notes n on n.task_id=l.task_id and n.kind='report' and n.created_at>=l.consumed
+          where l.task_id=? and l.claim=? and l.principal=? and l.consumed>0 and l.closed is null
+          and c.revoked_at is null and c.completion_id is null order by n.id desc limit 1`,
+          )
+          .get(start.devId, start.claimIdentity, principal);
+        const binding = { principal, start, completionId: record.binding.completionId, fence, reportId: row?.report };
+        if (
+          !row ||
+          row.invocation !== record.invocation ||
+          record.issuedAt < row.consumed ||
+          !isDeepStrictEqual(JSON.parse(row.receipt), start) ||
+          !isDeepStrictEqual(binding, record.binding)
+        )
+          invalid();
+        const peer = source === 'controller' ? 'witness' : 'controller';
+        const previous = db
+          .prepare('select completion from ordinary_evidence where claim=? and role=?')
+          .get(start.claimIdentity, peer);
+        if (previous && previous.completion !== binding.completionId) invalid();
+        append(source, payload, bytes);
+        const proof = verified(binding);
+        if (previous && !proof) invalid();
+        const validUntil = proof && Math.min(record.validUntil, read(peer, binding.completionId).validUntil);
+        return { binding, proof, validUntil };
+      } catch {
+        throw new HttpError(409, 'Свидетельство не подтверждено');
+      }
     },
     confirmStopped(binding) {
       db.exec('begin immediate');

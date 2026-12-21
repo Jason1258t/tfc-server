@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
@@ -278,6 +279,7 @@ export function openDev(
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
     verifyReconciliationAuthority,
     ordinaryLaunchControl = false,
+    ordinaryEvidenceKeys,
     authorizeReconciliationController,
     authorizeReconciliationControl,
     scopedReconciliation,
@@ -860,17 +862,21 @@ export function openDev(
     };
   }
 
+  if (ordinaryEvidenceKeys && (ordinaryLaunchControl !== true || verifyReconciliationAuthority !== undefined))
+    throw new Error('Для подписанных свидетельств нужен отдельный контроллер v3');
   const scopedSnapshot = (who, now, mode, after) =>
     scopedReconciliation?.snapshot(who, now, mode, workerSnapshot.getForExecutorAdmission, after);
   if (
     ordinaryLaunchControl &&
-    (typeof verifyReconciliationAuthority !== 'function' ||
+    ((!ordinaryEvidenceKeys && typeof verifyReconciliationAuthority !== 'function') ||
       typeof authorizeReconciliationControl !== 'function' ||
       typeof authorizeReconciliationController !== 'function' ||
       scopedReconciliation)
   )
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
+  const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
+  const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
     tx,
@@ -886,9 +892,9 @@ export function openDev(
           return snapshot;
         },
     verifyAuthority:
-      typeof verifyReconciliationAuthority === 'function'
+      typeof verifyTerminal === 'function'
         ? (binding) => {
-            const proof = verifyReconciliationAuthority(binding);
+            const proof = verifyTerminal(binding);
             launch.commit(binding, proof);
             return proof;
           }
@@ -916,6 +922,7 @@ export function openDev(
         {
           reconciliation: {
             version: ordinaryLaunchControl ? 3 : ordered ? 2 : 1,
+            ...(evidence ? { evidence: 'signed-pair-v1' } : {}),
             ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1' } : {}),
             exactStartReceipt: true,
             terminalReceipt: true,
@@ -1011,6 +1018,14 @@ export function openDev(
         const { startReceipt } = readStartReceipt(devId, b.claimIdentity, who);
         launch.assigned(startReceipt, workerSnapshot.getForExecutorAdmission(who, Date.now()));
         return [200, { launch: launch.consume(startReceipt, who.id, b.invocation) }];
+      }, true);
+    }
+    if (evidence && action === 'reconciliation-evidence' && method === 'POST' && ![...params].length) {
+      rejectUnknown(b, ['payload', 'signature', 'source', 'claimIdentity']);
+      return tx(() => {
+        const { startReceipt } = readStartReceipt(devId, b.claimIdentity, who);
+        const fence = attemptReconciliation.fence(devId, who, b.claimIdentity);
+        return [200, evidence.publish(b, who.id, startReceipt, fence)];
       }, true);
     }
     if (ordered && action === 'reconciliation-arm' && method === 'POST' && ![...params].length)
@@ -1428,6 +1443,7 @@ export function openDev(
           'reconcile-start-ordered',
           'reconcile-start-exclusive',
           'reconcile-launch',
+          'reconciliation-evidence',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',

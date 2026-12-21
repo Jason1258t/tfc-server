@@ -298,3 +298,120 @@ test('Атомарная отметка — чужой писатель, отк�
     reopened.close();
   }
 });
+
+test('Публикация пары через контроллер v3 проверяет подпись, происхождение, отзыв и повтор', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
+  const a = generateKeyPairSync('ed25519'),
+    b = generateKeyPairSync('ed25519');
+  const paired = {
+    ...options,
+    verifyReconciliationAuthority: undefined,
+    ordinaryEvidenceKeys: { controller: a.publicKey, witness: b.publicKey },
+  };
+  let pack = openDev(dir, options);
+  t.after(async () => {
+    pack.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const send = (method, path, body = {}, who = controller, query = {}) =>
+    pack.route(method, path.split('/'), new URLSearchParams(query), body, who).then(([, data]) => data);
+  const post = (path, body, who) => send('POST', path, body, who);
+  const { task } = await post('tasks', { title: 'local', project: 'fixture-docs', status: 'queued' }, admin);
+  const path = 'tasks/' + task.id + '/';
+  const publish = (body, who) => post(path + 'reconciliation-evidence', body, who);
+  await assert.rejects(publish({}), { status: 404 });
+  pack.close();
+  pack = openDev(dir, paired);
+  assert.equal((await send('GET', 'worker/reconciliation-capability')).reconciliation.evidence, 'signed-pair-v1');
+  const invocation = randomUUID(),
+    claimIdentity = randomUUID();
+  const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
+  const profileId = 'ordinary-local-code-v1',
+    executorId = 'freellmapi';
+  const slot = {
+    devId: task.id,
+    project: task.project,
+    queueId: queueClaim.id,
+    queueGeneration: task.queueGeneration,
+    trackerRev: task.rev,
+    executorId,
+    executionProfileId: profileId,
+    attempt: { number: 1 },
+  };
+  await send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: slot }, waiting: [] });
+  const { startReceipt: start } = await post(path + 'reconcile-start-exclusive', {
+    invocation,
+    queueClaim,
+    baseRev: task.rev,
+    executorId,
+    profileId,
+    branch: 'feat/fixture',
+  });
+  await post(path + 'reconcile-launch', { invocation, claimIdentity });
+  const { notes } = await post(path + 'notes', {
+    kind: 'report',
+    text: 'ordinary-review.json sha256 ' + 'a'.repeat(64),
+  });
+  const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
+  const binding = {
+    principal: controller.id,
+    completionId: randomUUID(),
+    start,
+    reportId: notes.find((n) => n.kind === 'report').id,
+    fence,
+  };
+  const issuedAt = Date.now();
+  function envelope(source, key, fields = {}) {
+    const record = {
+      binding,
+      invocation,
+      issuedAt,
+      validUntil: issuedAt + 30000,
+      outcome: 'success',
+      ...(source === 'controller'
+        ? { released: true, exclusiveTerminal: true }
+        : { noIrreversibleEffect: true, acceptance: 'verified', requiredDelivery: 'verified' }),
+      ...fields,
+    };
+    const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record });
+    return {
+      source,
+      claimIdentity,
+      payload,
+      signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
+    };
+  }
+  const first = envelope('controller', a);
+  for (const who of [admin, { ...controller, id: 'runner' }])
+    await assert.rejects(publish(first, who), { status: 403 });
+  await assert.rejects(publish({ ...first, by: controller.name }), { status: 400 });
+  for (const bad of [
+    { ...first, source: 'witness' },
+    envelope('controller', b),
+    envelope('controller', a, { invocation: randomUUID() }),
+    envelope('controller', a, { binding: { ...binding, fence: '0'.repeat(64) } }),
+  ])
+    await assert.rejects(publish(bad), conflict);
+  assert.equal((await publish(first)).proof, null);
+  pack.close();
+  pack = openDev(dir, paired);
+  assert.equal((await publish(first)).proof, null);
+  await assert.rejects(
+    publish(envelope('witness', b, { binding: { ...binding, completionId: randomUUID() } })),
+    conflict,
+  );
+  await assert.rejects(publish(envelope('witness', b, { outcome: 'failed' })), conflict);
+  const pair = await publish(envelope('witness', b, { validUntil: issuedAt + 22000 }));
+  assert.equal(pair.proof.kind, 'accepted');
+  assert.equal(pair.validUntil, issuedAt + 22000);
+  assert.deepEqual(await publish(first), pair);
+  assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+  await post(path + 'reconciliation-revoke', {
+    claimIdentity,
+    baseRev: start.committedRev,
+    attempt: 1,
+    generation: queueClaim.generation,
+    queueId: queueClaim.id,
+  });
+  await assert.rejects(publish(first), conflict);
+});
