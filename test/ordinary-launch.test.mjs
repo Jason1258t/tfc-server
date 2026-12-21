@@ -241,12 +241,12 @@ test('Атомарная отметка — чужой писатель, отк�
     criterion,
   };
   const apply = openOrdinaryCheck(db, policy);
-  const issuedAt = Date.now();
+  let issuedAt = Date.now();
   function ticket(extra = {}, key = b.privateKey) {
     const scope = { ...expected, issuedAt, validUntil: issuedAt + 10000, ...extra };
     return { scope, signature: sign(null, Buffer.from(JSON.stringify(scope)), key).toString('base64') };
   }
-  const approval = ticket();
+  let approval = ticket();
   const mark = () => apply(admin, expected, approval);
   const state = () => [
     peer.prepare('select done from checks').get().done,
@@ -261,6 +261,14 @@ test('Атомарная отметка — чужой писатель, отк�
     ticket({ invocation: randomUUID() }),
   ])
     assert.throws(() => apply(admin, expected, bad), conflict);
+  await send('POST', route + 'notes', { kind: 'report', text: 'Результат изменён' });
+  assert.throws(mark, conflict);
+  assert.deepEqual(state(), [0, 0]);
+  const next = await send('POST', route + 'notes', { kind: 'report', text: 'ordinary-review.json sha256 ' + artifact });
+  assert.throws(mark, conflict);
+  expected.reportId = Math.max(...next.notes.filter((n) => n.kind === 'report').map((n) => n.id));
+  issuedAt = Date.now();
+  approval = ticket();
   peer.exec('begin immediate');
   assert.throws(mark, /locked/);
   peer.exec('rollback');
