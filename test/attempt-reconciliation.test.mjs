@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { openDev } from '../pack-server/lib/dev.mjs';
+
+const controller = Object.freeze({
+  via: 'key',
+  role: 'worker',
+  name: 'ocworker',
+  id: 'fixture-controller',
+});
+const operator = Object.freeze({
+  via: 'key',
+  role: 'admin',
+  name: 'operator',
+  id: 'fixture-operator',
+});
+const approved = Object.freeze({
+  kind: 'accepted',
+  safeTerminal: true,
+  noCompetingClaim: true,
+  deliverySatisfied: true,
+});
+const hasStatus =
+  (...statuses) =>
+  (error) =>
+    statuses.includes(error.status);
+
+async function fixture(t, options = {}) {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-reconciliation-fixture-'));
+  let store = openDev(temp, options);
+  t.after(async () => {
+    store.close();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const call = (method, endpoint, body, who = operator) =>
+    store.route(method, endpoint.split('/'), new URLSearchParams(), body, who).then(([, data]) => data);
+  async function start({ checklist, note = 'Verified acceptance and delivery', exact = true } = {}) {
+    const { task } = await call('POST', 'tasks', {
+      title: 'fixture',
+      project: 'fixture-docs',
+      status: 'queued',
+      checklist,
+    });
+    const claim = {
+      id: randomUUID(),
+      generation: task.queueGeneration,
+      attempt: 1,
+      claimIdentity: randomUUID(),
+    };
+    await call(
+      'PUT',
+      'worker',
+      {
+        waiting: [
+          {
+            devId: task.id,
+            queueId: claim.id,
+            queueGeneration: claim.generation,
+            project: task.project,
+          },
+        ],
+      },
+      controller,
+    );
+    const { task: started } = await call(
+      'POST',
+      `tasks/${task.id}/start`,
+      {
+        branch: 'feat/fixture',
+        queueClaim: exact ? claim : { id: claim.id, generation: claim.generation },
+      },
+      controller,
+    );
+    await call(
+      'PUT',
+      'worker',
+      { currentByExecutor: { main: null, freellmapi: null }, waiting: [] },
+      controller,
+    );
+    if (note) await call('POST', `tasks/${task.id}/notes`, { text: note, kind: 'report' }, controller);
+    const seal = () => ({
+      completionId: randomUUID(),
+      queueId: claim.id,
+      baseRev: started.rev,
+      generation: claim.generation,
+      attempt: claim.attempt,
+      claimIdentity: claim.claimIdentity,
+      fence: store.attemptReconciliation.fence(task.id, controller, claim.claimIdentity),
+    });
+    return {
+      id: task.id,
+      seal,
+      claim,
+      get: () => call('GET', `tasks/${task.id}`),
+    };
+  }
+  return {
+    call,
+    start,
+    temp,
+    get api() {
+      return store.attemptReconciliation;
+    },
+    reopen() {
+      store.close();
+      store = openDev(temp, options);
+    },
+  };
+}
+
+test('reconciliation is disabled by default: no table or HTTP path', async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.api, null);
+  const started = await f.start();
+  await assert.rejects(
+    f.call('POST', `tasks/${started.id}/reconcile-attempt`, {}, controller),
+    hasStatus(404),
+  );
+  const db = new DatabaseSync(path.join(f.temp, 'dev.db'), { readOnly: true });
+  assert.equal(
+    db.prepare("select count(*) n from sqlite_master where name='worker_reconcile_receipt'").get().n,
+    0,
+  );
+  db.close();
+});
+
+test('one accepted CAS receipt survives duplicate retries, restart and subsequent manual edit', async (t) => {
+  let verifications = 0;
+  const f = await fixture(t, {
+    verifyReconciliationAuthority: (x) => {
+      verifications++;
+      return { ...approved, reportId: x.reportId };
+    },
+  });
+  const s = await f.start();
+  const intent = s.seal();
+  const receipt = f.api.reconcile(s.id, controller, intent);
+  assert.equal(receipt.status, 'review');
+  assert.equal((await s.get()).task.status, 'review');
+  f.reopen();
+  await f.call('PATCH', `tasks/${s.id}`, {
+    baseRev: receipt.committedRev,
+    status: 'todo',
+  });
+  assert.deepEqual(f.api.read(s.id, controller, intent.completionId), receipt);
+  assert.deepEqual(f.api.reconcile(s.id, controller, intent), receipt);
+  assert.equal(verifications, 1);
+  assert.equal((await s.get()).task.status, 'todo');
+  assert.throws(() => f.api.reconcile(s.id, controller, { ...intent, attempt: 2 }), hasStatus(409));
+  assert.throws(
+    () =>
+      f.api.reconcile(s.id, controller, {
+        ...intent,
+        completionId: randomUUID(),
+      }),
+    hasStatus(409),
+  );
+  assert.throws(() => f.api.read(s.id, { ...controller, id: 'other' }, intent.completionId), hasStatus(404));
+  assert.equal((await s.get()).notes.filter((n) => n.text === 'doing → review').length, 1);
+});
+
+test('stale status, checklist, report and principal fences hold; no ordinary result is release authority', async (t) => {
+  let terminal = null;
+  const f = await fixture(t, {
+    verifyReconciliationAuthority: (x) => terminal && { ...terminal, reportId: x.reportId },
+  });
+  const s = await f.start({ checklist: ['accepted'] });
+  const before = s.seal();
+  await f.call('POST', `tasks/${s.id}/checks`, { done: [1] });
+  assert.equal((await s.get()).task.rev, before.baseRev);
+  terminal = approved;
+  assert.throws(() => f.api.reconcile(s.id, controller, before), hasStatus(409));
+  const beforeReport = s.seal();
+  await f.call('POST', `tasks/${s.id}/notes`, { text: 'Manual note' });
+  assert.equal((await s.get()).task.rev, before.baseRev);
+  assert.throws(() => f.api.reconcile(s.id, controller, beforeReport), hasStatus(409));
+  const beforeStatus = s.seal();
+  assert.throws(
+    () => f.api.reconcile(s.id, { ...controller, id: 'same-name-other-principal' }, beforeStatus),
+    hasStatus(404),
+  );
+  terminal = { ...approved, deliverySatisfied: false };
+  assert.throws(() => f.api.reconcile(s.id, controller, beforeStatus), hasStatus(409));
+  await f.call('PATCH', `tasks/${s.id}`, {
+    baseRev: beforeStatus.baseRev,
+    status: 'todo',
+  });
+  assert.throws(() => f.api.reconcile(s.id, controller, beforeStatus), hasStatus(404));
+  assert.equal((await s.get()).task.status, 'todo');
+  const legacy = await f.start({ exact: false });
+  assert.throws(() => legacy.seal(), hasStatus(404));
+  const withoutReport = await f.start({ note: null });
+  terminal = approved;
+  assert.throws(() => f.api.reconcile(withoutReport.id, controller, withoutReport.seal()), hasStatus(409));
+});
+
+test('confirmed safe remainder releases only the exact old owner and never requeues', async (t) => {
+  const f = await fixture(t, {
+    verifyReconciliationAuthority: () => ({
+      kind: 'releasable',
+      safeTerminal: true,
+      safeToReturn: true,
+      noCompetingClaim: true,
+    }),
+  });
+  const s = await f.start({ note: null, checklist: ['not done'] });
+  const intent = s.seal();
+  const receipt = f.api.reconcile(s.id, controller, intent);
+  assert.equal(receipt.status, 'todo');
+  const { task } = await s.get();
+  assert.equal(task.assignee, null);
+  assert.equal(task.queueGeneration, intent.generation);
+  assert.equal(task.checklist[0].done, false);
+});
+
+test('competing publication and atomic receipt failure leave no partial change', async (t) => {
+  const f = await fixture(t, {
+    verifyReconciliationAuthority: (x) => ({
+      ...approved,
+      reportId: x.reportId,
+    }),
+  });
+  const s = await f.start();
+  const intent = s.seal();
+  const active = {
+    currentByExecutor: { main: null, freellmapi: { devId: s.id } },
+    waiting: [],
+  };
+  const idle = {
+    currentByExecutor: { main: null, freellmapi: null },
+    waiting: [],
+  };
+  await f.call('PUT', 'worker', active, controller);
+  assert.throws(() => f.api.reconcile(s.id, controller, intent), hasStatus(409));
+  await f.call('PUT', 'worker', idle, {
+    ...controller,
+    id: 'another-publisher',
+  });
+  assert.throws(() => f.api.reconcile(s.id, controller, intent), hasStatus(409));
+  await f.call('PUT', 'worker', idle, controller);
+  const db = new DatabaseSync(path.join(f.temp, 'dev.db'));
+  try {
+    db.exec(`create trigger fixture_abort_receipt before insert on worker_reconcile_receipt
+      begin select raise(abort, 'fixture write failure'); end`);
+    assert.throws(() => f.api.reconcile(s.id, controller, intent), /fixture write failure/);
+    const task = await s.get();
+    assert.equal(task.task.status, 'doing');
+    assert.equal(task.task.rev, intent.baseRev);
+    assert.equal(task.notes.filter((n) => n.text === 'doing → review').length, 0);
+    assert.throws(() => f.api.read(s.id, controller, intent.completionId), hasStatus(404));
+    db.exec('drop trigger fixture_abort_receipt');
+    assert.equal(f.api.reconcile(s.id, controller, intent).status, 'review');
+  } finally {
+    db.close();
+  }
+});

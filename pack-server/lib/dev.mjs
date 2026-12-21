@@ -26,6 +26,7 @@ import {
   workerOpencodeUpdate,
 } from './dev-worker.mjs';
 import { openSessionChannel } from './dev-session.mjs';
+import { openAttemptReconciliation } from './attempt-reconciliation.mjs';
 
 // node:sqlite в Node 22 печатает ExperimentalWarning на каждый запуск — глушим только его
 const emit = process.emitWarning;
@@ -273,6 +274,8 @@ export function openDev(
   dataDir,
   {
     backupDays = 14,
+    // Internal paired-rollout seam, intentionally not configured in server.mjs.
+    verifyReconciliationAuthority,
     /** Ник агента очереди OpenCode Worker: в queued задача принадлежит ему */
     workerNick = 'OpenCode',
     files: fileLimits = { maxFile: 50 * 1024 ** 2, maxTotal: 5 * 1024 ** 3, minFree: 1024 ** 3 },
@@ -846,6 +849,17 @@ export function openDev(
       },
     };
   }
+
+  const attemptReconciliation = openAttemptReconciliation({
+    db,
+    tx,
+    checks,
+    getTask,
+    readStartReceipt,
+    setStatus,
+    getFreshSnapshot: workerSnapshot.getForExecutorAdmission,
+    verifyAuthority: verifyReconciliationAuthority,
+  });
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who) {
@@ -1613,6 +1627,7 @@ export function openDev(
 
   return {
     route,
+    attemptReconciliation,
     files,
     sessions,
     getTask,
