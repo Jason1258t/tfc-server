@@ -1,3 +1,4 @@
+import { openOrdinaryCheck } from '../pack-server/lib/ordinary-check-approval.mjs';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -165,3 +166,127 @@ for (const mode of ['unused', 'early', 'current'])
       }
     } else assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
   });
+
+test('Атомарная отметка — чужой писатель, откат, перезапуск и повтор после снятия', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pack-check-'));
+  const pack = openDev(dir, options);
+  const file = join(dir, 'dev.db');
+  const db = new DatabaseSync(file);
+  const peer = new DatabaseSync(file);
+  t.after(async () => {
+    peer.close();
+    db.close();
+    pack.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const send = (method, path, body, who = controller) =>
+    pack.route(method, path.split('/'), new URLSearchParams(), body, who).then(([, data]) => data);
+  const criterion = 'Проверить правку';
+  const { task } = await send(
+    'POST',
+    'tasks',
+    { title: 'local', project: 'fixture-docs', status: 'queued', checklist: [criterion] },
+    admin,
+  );
+  const route = 'tasks/' + task.id + '/';
+  const invocation = randomUUID(),
+    claimIdentity = randomUUID();
+  const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
+  const branch = 'feat/fixture',
+    executorId = 'freellmapi',
+    profileId = 'ordinary-local-code-v1';
+  const selected = {
+    devId: task.id,
+    project: task.project,
+    queueId: queueClaim.id,
+    queueGeneration: task.queueGeneration,
+    trackerRev: task.rev,
+    executorId,
+    executionProfileId: profileId,
+    attempt: { number: 1 },
+  };
+  await send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: selected }, waiting: [] });
+  const { startReceipt: receipt } = await send('POST', route + 'reconcile-start-exclusive', {
+    invocation,
+    queueClaim,
+    baseRev: task.rev,
+    executorId,
+    profileId,
+    branch,
+  });
+  await send('POST', route + 'reconcile-launch', { invocation, claimIdentity });
+  const artifact = 'b'.repeat(64);
+  const { notes } = await send('POST', route + 'notes', {
+    kind: 'report',
+    text: 'ordinary-review.json sha256 ' + artifact,
+  });
+  const expected = {
+    protocol: 'ordinary-check-fixture-v1',
+    receipt,
+    invocation,
+    reportId: notes.find((n) => n.kind === 'report').id,
+    commit: 'a'.repeat(40),
+    artifact,
+    num: 1,
+    criterion,
+  };
+  const a = generateKeyPairSync('ed25519'),
+    b = generateKeyPairSync('ed25519');
+  const policy = {
+    principal: controller.id,
+    operatorId: admin.id,
+    controller: a.publicKey,
+    witness: b.publicKey,
+    branch,
+    criterion,
+  };
+  const apply = openOrdinaryCheck(db, policy);
+  const issuedAt = Date.now();
+  function ticket(extra = {}, key = b.privateKey) {
+    const scope = { ...expected, issuedAt, validUntil: issuedAt + 10000, ...extra };
+    return { scope, signature: sign(null, Buffer.from(JSON.stringify(scope)), key).toString('base64') };
+  }
+  const approval = ticket();
+  const mark = () => apply(admin, expected, approval);
+  const state = () => [
+    peer.prepare('select done from checks').get().done,
+    peer.prepare('select count(*) n from ordinary_check_receipt').get().n,
+  ];
+  assert.throws(() => apply(controller, expected, approval), { status: 403 });
+  assert.throws(() => apply({ ...admin, id: 'other' }, expected, approval), { status: 403 });
+  for (const bad of [
+    ticket({}, a.privateKey),
+    ticket({ validUntil: issuedAt }),
+    ticket({ validUntil: issuedAt + 10001 }),
+    ticket({ invocation: randomUUID() }),
+  ])
+    assert.throws(() => apply(admin, expected, bad), conflict);
+  peer.exec('begin immediate');
+  assert.throws(mark, /locked/);
+  peer.exec('rollback');
+  db.exec("create temp trigger fail_mark before update of done on checks begin select raise(abort,'test-abort'); end");
+  assert.throws(mark, /test-abort/);
+  db.exec('drop trigger fail_mark');
+  assert.deepEqual(state(), [0, 0]);
+  let blocked = false;
+  db.function('compete', () => {
+    try {
+      peer.prepare('update tasks set rev=rev+1 where id=?').run(task.id);
+    } catch (error) {
+      blocked = error.errcode === 5;
+    }
+    return 0;
+  });
+  db.exec('create temp trigger race_mark before update of done on checks begin select compete(); end');
+  assert.deepEqual(mark().applied.done, [1]);
+  assert.equal(blocked, true);
+  assert.deepEqual(state(), [1, 1]);
+  await send('POST', route + 'checks', { undone: [1] }, admin);
+  const reopened = new DatabaseSync(file);
+  try {
+    assert.throws(() => openOrdinaryCheck(reopened, policy)(admin, expected, approval), conflict);
+    assert.deepEqual(state(), [0, 1]);
+  } finally {
+    reopened.close();
+  }
+});
