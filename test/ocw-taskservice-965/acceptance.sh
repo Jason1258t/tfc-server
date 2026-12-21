@@ -46,6 +46,7 @@ teardown() {
 trap teardown EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'printf "CI fixture failed at script line %s\n" "$LINENO" >&2' ERR
 mkdir -p "$ROOT/bin" "$ROOT/home" "$ROOT/$PROJECT" "$ROOT/test"
 mkdir -p "$ROOT/server/ocw-server/lib" "$ROOT/server/ocw-server/migrations"
 mkdir "$TOP/evidence-965"
@@ -94,8 +95,8 @@ grep -Eq "project_id.*\"$PROJECT\"" supabase/config.*
 docker network create --driver bridge --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 "$NET" >/dev/null
 no_network=0
 [[ "$(docker network inspect "$NET" --format '{{ index .Options "com.docker.network.bridge.host_binding_ipv4" }}')" == 127.0.0.1 ]]
-# Ordinary documented Docker path. API gateway/PostgREST and PostgreSQL are not excluded.
-sb --network-id "$NET" start --exclude 'gotrue,realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor' >"$ROOT/start.private.log" 2>&1 ||
+# Keep local Auth enabled: CLI v3.7.0 status reports its local service-role key only when Auth is active.
+sb --network-id "$NET" start --exclude 'realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor' >"$ROOT/start.private.log" 2>&1 ||
   { echo 'isolated Supabase startup failed; no acceptance result' >&2; exit 1; }
 sb status --output json >"$ROOT/status.private.json" 2>"$ROOT/status.private.err"
 mapfile -t ids < <(docker network inspect "$NET" --format '{{range $id,$v := .Containers}}{{println $id}}{{end}}')
