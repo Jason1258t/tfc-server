@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { openOrdinaryEvidence } from '../pack-server/lib/ordinary-evidence-ledger.mjs';
 import { openDev } from '../pack-server/lib/dev.mjs';
 
 const controller = { via: 'key', role: 'worker', name: 'ocworker', id: 'local-controller' };
@@ -17,8 +19,9 @@ const options = {
 };
 const conflict = { status: 409 };
 
-for (const consumed of [false, true])
-  test('Общий допуск Pack, разрешение использовано — ' + consumed, async (t) => {
+for (const mode of ['unused', 'early', 'current'])
+  test('Общий допуск Pack, разрешение использовано — ' + mode, async (t) => {
+    const consumed = mode !== 'unused';
     const dir = await mkdtemp(join(tmpdir(), 'pack-launch-'));
     const old = openDev(dir);
     let current = openDev(dir, options);
@@ -58,7 +61,14 @@ for (const consumed of [false, true])
         'PUT',
         ['worker'],
         new URLSearchParams(),
-        { current: selected, currentByExecutor: slots, waiting: [], ...extra },
+        {
+          current: selected,
+          currentByExecutor: slots,
+          waiting: [],
+          activeByProvider: { freellmapi: { ...selected, provider: 'freellmapi', status: 'running' } },
+          instances: [{ id: 'freellmapi', current: { devId: task.id, queueId: queueClaim.id } }],
+          ...extra,
+        },
         controller,
       );
     const rival = { ...selected, queueId: randomUUID() };
@@ -69,6 +79,16 @@ for (const consumed of [false, true])
       { activeByProvider: { nvidia: rival } },
       { instances: [{ id: 'other', current: rival }] },
       { waiting: [rival] },
+      { instances: [{ id: 'freellmapi', current: { ...selected, queueGeneration: 99, attempt: { number: 2 } } }] },
+      ...[
+        { generation: 99 },
+        { queueGeneration: 99 },
+        { attempt: { number: 2 } },
+        { project: 'wrong' },
+        { executorId: 'main' },
+        { trackerRev: 97 },
+        { claimIdentity: randomUUID() },
+      ].map((change) => ({ activeByProvider: { freellmapi: { ...selected, ...change } } })),
     ];
     for (const bad of conflicts) {
       await publish(bad);
@@ -95,6 +115,32 @@ for (const consumed of [false, true])
       await assert.rejects(launch(), conflict);
     }
     await assert.rejects(post(endpoint + 'start', { queueClaim }, controller, old), conflict);
+    const db = new DatabaseSync(join(dir, 'dev.db'));
+    t.after(() => db.close());
+    const a = generateKeyPairSync('ed25519'),
+      b = generateKeyPairSync('ed25519');
+    const ledger = openOrdinaryEvidence(db, { controller: a.publicKey, witness: b.publicKey });
+    const binding = {
+      principal: controller.id,
+      completionId: randomUUID(),
+      start: startReceipt,
+      reportId: 1,
+      fence: 'a'.repeat(64),
+    };
+    const issuedAt = Date.now();
+    const shared = { binding, invocation, issuedAt, validUntil: issuedAt + 30000, outcome: 'success' };
+    const add = (source, key, data) => {
+      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record: { ...shared, ...data } });
+      ledger.append(source, payload, sign(null, Buffer.from(payload), key.privateKey));
+    };
+    add('controller', a, { released: true, exclusiveTerminal: true });
+    add('witness', b, {
+      noIrreversibleEffect: true,
+      acceptance: 'verified',
+      requiredDelivery: 'verified',
+      issuedAt: mode === 'early' ? issuedAt - 5000 : issuedAt,
+    });
+    assert.throws(() => ledger.confirmStopped(binding));
     const stop = {
       claimIdentity,
       baseRev: startReceipt.committedRev,
@@ -109,5 +155,13 @@ for (const consumed of [false, true])
       await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
       await post(endpoint + 'requeue', {}, admin);
       await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
+      if (mode === 'early') {
+        assert.throws(() => ledger.confirmStopped(binding));
+        await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
+      } else {
+        ledger.confirmStopped(binding);
+        ledger.confirmStopped(binding);
+        assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
+      }
     } else assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
   });

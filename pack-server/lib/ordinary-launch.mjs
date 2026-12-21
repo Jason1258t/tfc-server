@@ -28,7 +28,31 @@ export function openOrdinaryLaunch(db, enabled) {
       const other = (x) => x?.devId === start.devId || x?.queueId === start.queueId;
       const providers = snapshot?.activeByProvider ?? {};
       const instances = snapshot?.instances ?? [];
-      const same = (x) => x?.devId === start.devId && x.queueId === start.queueId;
+      const fields = {
+        project: start.project,
+        generation: start.generation,
+        queueGeneration: start.generation,
+        trackerRev: start.committedRev - 1,
+        baseRev: start.committedRev - 1,
+        executorId: 'freellmapi',
+        provider: 'freellmapi',
+        slot: 1,
+        status: 'running',
+        attemptNumber: start.attempt,
+        attempts: start.attempt,
+        profileId: 'ordinary-local-code-v1',
+        executionProfileId: 'ordinary-local-code-v1',
+      };
+      const consistent = (x) =>
+        Object.entries(fields).every(([key, value]) => !Object.hasOwn(x, key) || x[key] === value) &&
+        !Object.hasOwn(x, 'claimIdentity') &&
+        !Object.hasOwn(x, 'invocation');
+      const same = (x) =>
+        x?.devId === start.devId &&
+        x.queueId === start.queueId &&
+        consistent(x) &&
+        (!Object.hasOwn(x, 'attempt') || (x.attempt?.number === start.attempt && consistent(x.attempt)));
+
       const exact = (x) =>
         same(x) &&
         x.project === start.project &&
@@ -54,7 +78,14 @@ export function openOrdinaryLaunch(db, enabled) {
         Object.entries(providers).some(
           ([id, x]) => other(x) && (terminal || id !== 'freellmapi' || !same(x) || x.attempt?.number !== start.attempt),
         ) ||
-        instances.some((x) => other(x?.current) && (terminal || x.id !== 'freellmapi' || !same(x.current)))
+        instances.some(
+          (x) =>
+            other(x?.current) &&
+            (terminal ||
+              x.id !== 'freellmapi' ||
+              !same(x.current) ||
+              Object.keys(x.current).sort().join(',') !== 'devId,queueId'),
+        )
       )
         conflict();
     },
