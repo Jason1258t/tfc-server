@@ -74,6 +74,7 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { openDev } from './lib/dev.mjs';
+import { openScopedReconciliation, SCOPED_HEADER } from './lib/scoped-reconciliation.mjs';
 import { isExecutorControlAdmin, isExecutorControlNamespace, parseExecutorControl } from './lib/dev-worker.mjs';
 import { verifyAppCheck, verifyIdTokenClaims } from './lib/firebase-auth.mjs';
 import { authorizeAttachmentRequest, isAttachmentWrite } from './lib/attachment-write-policy.mjs';
@@ -121,7 +122,16 @@ const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
+if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
+  throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
+const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
 const dev = openDev(config.dataDir, {
+  ...(scopedReconciliation && {
+    scopedReconciliation,
+    verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
+    authorizeReconciliationController: scopedReconciliation.authorize,
+    authorizeReconciliationControl: scopedReconciliation.authorize,
+  }),
   workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
   files: {
     maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
@@ -441,6 +451,34 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  if (Object.hasOwn(req.headers, SCOPED_HEADER)) {
+    if (Object.hasOwn(req.headers, DAILY_REPORT_AUTH_HEADER))
+      throw new HttpError(403, 'Служебные ключи нельзя совмещать');
+    if (!scopedReconciliation) throw new HttpError(404, 'Служебная сверка попытки недоступна');
+    const scoped = scopedReconciliation.authorizeRequest(req);
+    if (scoped.proof) {
+      const body = await readJsonBody(req, 4096);
+      if (scopedReconciliation.proofReplay(body)) return json(res, 200, { recorded: true });
+      const { devId, claimIdentity, fence } = body;
+      const c = scopedReconciliation;
+      const [status, payload] = await dev.route(
+        'GET',
+        ['tasks', String(devId), 'reconciliation-fence'],
+        new URLSearchParams({ claimIdentity }),
+        null,
+        c.principal,
+      );
+      if (status !== 200 || payload.fence !== fence) throw new HttpError(409, 'Привязка попытки изменилась');
+      const created = c.putProof(body);
+      return json(res, created ? 201 : 200, { recorded: true });
+    }
+    const body = scoped.post ? await readJsonBody(req, 4096) : null;
+    if (scoped.post) scopedReconciliation.checkBody(scoped.parts[2], body);
+    const [status, out] = await dev.route(req.method, scoped.parts, scoped.params, body, scoped.principal);
+    return json(res, status, out);
+  }
+  if (/^Bearer tfcr_/.test(req.headers.authorization ?? ''))
+    throw new HttpError(403, 'Служебный ключ сверки не допускается в общем заголовке');
   // The legacy proxy forwards standard Authorization but never the dedicated header.
   if (Object.hasOwn(req.headers, DAILY_REPORT_AUTH_HEADER)) {
     if (!isDailyReportWrite(req) || Object.hasOwn(req.headers, 'authorization'))

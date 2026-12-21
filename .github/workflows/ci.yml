@@ -30,3 +30,4 @@ jobs:
           test/artifact-only-admission.test.mjs
           test/daily-reports.test.mjs
           test/attempt-reconciliation.test.mjs
+          test/scoped-reconciliation.test.mjs
