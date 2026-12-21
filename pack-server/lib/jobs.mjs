@@ -109,31 +109,8 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
     await git(['-C', repoDir, 'submodule', 'update', '--init', '--recursive', '--depth', '1']);
   }
 
-  /** Подъём tools/ при старте; сборка ждёт его, чтобы два git не работали с одной копией */
-  let toolsReady = Promise.resolve();
-
-  /**
-   * При старте сервера: копия без карточек аддонов — заполнить, не дожидаясь сборки. Иначе после обновления сервера
-   * /site/addons отвечает ошибкой до первой сборки, а её может не быть днями. Возвращает, заполнял ли.
-   */
-  function ensureTools() {
-    const tools = path.join(repoDir, 'tools');
-    const hasCards = () =>
-      fs.existsSync(tools) &&
-      fs.readdirSync(tools, { withFileTypes: true }).some((d) => {
-        return d.isDirectory() && fs.existsSync(path.join(tools, d.name, 'addon.json'));
-      });
-    if (!managedRepo || !fs.existsSync(path.join(repoDir, '.git')) || hasCards()) return Promise.resolve(false);
-    const git = (args) =>
-      new Promise((ok, fail) => execFile('git', args, { timeout: 120_000 }, (e) => (e ? fail(e) : ok())));
-    const filled = fillSubmodules(git).then(hasCards);
-    toolsReady = filled.catch(() => {});
-    return filled;
-  }
-
   /** Код разборщиков: git pull своей копии и npm ci, если поменялся package-lock.json */
   async function prepareRepo(j) {
-    await toolsReady;
     const hasRepo = fs.existsSync(path.join(repoDir, 'scripts', 'pack.mjs'));
     if (!managedRepo) {
       if (!hasRepo) throw new Error(`в ${repoDir} нет scripts/pack.mjs — укажите REPO_DIR`);
@@ -146,7 +123,7 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
         await run(j, 'git', ['-C', repoDir, 'fetch', '--depth', '1', 'origin', repoBranch]);
         await run(j, 'git', ['-C', repoDir, 'reset', '--hard', 'FETCH_HEAD']);
       }
-      // Код пакетов и аддоны закреплены подмодулями: сначала заполняем их, затем ставим workspace-зависимости.
+      // Код пакетов закреплён подмодулями: сначала заполняем их, затем ставим workspace-зависимости.
       await fillSubmodules((args) => run(j, 'git', args));
       const lock = path.join(repoDir, 'package-lock.json');
       const stamp = path.join(repoDir, 'node_modules', '.tfc-lock-sha');
@@ -299,8 +276,6 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     },
-
-    ensureTools,
 
     busy: () => ({ running: running?.id ?? null, queued: queue.map((q) => q.id) }),
   };

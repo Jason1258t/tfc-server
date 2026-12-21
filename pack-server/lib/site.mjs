@@ -8,8 +8,9 @@
  * кешируются на SITE_CACHE_SEC (по умолчанию 5 минут), а файлы схем — на диске навсегда (файл с данным id
  * не меняется: правка схемы на сайте — новый файл).
  *
- * Аддоны: карточки tools/<мод>/addon.json из той же копии репозитория + версии из Firestore addonVersions
- * (packages/core/src/addonVersions.ts); jar версий — блобы этого сервера по sha256 (/blobs/<sha256>).
+ * Аддоны: карточки из снимка закреплённого каталога tfc-addons (src/data/addonsCatalog.json той же копии
+ * репозитория) + версии из Firestore addonVersions (packages/core/src/addonVersions.ts); jar версий — блобы этого
+ * сервера по sha256 (/blobs/<sha256>).
  */
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -420,21 +421,19 @@ export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl 
     return { id, updateTime: d.updateTime, ...data };
   }
 
-  /** Карточки аддонов из копии репозитория (tools/<мод>/addon.json) */
+  /** Карточки аддонов из снимка закреплённого каталога (src/data/addonsCatalog.json) */
   function addonCards() {
-    const tools = path.join(repoDir, 'tools');
-    if (!fs.existsSync(tools)) return [];
-    const out = [];
-    for (const d of fs.readdirSync(tools, { withFileTypes: true })) {
-      const f = path.join(tools, d.name, 'addon.json');
-      if (!d.isDirectory() || !fs.existsSync(f)) continue;
-      try {
-        out.push(JSON.parse(fs.readFileSync(f, 'utf8')));
-      } catch (e) {
-        console.error(`карточка ${f}: ${e.message}`);
-      }
+    const file = path.join(repoDir, 'src', 'data', 'addonsCatalog.json');
+    if (!fs.existsSync(file)) return [];
+    try {
+      const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (snapshot?.schema !== 1 || !Array.isArray(snapshot.addons))
+        throw new Error('ожидался снимок каталога (schema 1, addons[])');
+      return snapshot.addons.filter((c) => c && typeof c === 'object');
+    } catch (e) {
+      console.error(`снимок карточек аддонов ${file}: ${e.message}`);
+      return [];
     }
-    return out;
   }
 
   /**
@@ -449,7 +448,7 @@ export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl 
     if (!cards.length)
       throw new HttpError(
         503,
-        `На сервере сборки нет карточек аддонов (${path.join(repoDir, 'tools')}) — сообщите хосту`,
+        `На сервере сборки нет снимка карточек аддонов (${path.join(repoDir, 'src', 'data', 'addonsCatalog.json')}) — сообщите хосту`,
       );
     const versions = await cached('addonVersions');
     const out = [];
