@@ -304,7 +304,12 @@ test('Атомарная отметка — чужой писатель, отк�
 for (const dynamic of [false, true])
   test('Пара через v3 — ' + (dynamic ? 'отдельная подпись оператора' : 'заданный хеш'), (t) => checkPair(t, dynamic));
 
-async function checkPair(t, dynamic) {
+for (const outcome of ['partial', 'failed']) test('Остаток через v3 — ' + outcome, (t) => checkPair(t, false, outcome));
+
+for (const mismatch of ['done', 'different', 'accepted-result', 'wrong-commit'])
+  test('Остаток запрещён до снятия снимка — ' + mismatch, (t) => checkPair(t, false, 'partial', mismatch));
+
+async function checkPair(t, dynamic, outcome, mismatch) {
   const operator = generateKeyPairSync('ed25519');
   const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
   const a = generateKeyPairSync('ed25519'),
@@ -344,7 +349,7 @@ async function checkPair(t, dynamic) {
   const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
   const profileId = 'ordinary-local-code-v1',
     executorId = 'freellmapi';
-  const artifact = { sourceCommit: 'b'.repeat(40), changes: [] };
+  const artifact = { sourceCommit: (mismatch === 'wrong-commit' ? 'c' : 'b').repeat(40), changes: [] };
   const digest = createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
   let calls = 0;
   const legacyOptions = {
@@ -371,7 +376,9 @@ async function checkPair(t, dynamic) {
     baseRev: task.rev,
     invocation,
     commit: 'b'.repeat(40),
-    ...(dynamic ? { operatorKey: operator.publicKey } : { artifact: digest }),
+    ...(dynamic
+      ? { operatorKey: operator.publicKey }
+      : { artifact: outcome && mismatch !== 'accepted-result' ? 'a'.repeat(64) : digest }),
   };
   pack.close();
   pack = openDev(dir, { ...paired, ordinaryCheckPolicy: policy });
@@ -399,6 +406,80 @@ async function checkPair(t, dynamic) {
     kind: 'report',
     text: 'ordinary-review.json sha256 ' + digest,
   });
+  if (outcome) {
+    if (mismatch === 'done') await post(path + 'checks', { done: [1] }, admin);
+    if (mismatch === 'different') await post(path + 'checks', { add: ['Другой пункт'] }, admin);
+    await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+    const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
+    const binding = {
+      principal: controller.id,
+      completionId: randomUUID(),
+      start,
+      reportId: notes.find((n) => n.kind === 'report').id,
+      fence,
+    };
+    const issuedAt = Date.now();
+    const common = { binding, invocation, issuedAt, validUntil: issuedAt + 30000, outcome };
+    const statement = (source, key, data) => {
+      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record: { ...common, ...data } });
+      return {
+        source,
+        claimIdentity,
+        payload,
+        signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
+      };
+    };
+    const witness = (extra = {}) =>
+      statement('witness', b, {
+        noIrreversibleEffect: true,
+        safeRemainder: true,
+        requiredDelivery: 'none-pending',
+        acceptance: 'incomplete',
+        artifact,
+        remainder: { num: 1, criterion, reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed' },
+        ...extra,
+      });
+    const first = statement('controller', a, { released: true, exclusiveTerminal: true });
+    assert.equal((await publish(first)).proof, null);
+    if (mismatch) {
+      await assert.rejects(publish(witness()), conflict);
+      assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+      return;
+    }
+    for (const bad of [
+      { artifact: { ...artifact, changes: [{ file: 'other' }] } },
+      { artifact: { ...artifact, sourceCommit: 'c'.repeat(40) } },
+      { artifact: undefined },
+      { acceptedCheck: {} },
+      { remainder: undefined },
+      { remainder: { num: 1, criterion, reason: 'unknown' } },
+      { requiredDelivery: 'unknown' },
+      { noIrreversibleEffect: false },
+    ])
+      await assert.rejects(publish(witness(bad)), conflict);
+    assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+    pack.close();
+    pack = openDev(dir, paired);
+    assert.equal((await publish(witness())).proof.kind, 'releasable');
+    const intent = {
+      claimIdentity,
+      baseRev: start.committedRev,
+      attempt: 1,
+      generation: queueClaim.generation,
+      queueId: queueClaim.id,
+      completionId: binding.completionId,
+      fence,
+    };
+    await post(path + 'reconciliation-arm', intent);
+    const commit = () => post(path + 'reconcile-attempt-ordered', intent);
+    const result = await commit();
+    assert.equal(result.receipt.status, 'todo');
+    assert.deepEqual(await commit(), result);
+    const after = (await send('GET', 'tasks/' + task.id)).task;
+    assert.equal(after.status, 'todo');
+    assert.equal(after.assignee ?? null, null);
+    return;
+  }
   const issued = Date.now();
   function countersign(scope, key = operator.privateKey) {
     return sign(

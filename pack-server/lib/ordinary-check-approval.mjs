@@ -275,7 +275,18 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
     pin.witness !== keyId(keys.witness)
   )
     conflict();
-  if (record.outcome !== 'success') return;
+  const complete = record.outcome === 'success';
+  if (record.artifact?.sourceCommit !== pin.commit || !Array.isArray(record.artifact.changes)) conflict();
+  const actual = createHash('sha256').update(JSON.stringify(record.artifact)).digest('hex');
+  const latest = db
+    .prepare("select id,text,created_at from notes where task_id=? and kind='report' order by id desc limit 1")
+    .get(r.devId);
+  if (
+    latest?.id !== binding.reportId ||
+    latest.text !== 'ordinary-review.json sha256 ' + actual ||
+    latest.created_at > record.issuedAt
+  )
+    conflict();
   if (db.prepare('select 1 from ordinary_check_invalidated where invocation=?').get(record.invocation)) conflict();
   const items = db
     .prepare(
@@ -283,10 +294,28 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
     where t.id=? and t.branch=? and k.removed_at is null`,
     )
     .all(r.devId, pin.branch);
-  if (items.length !== 1 || items[0].num !== 1 || items[0].text !== pin.criterion || items[0].done !== 1) conflict();
+  if (items.length !== 1 || items[0].num !== 1 || items[0].text !== pin.criterion || items[0].done !== Number(complete))
+    conflict();
   const row = db
     .prepare('select * from ordinary_check_receipt where claim=? and invocation=? and task_id=?')
     .get(r.claimIdentity, record.invocation, r.devId);
+  if (!complete) {
+    // Нельзя вернуть карточку с уже подтверждённым результатом или иным остатком.
+    if (
+      row ||
+      record.acceptedCheck !== undefined ||
+      actual === pin.artifact ||
+      !['partial', 'failed'].includes(record.outcome) ||
+      !isDeepStrictEqual(record.remainder, {
+        num: 1,
+        criterion: pin.criterion,
+        reason: record.outcome === 'partial' ? 'handoff' : 'local-validation-failed',
+      })
+    )
+      conflict();
+    return;
+  }
+  if (record.remainder !== undefined) conflict();
   if (!row || row.operator !== pin.operatorId || !verify(null, Buffer.from(row.payload), keys.witness, row.signature))
     conflict();
   const signed = JSON.parse(row.payload);
@@ -312,8 +341,7 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
       criterion: pin.criterion,
     }) ||
     !isDeepStrictEqual(record.acceptedCheck, scope) ||
-    record.artifact?.sourceCommit !== pin.commit ||
-    createHash('sha256').update(JSON.stringify(record.artifact)).digest('hex') !== digest
+    actual !== digest
   )
     conflict();
 }
