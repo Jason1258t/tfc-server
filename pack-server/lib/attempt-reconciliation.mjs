@@ -70,6 +70,7 @@ export function openAttemptReconciliation({
       schema: 1,
       devId: row.task_id,
       completionId: row.completion_id,
+      intentDigest: row.payload_digest,
       committedRev: row.committed_rev,
       status: row.status,
       recordedAt: row.recorded_at,

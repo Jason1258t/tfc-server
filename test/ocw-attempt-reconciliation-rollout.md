@@ -18,3 +18,13 @@ This change is deliberately inert on existing deployments: no new HTTP route, co
 3. Deploy Pack first with the pilot disabled, then the compatible worker; only then run a scoped controlled normal attempt with no overlapping writers. Verify terminal record, exact receipt/read-back, live status and no repeat start. Roll back by disabling the pilot before changing processes; do not reconcile old cards by fabricating receipts.
 
 Synthetic SQLite verifies default-off, stale revision, same-revision checklist/note mutation, principal changes, unsupported legacy attempt, incomplete delivery, competing publication, transaction rollback, audit note uniqueness, restart/read-back and safe remainder. It does not prove a live report or worker-to-Pack auth chain.
+
+## Paired boundary proof (stage 2)
+
+The previously planned route names are now represented by a default-disabled Pack handler. No production config wires either prerequisite: `authorizeReconciliationController` (dedicated authenticated worker-role identity, never generic admin or legacy runner) and `verifyReconciliationAuthority` (trusted exact terminal record). The capability and fenced routes return 404 by default. An old or rolled-back Pack cannot accidentally invoke generic start: the adapter only calls the versioned reconciliation start path and will not fallback.
+
+The versioned start additionally binds the signed fresh scheduler's selected slot/profile and queued revision under the same immediate transaction. The completion receipt includes a canonical intent digest so a read-back cannot be mistaken for a request with the same completion ID but different fence. Both endpoints still require the stable dedicated principal that created the ordinary-start receipt.
+
+The isolated worker proof (in the corresponding worker branch) uses separate disposable Pack and worker SQLite files and real loopback HTTP. Point it at this checkout:
+`OCW_PACK_DEV_MODULE=/absolute/server/pack-server/lib/dev.mjs node --test test/terminal-reconciliation-pack-proof.mjs`.
+Its authority record and credentials are fixtures; **none proves production credential isolation**. Do not opt in or expose an HTTP endpoint until a controller-only authenticated identity exists, an immutable exact terminal-evidence store can drive the verifier independently from runners, and a verified before-launch/outbox driver handles a bounded uncertainty budget and holds definitive conflicts. No new production scopes, timers or worker scheduler changes in this branch.

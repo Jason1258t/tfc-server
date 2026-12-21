@@ -248,3 +248,27 @@ test('competing publication and atomic receipt failure leave no partial change',
     db.close();
   }
 });
+
+test('versioned routes require both explicit proof wiring and dedicated worker-role identity', async (t) => {
+  const authorize = (who) => who.id === controller.id;
+  const authority = () => null;
+  const onlyPolicy = await fixture(t, { authorizeReconciliationController: authorize });
+  const onlyProof = await fixture(t, { verifyReconciliationAuthority: authority });
+  for (const f of [onlyPolicy, onlyProof])
+    await assert.rejects(f.call('GET', 'worker/reconciliation-capability', null, controller), hasStatus(404));
+  const f = await fixture(t, {
+    authorizeReconciliationController: authorize,
+    verifyReconciliationAuthority: authority,
+  });
+  assert.equal((await f.call('GET', 'worker/reconciliation-capability', null, controller)).reconciliation.version, 1);
+  await assert.rejects(f.call('GET', 'worker/reconciliation-capability', null, operator), hasStatus(403));
+  await assert.rejects(
+    f.call('GET', 'worker/reconciliation-capability', null, { ...controller, role: 'admin' }),
+    hasStatus(403),
+  );
+  await assert.rejects(
+    f.call('POST', 'tasks/1/reconcile-start', { by: controller.name }, { ...controller, id: 'legacy-runner' }),
+    hasStatus(403),
+  );
+  await assert.rejects(f.call('GET', 'worker/reconciliation-capability/extra', null, controller), hasStatus(404));
+});
