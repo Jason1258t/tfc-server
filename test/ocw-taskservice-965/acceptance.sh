@@ -99,7 +99,9 @@ no_network=0
 sb --network-id "$NET" start --exclude 'realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor' >"$ROOT/start.private.log" 2>&1 ||
   { echo 'isolated Supabase startup failed; no acceptance result' >&2; exit 1; }
 sb status --output json >"$ROOT/status.private.json" 2>"$ROOT/status.private.err"
-mapfile -t ids < <(docker network inspect "$NET" --format '{{range $id,$v := .Containers}}{{println $id}}{{end}}')
+members="$(docker network inspect "$NET" --format '{{json .Containers}}' | jq -er 'keys[]')"
+mapfile -t ids <<<"$members"
+for id in "${ids[@]}"; do [[ "$id" =~ ^[0-9a-f]{64}$ ]]; done
 (( ${#ids[@]} > 0 ))
 # Fail before creating any synthetic behavior on a wrongly exposed or non-Supabase stack.
 docker inspect --format '{{json .NetworkSettings.Ports}}' "${ids[@]}" | jq -se '
