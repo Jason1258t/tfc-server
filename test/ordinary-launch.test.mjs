@@ -340,6 +340,16 @@ test('Публикация пары через контроллер v3 пров�
     executorId = 'freellmapi';
   const artifact = { sourceCommit: 'b'.repeat(40), changes: [] };
   const digest = createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+  let calls = 0;
+  const legacyOptions = {
+    ...options,
+    verifyReconciliationAuthority: () => {
+      calls++;
+      return null;
+    },
+  };
+  const old = openDev(dir, legacyOptions);
+  t.after(() => old.close());
   const approve = (body, who = admin) => post(path + 'reconciliation-check', body, who);
   await assert.rejects(approve({}), { status: 404 });
   const policy = {
@@ -488,6 +498,35 @@ test('Публикация пары через контроллер v3 пров�
   assert.equal(pair.validUntil, issuedAt + 22000);
   assert.deepEqual(await publish(first), pair);
   assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+  await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+  const intent = {
+    claimIdentity,
+    baseRev: start.committedRev,
+    attempt: 1,
+    generation: queueClaim.generation,
+    queueId: queueClaim.id,
+    completionId: binding.completionId,
+    fence,
+  };
+  assert.equal((await post(path + 'reconciliation-arm', intent)).control.state, 'armed');
+  const reopened = openDev(dir, legacyOptions);
+  try {
+    for (const legacy of [old, reopened]) {
+      await assert.rejects(
+        legacy.route(
+          'POST',
+          (path + 'reconcile-attempt-ordered').split('/'),
+          new URLSearchParams(),
+          intent,
+          controller,
+        ),
+        conflict,
+      );
+    }
+    assert.equal(calls, 0);
+  } finally {
+    reopened.close();
+  }
   const audit = new DatabaseSync(join(dir, 'dev.db'));
   try {
     const ledger = openOrdinaryEvidence(audit, paired.ordinaryEvidenceKeys);

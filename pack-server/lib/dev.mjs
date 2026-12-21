@@ -897,6 +897,12 @@ export function openDev(
     verifyAuthority:
       typeof verifyTerminal === 'function'
         ? (binding) => {
+            // Политика могла появиться после открытия соединения. Проверяем под блокировкой записи.
+            if (
+              !evidence &&
+              db.prepare("select 1 from sqlite_master where type='table' and name='ordinary_check_policy'").get()
+            )
+              throw new HttpError(409, 'Для приёмки нужны закреплённые ключи свидетельств');
             const proof = verifyTerminal(binding);
             launch.commit(binding, proof);
             return proof;

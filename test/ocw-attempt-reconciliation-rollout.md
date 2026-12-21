@@ -91,3 +91,5 @@ Supplying ordinaryCheckPolicy with the two public keys before launch pins one qu
 Once this database uses pinned acceptance, unpinned pairs cannot authorize a terminal transition. Reopening without the operator route retains the pin. A successful pair requires the current sole completed item, a matching operator receipt and witness signature, and the same artifact and report in the terminal evidence. Production supplies no policy.
 
 Any later checklist edit invalidates the operator receipt for terminal acceptance, including undo followed by a new mark. The invalidation survives process restart.
+
+The terminal transaction refuses a legacy verification callback once a policy exists, including on connections opened before enrollment.
