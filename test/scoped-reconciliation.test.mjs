@@ -79,12 +79,7 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   seed.close();
   await writeFile(
     join(temp, 'keys.json'),
-    JSON.stringify(
-      [ordinary, admin].map(({ via, ...who }) => ({
-        ...who,
-        hash: hash(who.id),
-      })),
-    ),
+    JSON.stringify([ordinary, admin].map(({ id, name, role }) => ({ id, name, role, hash: hash(id) }))),
   );
   const opt = {
     scope,
