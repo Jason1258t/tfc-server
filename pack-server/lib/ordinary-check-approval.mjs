@@ -313,9 +313,29 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
       })
     )
       conflict();
+    if (pin.operatorKey) {
+      const key = createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pin.operatorKey, 'base64') });
+      const { invocation, outcome, remainder, issuedAt, validUntil } = record;
+      requireCounterSignature(
+        key,
+        pin,
+        {
+          protocol: 'ordinary-remainder-v1',
+          binding: record.binding,
+          invocation,
+          commit: pin.commit,
+          artifact: actual,
+          outcome,
+          remainder,
+          issuedAt,
+          validUntil,
+        },
+        record.remainderSignature,
+      );
+    } else if (record.remainderSignature !== undefined) conflict();
     return;
   }
-  if (record.remainder !== undefined) conflict();
+  if (record.remainder !== undefined || record.remainderSignature !== undefined) conflict();
   if (!row || row.operator !== pin.operatorId || !verify(null, Buffer.from(row.payload), keys.witness, row.signature))
     conflict();
   const signed = JSON.parse(row.payload);

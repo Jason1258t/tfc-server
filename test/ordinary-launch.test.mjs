@@ -306,6 +306,9 @@ for (const dynamic of [false, true])
 
 for (const outcome of ['partial', 'failed']) test('Остаток через v3 — ' + outcome, (t) => checkPair(t, false, outcome));
 
+for (const outcome of ['partial', 'failed'])
+  test('Оператор подтверждает остаток — ' + outcome, (t) => checkPair(t, true, outcome));
+
 for (const mismatch of ['done', 'different', 'accepted-result', 'wrong-commit'])
   test('Остаток запрещён до снятия снимка — ' + mismatch, (t) => checkPair(t, false, 'partial', mismatch));
 
@@ -429,6 +432,18 @@ async function checkPair(t, dynamic, outcome, mismatch) {
         signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
       };
     };
+    const remainder = { num: 1, criterion, reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed' };
+    const scope = {
+      protocol: 'ordinary-remainder-v1',
+      binding,
+      invocation,
+      commit: policy.commit,
+      artifact: digest,
+      outcome,
+      remainder,
+      issuedAt,
+      validUntil: common.validUntil,
+    };
     const witness = (extra = {}) =>
       statement('witness', b, {
         noIrreversibleEffect: true,
@@ -436,11 +451,22 @@ async function checkPair(t, dynamic, outcome, mismatch) {
         requiredDelivery: 'none-pending',
         acceptance: 'incomplete',
         artifact,
-        remainder: { num: 1, criterion, reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed' },
+        remainder,
+        ...(dynamic ? { remainderSignature: countersign(scope) } : {}),
         ...extra,
       });
     const first = statement('controller', a, { released: true, exclusiveTerminal: true });
     assert.equal((await publish(first)).proof, null);
+    if (dynamic) {
+      for (const remainderSignature of [
+        undefined,
+        countersign({ ...scope, protocol: 'ordinary-check-fixture-v1' }),
+        countersign(scope, a.privateKey),
+        countersign(scope, b.privateKey),
+        countersign({ ...scope, binding: { ...binding, completionId: randomUUID() } }),
+      ])
+        await assert.rejects(publish(witness({ remainderSignature })), conflict);
+    }
     if (mismatch) {
       await assert.rejects(publish(witness()), conflict);
       assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
