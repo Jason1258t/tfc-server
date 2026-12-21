@@ -228,7 +228,6 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   } finally {
     legacy.close();
   }
-  const before = await call('GET', 'worker', null, admin.id);
   const unrelatedBefore = await call('GET', `tasks/${unrelated.id}`, null, admin.id);
   assert.equal((await call('GET', cap, null, controller)).body.reconciliation.version, 2);
   const started = await call('POST', startRoute, start, controller);
@@ -266,6 +265,15 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   assert.equal((await call('POST', proofRoute, proof, verifier)).status, 201);
   assert.equal((await call('POST', proofRoute, proof, verifier)).status, 200);
   assert.equal((await call('POST', proofRoute, { ...proof, completionId: randomUUID() }, verifier)).status, 409);
+  // Даже точное отдельное доказательство не даёт права перейти по снимку до запуска.
+  assert.equal((await call('POST', deliverRoute, intent, controller)).status, 409);
+  await sleep(5);
+  assert.equal((await call('PUT', 'worker', emptyLanes, admin.id)).status, 200);
+  assert.equal((await call('POST', deliverRoute, intent, controller)).status, 409);
+  assert.equal((await call('PUT', 'worker', competing, ordinary.id)).status, 200);
+  assert.equal((await call('POST', deliverRoute, intent, controller)).status, 409);
+  assert.equal((await call('PUT', 'worker', emptyLanes, ordinary.id)).status, 200);
+  const before = await call('GET', 'worker', null, admin.id);
   await stop();
   call = await launch();
   const done = await call('POST', deliverRoute, intent, controller);

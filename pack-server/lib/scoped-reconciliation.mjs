@@ -106,7 +106,7 @@ export function openScopedReconciliation(filename, directory) {
     name: c.ordinaryPublisherName,
   });
 
-  function snapshot(who, now, mode, readOrdinary) {
+  function snapshot(who, now, mode, readOrdinary, after) {
     if (!authorize(who)) return null;
     const source = readOrdinary(ordinaryPrincipal, now);
     const lanes = source?.currentByExecutor;
@@ -123,7 +123,8 @@ export function openScopedReconciliation(filename, directory) {
       ].some((entry) => entry?.devId === scope.devId || entry?.queueId === scope.queueId)
     )
       return null;
-    if (mode === 'terminal' && !read.get(scope.claimIdentity)) return null;
+    if (mode === 'terminal' && (!positive(after) || source.publishedAt <= after || !read.get(scope.claimIdentity)))
+      return null;
     const currentByExecutor = { main: null, freellmapi: null };
     if (mode === 'start')
       currentByExecutor[scope.executorId] = {

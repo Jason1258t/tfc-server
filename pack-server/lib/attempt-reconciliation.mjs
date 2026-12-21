@@ -239,7 +239,7 @@ export function openAttemptReconciliation({
       requireGuard(id, who, b, payloadDigest);
       const { task, startReceipt } = matchCurrent(id, who, b);
       // A fresh worker publication can veto the mutation, never authorize one.
-      const snapshot = getFreshSnapshot(who, Date.now());
+      const snapshot = getFreshSnapshot(who, Date.now(), { task, startReceipt });
       const slots = snapshot?.currentByExecutor;
       const competes = (entry) => entry?.devId === id || entry?.queueId === b.queueId;
       if (

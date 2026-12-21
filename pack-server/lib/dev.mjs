@@ -857,8 +857,8 @@ export function openDev(
     };
   }
 
-  const scopedSnapshot = (who, now, mode) =>
-    scopedReconciliation?.snapshot(who, now, mode, workerSnapshot.getForExecutorAdmission);
+  const scopedSnapshot = (who, now, mode, after) =>
+    scopedReconciliation?.snapshot(who, now, mode, workerSnapshot.getForExecutorAdmission, after);
   const attemptReconciliation = openAttemptReconciliation({
     db,
     tx,
@@ -867,7 +867,7 @@ export function openDev(
     readStartReceipt,
     setStatus,
     getFreshSnapshot: scopedReconciliation
-      ? (who, now) => scopedSnapshot(who, now, 'terminal')
+      ? (who, now, { task }) => scopedSnapshot(who, now, 'terminal', task.updated_at)
       : workerSnapshot.getForExecutorAdmission,
     verifyAuthority: verifyReconciliationAuthority,
     orderedControl: typeof authorizeReconciliationControl === 'function',
