@@ -1,3 +1,4 @@
+import { ordinaryTerminalVerifier } from '../pack-server/lib/ordinary-terminal-proof.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -90,6 +91,16 @@ async function fixture(t, options = {}) {
     return {
       id: task.id,
       seal,
+      receipt: () =>
+        store
+          .route(
+            'GET',
+            ['tasks', String(task.id), 'start-receipt'],
+            new URLSearchParams({ claimIdentity: claim.claimIdentity }),
+            null,
+            controller,
+          )
+          .then(([, data]) => data.startReceipt),
       claim,
       get: () => call('GET', `tasks/${task.id}`),
     };
@@ -343,4 +354,102 @@ test('ordered enrollment is a durable fence even for a v1 connection opened befo
   assert.equal((await call('POST', `tasks/${task.id}/reconciliation-revoke`, binding)).control.state, 'revoked');
   await assert.rejects(call('POST', `tasks/${task.id}/reconcile-attempt-ordered`, b), hasStatus(409));
   assert.equal((await f.call('GET', `tasks/${task.id}`)).task.status, 'doing');
+});
+
+async function ordinary(t, outcome = 'success') {
+  const ledger = new Map();
+  const observations = new Map();
+  const f = await fixture(t, {
+    verifyReconciliationAuthority: ordinaryTerminalVerifier(
+      (id) => ledger.get(id),
+      (id) => observations.get(id),
+    ),
+  });
+  const s = await f.start();
+  const intent = s.seal();
+  const binding = {
+    principal: controller.id,
+    start: await s.receipt(),
+    completionId: intent.completionId,
+    fence: intent.fence,
+    reportId: (await s.get()).notes.find((n) => n.kind === 'report').id,
+  };
+  const shared = { binding, outcome, invocation: randomUUID(), validUntil: Date.now() + 30000 };
+  const record = { ...shared, released: true, exclusiveTerminal: true };
+  const witness = {
+    ...structuredClone(shared),
+    noIrreversibleEffect: true,
+    safeRemainder: outcome !== 'success',
+    acceptance: outcome === 'success' ? 'verified' : 'incomplete',
+    requiredDelivery: outcome === 'success' ? 'verified' : 'none-pending',
+  };
+  ledger.set(intent.completionId, record);
+  observations.set(intent.completionId, witness);
+  const write = () => f.api.reconcile(s.id, controller, intent);
+  const read = () => f.api.read(s.id, controller, intent.completionId);
+  return { f, s, intent, record, witness, observations, write, read };
+}
+
+for (const [outcome, status] of Object.entries({ success: 'review', partial: 'todo', failed: 'todo' }))
+  test('Обычная попытка и потеря ответа — ' + outcome, async (t) => {
+    const { f, s, intent, observations, write, read } = await ordinary(t, outcome);
+    assert.throws(read, hasStatus(404));
+    write();
+    observations.clear();
+    f.reopen();
+    const receipt = read();
+    assert.equal(receipt.status, status);
+    assert.deepEqual(write(), receipt);
+    const { task, notes } = await s.get();
+    assert.equal(task.rev, intent.baseRev + 1);
+    assert.equal(task.status, status);
+    assert.equal(task.queueGeneration, intent.generation);
+    if (status === 'todo') assert.equal(task.assignee, null);
+    assert.equal(notes.filter((n) => n.text === 'doing → ' + status).length, 1);
+  });
+
+test('Отмена и неполные свидетельства оставляют карточку без изменений', async (t) => {
+  for (const [outcome, change] of [
+    ['cancelled', () => {}],
+    ['failed', (x) => x.observations.clear()],
+    ['partial', (x) => delete x.witness.noIrreversibleEffect],
+    ['failed', (x) => (x.witness.safeRemainder = false)],
+    ['success', (x) => (x.witness.requiredDelivery = 'blocked')],
+    ['success', (x) => (x.witness.invocation = randomUUID())],
+    ['success', (x) => (x.witness.validUntil = Date.now())],
+    ['success', (x) => (x.record.exclusiveTerminal = false)],
+    ['success', (x) => (x.record.released = false)],
+    ['success', (x) => x.witness.binding.start.attempt++],
+    ['success', (x) => x.record.binding.start.generation++],
+    ['success', (x) => x.witness.binding.reportId++],
+  ]) {
+    const x = await ordinary(t, outcome);
+    const before = await x.s.get();
+    change(x);
+    assert.throws(x.write, hasStatus(409));
+    assert.throws(x.read, hasStatus(404));
+    assert.deepEqual(await x.s.get(), before);
+  }
+});
+
+test('Вторая SQLite-сессия между чтением и записью отменяет старое решение', async (t) => {
+  for (const mutation of [
+    "update tasks set assignee='other'",
+    "update tasks set claim_id='external', claim_ttl=9999999999999",
+    'update tasks set rev=rev+1',
+    'update tasks set queue_generation=queue_generation+1',
+    "update worker_start_receipt set identity='" + randomUUID() + "'",
+  ]) {
+    const x = await ordinary(t);
+    const db = new DatabaseSync(path.join(x.f.temp, 'dev.db'));
+    try {
+      db.exec(mutation);
+    } finally {
+      db.close();
+    }
+    const before = await x.s.get();
+    assert.throws(x.write, hasStatus(404, 409));
+    assert.throws(x.read, hasStatus(404));
+    assert.deepEqual(await x.s.get(), before);
+  }
 });
