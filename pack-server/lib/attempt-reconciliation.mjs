@@ -41,9 +41,7 @@ export function openAttemptReconciliation({
   // Never authorize via claim payload/display name, injected model output or presence of a worker key alone.
   if (typeof verifyAuthority !== 'function') return null;
   db.exec(SCHEMA);
-  const getReceipt = db.prepare(
-    'select * from worker_reconcile_receipt where principal=? and completion_id=?',
-  );
+  const getReceipt = db.prepare('select * from worker_reconcile_receipt where principal=? and completion_id=?');
   const getAttemptReceipt = db.prepare(
     'select completion_id from worker_reconcile_receipt where task_id=? and start_identity=?',
   );
@@ -57,17 +55,7 @@ export function openAttemptReconciliation({
     const note = lastNote.get(t.id);
     const report = lastReport.get(t.id);
     return {
-      fence: digest([
-        t.id,
-        t.status,
-        t.project,
-        t.assignee,
-        t.branch,
-        t.rev,
-        checklist,
-        note ?? null,
-        report ?? null,
-      ]),
+      fence: digest([t.id, t.status, t.project, t.assignee, t.branch, t.rev, checklist, note ?? null, report ?? null]),
       checklist,
       report,
     };
@@ -173,16 +161,7 @@ export function openAttemptReconciliation({
       const now = Date.now();
       // setStatus uses the enclosing transaction and writes one status audit note.
       setStatus(task, status, startReceipt.holder, now, status === 'todo' ? { assignee: null } : {});
-      putReceipt.run(
-        who.id,
-        b.completionId,
-        payloadDigest,
-        id,
-        b.claimIdentity,
-        getTask(id).rev,
-        status,
-        now,
-      );
+      putReceipt.run(who.id, b.completionId, payloadDigest, id, b.claimIdentity, getTask(id).rev, status, now);
       return read(id, who, b.completionId);
     }, true);
   }

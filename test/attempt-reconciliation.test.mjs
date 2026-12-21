@@ -76,12 +76,7 @@ async function fixture(t, options = {}) {
       },
       controller,
     );
-    await call(
-      'PUT',
-      'worker',
-      { currentByExecutor: { main: null, freellmapi: null }, waiting: [] },
-      controller,
-    );
+    await call('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: null }, waiting: [] }, controller);
     if (note) await call('POST', `tasks/${task.id}/notes`, { text: note, kind: 'report' }, controller);
     const seal = () => ({
       completionId: randomUUID(),
@@ -117,15 +112,9 @@ test('reconciliation is disabled by default: no table or HTTP path', async (t) =
   const f = await fixture(t);
   assert.equal(f.api, null);
   const started = await f.start();
-  await assert.rejects(
-    f.call('POST', `tasks/${started.id}/reconcile-attempt`, {}, controller),
-    hasStatus(404),
-  );
+  await assert.rejects(f.call('POST', `tasks/${started.id}/reconcile-attempt`, {}, controller), hasStatus(404));
   const db = new DatabaseSync(path.join(f.temp, 'dev.db'), { readOnly: true });
-  assert.equal(
-    db.prepare("select count(*) n from sqlite_master where name='worker_reconcile_receipt'").get().n,
-    0,
-  );
+  assert.equal(db.prepare("select count(*) n from sqlite_master where name='worker_reconcile_receipt'").get().n, 0);
   db.close();
 });
 
