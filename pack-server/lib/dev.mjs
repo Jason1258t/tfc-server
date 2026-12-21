@@ -277,6 +277,7 @@ export function openDev(
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
     verifyReconciliationAuthority,
     authorizeReconciliationController,
+    authorizeReconciliationControl,
     /** Ник агента очереди OpenCode Worker: в queued задача принадлежит ему */
     workerNick = 'OpenCode',
     files: fileLimits = { maxFile: 50 * 1024 ** 2, maxTotal: 5 * 1024 ** 3, minFree: 1024 ** 3 },
@@ -860,6 +861,7 @@ export function openDev(
     setStatus,
     getFreshSnapshot: workerSnapshot.getForExecutorAdmission,
     verifyAuthority: verifyReconciliationAuthority,
+    orderedControl: typeof authorizeReconciliationControl === 'function',
   });
 
   function routeAttemptReconciliation(method, parts, params, b, who) {
@@ -870,14 +872,33 @@ export function openDev(
     if (who?.role !== 'worker' || !isWorkerKey(who) || authorizeReconciliationController(who) !== true)
       throw new HttpError(403, 'Нужна выделенная идентичность контроллера сверки');
 
+    const ordered = attemptReconciliation.orderedControl;
+    // Configure the dedicated authority explicitly. An opted-in v2 instance never
+    // negotiates v1 fallback with a caller that cannot participate in ordered stop.
+    if (ordered && authorizeReconciliationControl(who) !== true)
+      throw new HttpError(403, 'Нужна идентичность упорядоченного управления');
     const [resource, id, action] = parts;
     if (resource === 'worker' && parts.length === 2 && method === 'GET' && ![...params].length)
-      return [200, { reconciliation: { version: 1, exactStartReceipt: true, terminalReceipt: true } }];
+      return [
+        200,
+        {
+          reconciliation: {
+            version: ordered ? 2 : 1,
+            exactStartReceipt: true,
+            terminalReceipt: true,
+            ...(ordered && { controlFence: 'server-cas-v1' }),
+          },
+        },
+      ];
     if (resource !== 'tasks' || parts.length !== 3 || !/^[1-9]\d*$/.test(id ?? '') || !Number.isSafeInteger(Number(id)))
       throw notFound();
     const devId = Number(id);
     const one = (key) => params.getAll(key).length === 1 && [...params].length === 1;
-    if (action === 'reconcile-start' && method === 'POST' && ![...params].length) {
+    if (
+      action === (ordered ? 'reconcile-start-ordered' : 'reconcile-start') &&
+      method === 'POST' &&
+      ![...params].length
+    ) {
       // The versioned URL is intentional: an older Pack must 404, never fall back to a
       // generic start that might ignore fields intended to fence admission.
       rejectUnknown(b, ['branch', 'queueClaim', 'executorId', 'profileId', 'baseRev']);
@@ -922,12 +943,24 @@ export function openDev(
         )
           throw new HttpError(409, 'Текущая постановка или исполнитель изменились');
         startTask(devId, { branch: b.branch, queueClaim: c }, 'ocworker', who);
-        return [200, readStartReceipt(devId, c.claimIdentity, who)];
+        const body = readStartReceipt(devId, c.claimIdentity, who);
+        if (ordered) ordered.enroll(devId, who, body.startReceipt);
+        return [200, body];
       }, true);
     }
+    if (ordered && action === 'reconciliation-arm' && method === 'POST' && ![...params].length)
+      return [200, { control: ordered.arm(devId, who, b) }];
+    if (ordered && action === 'reconciliation-revoke' && method === 'POST' && ![...params].length)
+      return [200, { control: ordered.revoke(devId, who, b) }];
+    if (ordered && action === 'reconciliation-control' && method === 'GET' && one('claimIdentity'))
+      return [200, { control: ordered.read(devId, who, params.get('claimIdentity')) }];
     if (action === 'reconciliation-fence' && method === 'GET' && one('claimIdentity'))
       return [200, { fence: attemptReconciliation.fence(devId, who, params.get('claimIdentity')) }];
-    if (action === 'reconcile-attempt' && method === 'POST' && ![...params].length)
+    if (
+      action === (ordered ? 'reconcile-attempt-ordered' : 'reconcile-attempt') &&
+      method === 'POST' &&
+      ![...params].length
+    )
       return [200, { receipt: attemptReconciliation.reconcile(devId, who, b) }];
     if (action === 'reconcile-receipt' && method === 'GET' && one('completionId'))
       return [200, { receipt: attemptReconciliation.read(devId, who, params.get('completionId')) }];
@@ -1316,7 +1349,17 @@ export function openDev(
     const reconciliationRoute =
       (res === 'worker' && id === 'reconciliation-capability') ||
       (res === 'tasks' &&
-        ['reconcile-start', 'reconciliation-fence', 'reconcile-attempt', 'reconcile-receipt'].includes(sub));
+        [
+          'reconcile-start',
+          'reconcile-start-ordered',
+          'reconciliation-fence',
+          'reconcile-attempt',
+          'reconcile-attempt-ordered',
+          'reconcile-receipt',
+          'reconciliation-arm',
+          'reconciliation-revoke',
+          'reconciliation-control',
+        ].includes(sub));
     if (reconciliationRoute) return routeAttemptReconciliation(method, parts, params, b, who);
 
     const linked = links.route(method, res, params, b, by);

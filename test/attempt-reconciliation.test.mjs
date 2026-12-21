@@ -272,3 +272,75 @@ test('versioned routes require both explicit proof wiring and dedicated worker-r
   );
   await assert.rejects(f.call('GET', 'worker/reconciliation-capability/extra', null, controller), hasStatus(404));
 });
+
+test('ordered enrollment is a durable fence even for a v1 connection opened before enrollment', async (t) => {
+  const authorize = (who) => who.id === controller.id;
+  const verify = ({ reportId }) => ({ ...approved, reportId });
+  const f = await fixture(t, { authorizeReconciliationController: authorize, verifyReconciliationAuthority: verify });
+  // This connection has already been opened with no control table, before v2 enrolls.
+  const v2 = openDev(f.temp, {
+    authorizeReconciliationController: authorize,
+    authorizeReconciliationControl: authorize,
+    verifyReconciliationAuthority: verify,
+  });
+  t.after(() => v2.close());
+  const call = (method, endpoint, body = null) =>
+    v2.route(method, endpoint.split('/'), new URLSearchParams(), body, controller).then(([, data]) => data);
+  const { task } = await f.call('POST', 'tasks', { title: 'fixture', project: 'fixture', status: 'queued' });
+  const claimIdentity = randomUUID();
+  const queueId = randomUUID();
+  await f.call(
+    'PUT',
+    'worker',
+    {
+      currentByExecutor: {
+        main: {
+          devId: task.id,
+          queueId,
+          project: task.project,
+          queueGeneration: task.queueGeneration,
+          trackerRev: task.rev,
+          executorId: 'main',
+          executionProfileId: 'fixture',
+        },
+        freellmapi: null,
+      },
+      waiting: [],
+    },
+    controller,
+  );
+  const { startReceipt } = await call('POST', `tasks/${task.id}/reconcile-start-ordered`, {
+    branch: 'feat/fixture',
+    baseRev: task.rev,
+    executorId: 'main',
+    profileId: 'fixture',
+    queueClaim: { id: queueId, attempt: 1, claimIdentity, generation: task.queueGeneration },
+  });
+  await f.call('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } }, controller);
+  await f.call(
+    'POST',
+    `tasks/${task.id}/notes`,
+    { text: 'separate verified fixture report', kind: 'report' },
+    controller,
+  );
+  const binding = {
+    queueId,
+    claimIdentity,
+    generation: task.queueGeneration,
+    attempt: 1,
+    baseRev: startReceipt.committedRev,
+  };
+  const b = {
+    ...binding,
+    completionId: randomUUID(),
+    fence: v2.attemptReconciliation.fence(task.id, controller, claimIdentity),
+  };
+  await assert.rejects(call('POST', `tasks/${task.id}/reconcile-attempt-ordered`, b), hasStatus(409));
+  const arm = await call('POST', `tasks/${task.id}/reconciliation-arm`, b);
+  assert.equal(arm.control.state, 'armed');
+  assert.deepEqual(await call('POST', `tasks/${task.id}/reconciliation-arm`, b), arm, 'no extension on arm replay');
+  assert.throws(() => f.api.reconcile(task.id, controller, b), hasStatus(409));
+  assert.equal((await call('POST', `tasks/${task.id}/reconciliation-revoke`, binding)).control.state, 'revoked');
+  await assert.rejects(call('POST', `tasks/${task.id}/reconcile-attempt-ordered`, b), hasStatus(409));
+  assert.equal((await f.call('GET', `tasks/${task.id}`)).task.status, 'doing');
+});
