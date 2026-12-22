@@ -25,11 +25,17 @@ jobs:
           ref: 5cd311c3ef1ce7a30ed6acc3640e6741f106652c
           path: legacy-pack
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: b553c1f7806232b93a3c40f2d58fb44f543c82a5
+          path: before-pair
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
       - name: Проверки с предыдущим Pack
         env:
+          OCW_BEFORE_PAIR: ${{ github.workspace }}/before-pair/pack-server/lib/dev.mjs
           OCW_LEGACY_PACK: ${{ github.workspace }}/legacy-pack/pack-server/lib/dev.mjs
         run: >-
           node --test

@@ -1,3 +1,4 @@
+import { observer } from './admission-observer.mjs';
 import { startAdmission } from '../ocw-server/lib/start-admission.mjs';
 import { reconciliationOperation } from '../ocw-server/lib/task-reconciliation.mjs';
 import { openOrdinaryCheck } from '../pack-server/lib/ordinary-check-approval.mjs';
@@ -9,6 +10,8 @@ import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { openOrdinaryEvidence } from '../pack-server/lib/ordinary-evidence-ledger.mjs';
+import { openAdmissionHttp, ADMISSION_HEADER } from '../pack-server/lib/admission-http.mjs';
+import { writeFileSync } from 'node:fs';
 import { openDev } from '../pack-server/lib/dev.mjs';
 
 const controller = { via: 'key', role: 'worker', name: 'ocworker', id: 'local-controller' };
@@ -379,7 +382,10 @@ test('Адресная попытка v3 без снимка Pack', (t) => check
 for (const missing of ['controller', 'control', 'both'])
   test('Раздельный допуск v3 без полномочий ' + missing, (t) => checkPair(t, false, null, null, true, missing));
 
-async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing = null) {
+test('Две роли v3 — независимые подписи, однократный запуск, завершение после рестарта', (t) =>
+  checkPair(t, false, null, null, true, null, true));
+
+async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing = null, split = false) {
   let excluded = false;
   let verifyLaunch;
   let previousProof;
@@ -448,7 +454,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
   const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
   const a = generateKeyPairSync('ed25519'),
     b = generateKeyPairSync('ed25519');
-  const admission = missing ? { ...controller, id: 'local-admission' } : controller;
+  const admission = missing || split ? { ...controller, id: 'admission:local' } : controller;
   const paired = {
     ...options,
     ...(missing && {
@@ -526,6 +532,32 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
       : { artifact: outcome && mismatch !== 'accepted-result' ? 'a'.repeat(64) : digest }),
   };
   pack.close();
+  let independent;
+  let fault;
+  let previous;
+  const phases = new Set();
+  if (split) {
+    paired.ordinaryCheckPolicy = { ...policy };
+    independent = await observer(t, dir, { ...policy, admission: admission.id, claimIdentity, stateVersion: 5 });
+    paired.attestAdmissionPair = {
+      key: independent.key,
+      read(message) {
+        const [version, roles, phase, binding] = JSON.parse(message);
+        assert.equal(version, 'ocw-admission-pair-v1');
+        assert.deepEqual(roles.slice(0, 3), [admission.id, controller.id, admin.id]);
+        assert.equal(binding.start.claimIdentity, claimIdentity);
+        phases.add(phase);
+        if (fault === 'replay') return previous;
+        const pair = {
+          controller: sign(null, Buffer.from(message), a.privateKey),
+          witness: fault === 'single' ? sign(null, Buffer.from(message), a.privateKey) : independent.sign(message),
+        };
+        if (fault === 'missing') delete pair.witness;
+        if (!fault) previous = pair;
+        return pair;
+      },
+    };
+  }
   pack = openDev(dir, { ...paired, ordinaryCheckPolicy: policy });
   const slot = {
     devId: task.id,
@@ -576,11 +608,100 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
       }
       return;
     }
-    await assert.rejects(post(path + 'start-admitted', { ...body, invocation: undefined }), conflict);
-    await rejectInvalidProofs(() => post(path + 'start-admitted', body), 'start');
-    ({ startReceipt: start } = await post(path + 'start-admitted', body));
-    assert.deepEqual((await post(path + 'admitted-receipt', body)).startReceipt, start);
-    await assert.rejects(post(path + 'admitted-receipt', { ...body, invocation: randomUUID() }), conflict);
+    let startRequest = () => post(path + 'start-admitted', body, admission);
+    if (split) {
+      const file = join(dir, 'key.json');
+      const secret = 'tfca_' + 'a'.repeat(43);
+      writeFileSync(
+        file,
+        JSON.stringify({
+          id: admission.id,
+          role: 'worker',
+          project: task.project,
+          tokenSha256: createHash('sha256').update(secret).digest('hex'),
+        }),
+        { mode: 0o600 },
+      );
+      assert.throws(() => openAdmissionHttp(file, admission.id).checkBody(body), { status: 400 });
+      const auth = openAdmissionHttp(file, admission.id, { invocation: true });
+      startRequest = async () => {
+        const route = auth.authorize({
+          url: '/task-admission/v1/tasks/' + task.id + '/start-admitted',
+          method: 'POST',
+          headersDistinct: { [ADMISSION_HEADER]: ['Bearer ' + secret] },
+          headers: { 'content-type': 'application/json' },
+        });
+        auth.checkBody(body);
+        return post(route.join('/'), body, auth.principal);
+      };
+      pack.close();
+      pack = openDev(dir, paired);
+      await assert.rejects(startRequest(), conflict);
+      await send('GET', 'worker/reconciliation-capability');
+    }
+    if (split) {
+      await assert.rejects(post(path + 'start-admitted', body, controller), { status: 403 });
+      await assert.rejects(post(path + 'reconcile-start-exclusive', body, controller), { status: 403 });
+      await assert.rejects(post(path + 'reconcile-launch', body, admission), { status: 403 });
+      await assert.rejects(post(path + 'start-admitted', { ...body, branch: 'feat/other' }, admission), conflict);
+    }
+    await assert.rejects(post(path + 'start-admitted', { ...body, invocation: undefined }, admission), conflict);
+    await rejectInvalidProofs(startRequest, 'start');
+    if (split) {
+      for (fault of ['missing', 'single', 'replay']) {
+        await assert.rejects(startRequest(), conflict);
+        assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'queued');
+      }
+      fault = null;
+    }
+    ({ startReceipt: start } = await startRequest());
+    if (split) {
+      pack.close();
+      // Прежняя версия с одним ключом не может присвоить квитанцию новой пары.
+      const prior = process.env.OCW_BEFORE_PAIR ? (await import(process.env.OCW_BEFORE_PAIR)).openDev : openDev;
+      const { attestAdmissionPair: ignored, ...legacy } = paired;
+      const revoke = () =>
+        post(path + 'reconciliation-revoke', {
+          claimIdentity,
+          baseRev: start.committedRev,
+          attempt: 1,
+          generation: queueClaim.generation,
+          queueId: queueClaim.id,
+        });
+      pack = prior(dir, { ...legacy, admissionPrincipal: controller.id });
+      await assert.rejects(revoke(), conflict);
+      await assert.rejects(
+        post(path + 'reconcile-launch', { claimIdentity, invocation, stateVersion: 5, expiresAt: Date.now() + 5000 }),
+        { status: 404 },
+      );
+      await assert.rejects(post(path + 'start-admitted', body, controller), conflict);
+      pack.close();
+      pack = openDev(dir, { ...paired, admissionPrincipal: 'rotated' });
+      await assert.rejects(revoke(), conflict);
+      await send('GET', 'worker/reconciliation-capability');
+      await assert.rejects(post(path + 'admitted-receipt', body, { ...admission, id: 'rotated' }), conflict);
+      pack.close();
+      await independent.stop();
+      independent = await observer(t, dir, { ...policy, admission: admission.id, claimIdentity, stateVersion: 5 });
+      assert.ok(independent.key.equals(paired.attestAdmissionPair.key));
+      pack = openDev(dir, paired);
+      assert.deepEqual((await post(path + 'admitted-receipt', body, admission)).startReceipt, start);
+      await assert.rejects(startRequest(), conflict);
+      await send('GET', 'worker/reconciliation-capability');
+      assert.deepEqual((await startRequest()).startReceipt, start);
+      const audit = new DatabaseSync(join(dir, 'dev.db'));
+      try {
+        const prior = audit.prepare("select observer from ordinary_pair_receipt where phase='start'").get();
+        audit.prepare("update ordinary_pair_receipt set observer=zeroblob(64) where phase='start'").run();
+        await assert.rejects(post(path + 'admitted-receipt', body, admission), conflict);
+        await assert.rejects(revoke(), conflict);
+        audit.prepare("update ordinary_pair_receipt set observer=? where phase='start'").run(prior.observer);
+      } finally {
+        audit.close();
+      }
+    }
+    assert.deepEqual((await post(path + 'admitted-receipt', body, admission)).startReceipt, start);
+    await assert.rejects(post(path + 'admitted-receipt', { ...body, invocation: randomUUID() }, admission), conflict);
   } else {
     await send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: slot }, waiting: [] });
     ({ startReceipt: start } = await post(path + 'reconcile-start-exclusive', {
@@ -643,7 +764,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
       },
       taskStore: {
         admit: () => assert.fail(),
-        lookupAdmission: (_, body) => post(path + 'admitted-receipt', body),
+        lookupAdmission: (_, body) => post(path + 'admitted-receipt', body, admission),
         reconcile: (op, body) => post(path + op.action, body),
       },
     };
@@ -682,13 +803,24 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
     for (const patch of [{ expiresAt: Date.now() - 1 }, { stateVersion: undefined }, { expiresAt: undefined }])
       await assert.rejects(post(path + 'reconcile-launch', { ...grant, ...patch }), conflict);
     await rejectInvalidProofs(() => startAdmission(args), 'consume');
+    if (split) {
+      fault = 'replay';
+      await assert.rejects(startAdmission(args), conflict);
+      fault = 'single';
+      await assert.rejects(startAdmission(args), conflict);
+      fault = null;
+    }
     assert.deepEqual((await startAdmission(args)).launch, { invocation, claimIdentity });
     await assert.rejects(startAdmission(args), conflict);
   } else await post(path + 'reconcile-launch', { invocation, claimIdentity });
-  const { notes } = await post(path + 'notes', {
-    kind: 'report',
-    text: 'ordinary-review.json sha256 ' + digest,
-  });
+  const { notes } = await post(
+    path + 'notes',
+    {
+      kind: 'report',
+      text: 'ordinary-review.json sha256 ' + digest,
+    },
+    split ? admin : controller,
+  );
   if (outcome) {
     if (mismatch === 'done') await post(path + 'checks', { done: [1] }, admin);
     if (mismatch === 'different') await post(path + 'checks', { add: ['Другой пункт'] }, admin);
@@ -749,7 +881,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
     }
     if (mismatch) {
       await assert.rejects(publish(witness()), conflict);
-      assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
       return;
     }
     for (const bad of [
@@ -763,7 +895,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
       { noIrreversibleEffect: false },
     ])
       await assert.rejects(publish(witness(bad)), conflict);
-    assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
     pack.close();
     pack = openDev(dir, paired);
     assert.equal((await publish(witness())).proof.kind, 'releasable');
@@ -781,7 +913,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
     const result = await commit();
     assert.equal(result.receipt.status, 'todo');
     assert.deepEqual(await commit(), result);
-    const after = (await send('GET', 'tasks/' + task.id)).task;
+    const after = (await send('GET', 'tasks/' + task.id, {}, admin)).task;
     assert.equal(after.status, 'todo');
     assert.equal(after.assignee ?? null, null);
     return;
@@ -913,7 +1045,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
   assert.equal(pair.proof.kind, 'accepted');
   assert.equal(pair.validUntil, issuedAt + 22000);
   assert.deepEqual(await publish(first), pair);
-  assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+  assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
   if (!direct) await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
   const intent = {
     claimIdentity,
@@ -930,8 +1062,15 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
     pack = openDev(dir, { ...paired, ordinaryCheckPolicy: { ...policy, commit: exact.scope.commit } });
     const finish = () => post(path + 'reconcile-attempt-ordered', intent);
     await assert.rejects(finish(), conflict);
-    assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
     excluded = true;
+    if (split) {
+      fault = 'missing';
+      await assert.rejects(finish(), conflict);
+      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+      fault = null;
+      assert.deepEqual([...phases], ['start', 'consume', 'terminal']);
+    }
     // Ошибка после закрытия резерва откатывает и карточку, и право запуска.
     const auditDb = new DatabaseSync(join(dir, 'dev.db'));
     try {
@@ -946,12 +1085,26 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
     }
     const receipt = await finish();
     assert.deepEqual(await finish(), receipt);
+    if (split) {
+      const db = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
+      try {
+        assert.deepEqual(
+          db
+            .prepare('select phase from ordinary_pair_receipt order by rowid')
+            .all()
+            .map((row) => row.phase),
+          ['start', 'consume', 'terminal'],
+        );
+      } finally {
+        db.close();
+      }
+    }
     const { completionId, fence, ...stop } = intent;
     assert.deepEqual((await post(path + 'reconciliation-revoke', stop)).control, {
       state: 'committed',
       receipt: receipt.receipt,
     });
-    assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'review');
+    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'review');
     return;
   }
   const reopened = openDev(dir, legacyOptions);

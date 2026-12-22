@@ -23,7 +23,11 @@ function requireCounterSignature(key, policy, scope, signature) {
 }
 
 // Внутренняя операция для отдельного профиля. Оператор установлен до получения подписи.
-export function openOrdinaryCheck(db, { controller, witness, operatorId, principal, branch, criterion, operatorKey }) {
+export function openOrdinaryCheck(
+  db,
+  { controller, witness, operatorId, principal, branch, criterion, operatorKey },
+  receiptOwner = principal,
+) {
   if (
     ![controller, witness].every((k) => k?.type === 'public' && k.asymmetricKeyType === 'ed25519') ||
     controller.equals(witness) ||
@@ -47,8 +51,8 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
     db.prepare(`select t.*, l.receipt as launch_receipt, l.consumed, n.text as report,n.created_at as report_time
     from tasks t join worker_start_receipt s on t.id=s.task_id and t.rev=s.committed_rev
       and t.project=s.project and t.assignee=s.holder and t.queue_generation=s.generation
-    join ordinary_launch l on l.task_id=t.id and l.claim=s.identity and l.principal=s.principal
-    join worker_reconcile_control c on c.task_id=t.id and c.start_identity=s.identity and c.principal=s.principal
+    join ordinary_launch l on l.task_id=t.id and l.claim=s.identity and l.principal=?
+    join worker_reconcile_control c on c.task_id=t.id and c.start_identity=s.identity and c.principal=l.principal
     join notes n on n.task_id=t.id and n.id=? and n.kind='report' and n.created_at>=l.consumed
       and n.id=(select max(id) from notes where task_id=t.id and kind='report')
     where t.status='doing' and t.branch=? and t.claim_id is null and t.claim_ttl is null and t.claim_expires_at is null
@@ -87,9 +91,10 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
         requireCounterSignature(operatorKey, { operatorId, principal, branch }, scope, approval.operatorSignature);
       else if (approval.operatorSignature !== undefined) conflict();
       const row = current.get(
+        principal,
         binding.reportId,
         branch,
-        principal,
+        receiptOwner,
         r.devId,
         r.queueId,
         r.generation,
@@ -140,7 +145,7 @@ export function openOrdinaryCheck(db, { controller, witness, operatorId, princip
 }
 
 // Политика изолированного оператора задаётся отдельно от запроса и от ключей доказательств.
-export function openPinnedOrdinaryCheck(db, keys, policy) {
+export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
   const {
     operatorId,
     principal,
@@ -167,15 +172,19 @@ export function openPinnedOrdinaryCheck(db, keys, policy) {
       : artifact !== undefined)
   )
     conflict();
-  const apply = openOrdinaryCheck(db, {
-    operatorKey,
-    controller: keys.controller,
-    witness: keys.witness,
-    operatorId,
-    principal,
-    branch,
-    criterion,
-  });
+  const apply = openOrdinaryCheck(
+    db,
+    {
+      operatorKey,
+      controller: keys.controller,
+      witness: keys.witness,
+      operatorId,
+      principal,
+      branch,
+      criterion,
+    },
+    receiptOwner,
+  );
   db.exec(`create table if not exists ordinary_check_policy(
     invocation text primary key,queue_id text not null,attempt integer not null,policy text not null,
     unique(queue_id,attempt));

@@ -7,6 +7,7 @@
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
+import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -285,7 +286,8 @@ export function openDev(
     backupDays = 14,
     legacy,
     admissionPrincipal,
-    verifyAdmissionExclusion,
+    attestAdmissionPair,
+    verifyAdmissionExclusion: exclusionSource,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
     verifyReconciliationAuthority,
     ordinaryLaunchControl = false,
@@ -838,6 +840,31 @@ export function openDev(
     }, true);
   }
 
+  const pair =
+    attestAdmissionPair === undefined
+      ? null
+      : admissionPair({
+          db,
+          admission: admissionPrincipal,
+          policy: ordinaryCheckPolicy,
+          keys: ordinaryEvidenceKeys,
+          attest: attestAdmissionPair,
+          exclude: exclusionSource,
+        });
+  const verifyAdmissionExclusion = pair ? pair.verify : exclusionSource;
+  const controllerPrincipal = pair?.controller ?? admissionPrincipal;
+  // Идентичность поступает только после аутентификации запроса возможностей.
+  let observedController;
+  function allowEnrollment(who) {
+    if (typeof verifyAdmissionExclusion !== 'function') return false;
+    const actor = pair ? observedController : who;
+    return (
+      !!actor &&
+      (!pair || (who.id === admissionPrincipal && actor.id === pair.controller)) &&
+      authorizeReconciliationController?.(actor) === true &&
+      authorizeReconciliationControl?.(actor) === true
+    );
+  }
   const startReceiptGet = db.prepare('select * from worker_start_receipt where task_id=?');
   function readStartReceipt(id, identity, who) {
     if (!isWorkerKey(who) || typeof who.id !== 'string' || !who.id) throw new HttpError(403, 'Нужен ключ исполнителя');
@@ -846,7 +873,9 @@ export function openDev(
     const r = startReceiptGet.get(t.id);
     if (
       !r ||
-      r.principal !== who.id ||
+      (pair
+        ? r.principal !== pair.owner || ![admissionPrincipal, pair.controller].includes(who.id)
+        : r.principal.startsWith('pair:') || r.principal !== who.id) ||
       r.identity !== identity ||
       t.status !== 'doing' ||
       t.rev !== r.committed_rev ||
@@ -887,7 +916,8 @@ export function openDev(
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
   const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
-  const approveCheck = ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy);
+  const approveCheck =
+    ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -919,6 +949,7 @@ export function openDev(
         : undefined,
     verifyAdmissionExclusion,
     launchRevocation: launch.revocation,
+    pairOwner: pair?.owner,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
 
@@ -930,20 +961,22 @@ export function openDev(
     if (who?.role !== 'worker' || !isWorkerKey(who) || authorizeReconciliationController(who) !== true)
       throw new HttpError(403, 'Нужна выделенная идентичность контроллера сверки');
 
+    if (pair && who.id !== pair.controller) throw new HttpError(403, 'Не назначенный контроллер');
     const ordered = attemptReconciliation.orderedControl;
     // Configure the dedicated authority explicitly. An opted-in v2 instance never
     // negotiates v1 fallback with a caller that cannot participate in ordered stop.
     if (ordered && authorizeReconciliationControl(who) !== true)
       throw new HttpError(403, 'Нужна идентичность упорядоченного управления');
     const [resource, id, action] = parts;
-    if (resource === 'worker' && parts.length === 2 && method === 'GET' && ![...params].length)
+    if (resource === 'worker' && parts.length === 2 && method === 'GET' && ![...params].length) {
+      if (pair) observedController = Object.freeze({ id: who.id, via: who.via, role: who.role, name: who.name });
       return [
         200,
         {
           reconciliation: {
             version: ordinaryLaunchControl ? 3 : ordered ? 2 : 1,
             ...(evidence &&
-              admissionPrincipal === who.id &&
+              controllerPrincipal === who.id &&
               typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
             ...(evidence ? { evidence: 'signed-pair-v1' } : {}),
             ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1', revokeOutcome: 'terminal-launch-v1' } : {}),
@@ -953,9 +986,15 @@ export function openDev(
           },
         },
       ];
+    }
     if (resource !== 'tasks' || parts.length !== 3 || !/^[1-9]\d*$/.test(id ?? '') || !Number.isSafeInteger(Number(id)))
       throw notFound();
     const devId = Number(id);
+    pair?.authorize(
+      devId,
+      method === 'GET' ? params.get('claimIdentity') : b.claimIdentity,
+      action === 'reconcile-receipt' ? params.get('completionId') : null,
+    );
     const one = (key) => params.getAll(key).length === 1 && [...params].length === 1;
     if (
       action ===
@@ -1046,7 +1085,7 @@ export function openDev(
           const task = getTask(devId);
           if (
             !evidence ||
-            who.id !== admissionPrincipal ||
+            who.id !== controllerPrincipal ||
             b.stateVersion !== admitted.state_version ||
             task.status !== 'doing' ||
             task.rev !== startReceipt.committedRev ||
@@ -1098,6 +1137,7 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
+    if (pair) throw new HttpError(409, 'Только адресный запуск');
     launch.available(Number(id));
 
     if (
@@ -1507,6 +1547,48 @@ export function openDev(
    */
   async function route(method, parts, params, body, who) {
     legacy?.check(method, parts, who);
+    if (
+      pair &&
+      who?.id === admissionPrincipal &&
+      !(
+        method === 'POST' &&
+        parts.length === 3 &&
+        parts[0] === 'tasks' &&
+        ['start-admitted', 'admitted-receipt'].includes(parts[2]) &&
+        ![...params].length
+      )
+    )
+      throw new HttpError(403, 'Только адресный допуск');
+    if (
+      pair &&
+      who?.id === pair.controller &&
+      method === 'GET' &&
+      !(parts.length === 2 && parts[0] === 'worker' && parts[1] === 'reconciliation-capability') &&
+      !(
+        parts.length === 3 &&
+        parts[0] === 'tasks' &&
+        ['reconciliation-fence', 'reconcile-receipt', 'reconciliation-control'].includes(parts[2])
+      )
+    )
+      throw new HttpError(403, 'Только сверка попытки');
+    if (
+      pair &&
+      who?.id === pair.controller &&
+      method !== 'GET' &&
+      !(
+        method === 'POST' &&
+        parts.length === 3 &&
+        parts[0] === 'tasks' &&
+        [
+          'reconcile-launch',
+          'reconciliation-evidence',
+          'reconciliation-arm',
+          'reconciliation-revoke',
+          'reconcile-attempt-ordered',
+        ].includes(parts[2])
+      )
+    )
+      throw new HttpError(403, 'Только управление допущенной попыткой');
     const b = body ?? {};
     if (parts[0] === 'daily-reports') {
       if (!who) throw new HttpError(401, 'Нужен вход в Dev');
@@ -1693,16 +1775,12 @@ export function openDev(
               q,
               isWorker,
               principal: admissionPrincipal,
+              pair,
               launch,
               exclusive: ordinaryLaunchControl === true,
               signed: Boolean(evidence),
               verifyAdmissionExclusion,
-              enroll:
-                typeof verifyAdmissionExclusion === 'function' &&
-                authorizeReconciliationController?.(who) === true &&
-                authorizeReconciliationControl?.(who) === true
-                  ? attemptReconciliation?.orderedControl?.enroll
-                  : undefined,
+              enroll: allowEnrollment(who) ? attemptReconciliation?.orderedControl?.enroll : undefined,
             },
             id,
             b,

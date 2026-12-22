@@ -21,7 +21,7 @@ const deny = (status) => {
   throw new HttpError(status, 'Служебный допуск TaskService недоступен');
 };
 
-export function openAdmissionHttp(filename, principalId) {
+export function openAdmissionHttp(filename, principalId, { invocation = false } = {}) {
   if (filename === undefined) return null;
   const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   let c;
@@ -76,7 +76,12 @@ export function openAdmissionHttp(filename, principalId) {
       return ['tasks', match[1], match[2]];
     },
     checkBody(body) {
-      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => !fields.has(k)))
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((k) => !fields.has(k) && !(invocation === true && k === 'invocation'))
+      )
         deny(400);
       if (body.project !== c.project) deny(403);
     },

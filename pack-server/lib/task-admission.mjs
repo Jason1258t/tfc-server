@@ -62,6 +62,7 @@ export function admittedStart(
     q,
     isWorker,
     principal,
+    pair,
     enroll,
     launch,
     exclusive,
@@ -109,7 +110,7 @@ export function admittedStart(
   if (
     exclusive &&
     (!signed ||
-      !enroll ||
+      (!enroll && !(pair && lookupOnly)) ||
       executorId !== 'freellmapi' ||
       profileId !== 'ordinary-local-code-v1' ||
       typeof b.invocation !== 'string' ||
@@ -117,6 +118,8 @@ export function admittedStart(
   )
     throw new HttpError(409, 'Не подтверждён адресный контроллер v3');
   if (!exclusive && b.invocation !== undefined) throw new HttpError(409, 'Режим v3 выключен');
+  pair?.match(id, b);
+  const controller = pair?.controller ?? who.id;
   const hash = createHash('sha256')
     .update(
       JSON.stringify([
@@ -131,14 +134,20 @@ export function admittedStart(
         branch,
         note,
         ...(exclusive ? [b.invocation] : []),
+        ...(pair ? [pair.owner, claimIdentity] : []),
       ]),
     )
     .digest('hex');
   return tx(() => {
     const t = getTask(id);
-    const prev = db.prepare('select digest from task_admissions where identity=?').get(claimIdentity);
+    const prev = db.prepare('select digest,state_version from task_admissions where identity=?').get(claimIdentity);
     if (prev) {
-      if (prev.digest !== hash) throw new HttpError(409, 'Повтор с другими параметрами');
+      if (
+        prev.digest !== hash ||
+        (pair && (!lookupOnly || stateVersion !== undefined) && prev.state_version !== stateVersion)
+      )
+        throw new HttpError(409, 'Повтор с другими параметрами');
+      pair?.authorize(Number(id), claimIdentity);
       return readStartReceipt(id, claimIdentity, who);
     }
     if (lookupOnly) throw new HttpError(404, 'Квитанция допуска не найдена');
@@ -164,7 +173,7 @@ export function admittedStart(
     const after = getTask(t.id);
     db.prepare('insert or replace into worker_start_receipt values (?,?,?,?,?,?,?,?,?)').run(
       t.id,
-      who.id,
+      pair?.owner ?? who.id,
       queueId,
       generation,
       attempt,
@@ -175,12 +184,12 @@ export function admittedStart(
     );
     db.prepare('insert into task_admissions values(?,?,?,?)').run(claimIdentity, t.id, hash, stateVersion);
     const result = readStartReceipt(t.id, claimIdentity, who);
-    enroll?.(t.id, who, result.startReceipt);
+    enroll?.(t.id, who, result.startReceipt, controller);
     if (exclusive) {
-      launch.enroll(result.startReceipt, who.id, b.invocation);
+      launch.enroll(result.startReceipt, controller, b.invocation);
       requireLaunchExclusion(verifyAdmissionExclusion, {
         phase: 'start',
-        principal: who.id,
+        principal: controller,
         start: result.startReceipt,
         invocation: b.invocation,
         admissionDigest: hash,

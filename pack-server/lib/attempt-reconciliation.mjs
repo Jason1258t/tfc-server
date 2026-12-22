@@ -9,7 +9,6 @@ const SHAPE = ['attempt', 'baseRev', 'claimIdentity', 'completionId', 'fence', '
 const CLAIM = ['attempt', 'baseRev', 'claimIdentity', 'generation', 'queueId'];
 const CONTROL_TTL_MS = 45_000;
 const claimValues = (b) => CLAIM.map((k) => b[k]);
-const claimDigest = (id, b) => digest([id, ...claimValues(b)]);
 const digest = (x) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const pos = (x) => Number.isSafeInteger(x) && x > 0;
 const uuid = (x) => typeof x === 'string' && UUID.test(x);
@@ -74,8 +73,12 @@ export function openAttemptReconciliation({
   verifyAuthority,
   verifyAdmissionExclusion,
   launchRevocation,
+  pairOwner,
   orderedControl = false,
 }) {
+  // Старый контроллер не должен освободить резерв даже при совпадении его id.
+  const claimDigest = (id, b) =>
+    digest(pairOwner ? ['pair-v1', pairOwner, id, ...claimValues(b)] : [id, ...claimValues(b)]);
   // An explicit server-side authority implementation is required even in a fixture.
   // Never authorize via claim payload/display name, injected model output or presence of a worker key alone.
   if (typeof verifyAuthority !== 'function') return null;
@@ -173,10 +176,10 @@ export function openAttemptReconciliation({
     if (row.expires_at <= Date.now()) return { state: 'expired', completionId: row.completion_id };
     return { state: 'armed', completionId: row.completion_id, expiresAt: row.expires_at };
   }
-  function enroll(id, who, start) {
+  function enroll(id, who, start, controller = who.id) {
     // Caller owns the same active start transaction; rollback enrollment and start together.
     const b = { ...start, baseRev: start.committedRev };
-    controlPut.run(id, b.claimIdentity, who.id, claimDigest(id, b), null, null, null, null);
+    controlPut.run(id, b.claimIdentity, controller, claimDigest(id, b), null, null, null, null);
   }
   function arm(id, who, b) {
     checked(id, who, b, true);
