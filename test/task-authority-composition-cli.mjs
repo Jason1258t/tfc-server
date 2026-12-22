@@ -10,6 +10,9 @@ const child = fork(fileURLToPath(new URL('./ordinary-launch.test.mjs', import.me
     RUNNER_ENVIRONMENT: 'github-hosted',
     OCW_AUTHORITY_COMPOSITION: 'disposable-v1',
     OCW_AUTHORITY_FIXTURE_CONTROLLER_KEY_FILE: process.env.OCW_AUTHORITY_FIXTURE_CONTROLLER_KEY_FILE,
+    ...(process.env.OCW_AUTHORITY_FIXTURE_CLOSURE_KIND !== undefined
+      ? { OCW_AUTHORITY_FIXTURE_CLOSURE_KIND: process.env.OCW_AUTHORITY_FIXTURE_CLOSURE_KIND }
+      : {}),
   },
   execArgv: [],
   stdio: ['ignore', 'pipe', 'pipe', 'ipc'],

@@ -11,6 +11,7 @@ import { openOrdinaryCheck } from '../pack-server/lib/ordinary-check-approval.mj
 import { test as nodeTest } from 'node:test';
 import {
   compositionRequested,
+  compositionClosureKind,
   compositionControllerKey,
   serveAuthorityComposition,
   COMPOSITION_CASE,
@@ -508,6 +509,7 @@ async function checkPair(
   grantNote = compositionMode ? 'Изолированная GH композиция TaskService' : undefined,
   boundedExecutor = null,
 ) {
+  if (compositionMode) compositionClosureKind();
   if (boundedExecutor) grantNote = 'Проверить документацию в изолированном контуре';
   let excluded = false;
   let verifyLaunch;
@@ -619,6 +621,7 @@ async function checkPair(
   assert.equal(reconciliation.evidence, 'signed-pair-v1');
   assert.equal(reconciliation.revokeOutcome, 'terminal-launch-v1');
   const invocation = randomUUID(),
+    fixtureCompletionId = randomUUID(),
     claimIdentity = randomUUID();
   const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
   const profileId = boundedExecutor ? 'bounded-docs-review-v1' : 'ordinary-local-code-v1',
@@ -980,6 +983,25 @@ async function checkPair(
       request,
       controllerSpkiDerBase64: a.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
       stateVersion: 5,
+      completionId: fixtureCompletionId,
+      closeCanonical: async (kind) => {
+        stopMode = kind === 'stopped' ? 'armed' : null;
+        await finishPair();
+      },
+      readClosureState: async () => {
+        const reader = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
+        try {
+          const control = reader
+            .prepare(
+              'select completion_id from worker_reconcile_control where task_id=? and start_identity=? and principal=?',
+            )
+            .get(task.id, claimIdentity, controller.id);
+          const result = await send('GET', path + 'reconciliation-control', {}, controller, { claimIdentity });
+          return { state: result.control.state, completionId: control?.completion_id };
+        } finally {
+          reader.close();
+        }
+      },
       revoke: () =>
         post(path + 'reconciliation-revoke', {
           claimIdentity,
@@ -1025,92 +1047,383 @@ async function checkPair(
         },
       },
     });
-  const { notes } = await post(
-    path + 'notes',
-    {
-      kind: 'report',
-      text: 'ordinary-review.json sha256 ' + digest,
-    },
-    split ? admin : controller,
-  );
-  if (outcome) {
-    if (mismatch === 'done') await post(path + 'checks', { done: [1] }, admin);
-    if (mismatch === 'different') await post(path + 'checks', { add: ['Другой пункт'] }, admin);
-    await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+  return finishPair();
+  async function finishPair() {
+    const { notes } = await post(
+      path + 'notes',
+      {
+        kind: 'report',
+        text: 'ordinary-review.json sha256 ' + digest,
+      },
+      split ? admin : controller,
+    );
+    if (outcome) {
+      if (mismatch === 'done') await post(path + 'checks', { done: [1] }, admin);
+      if (mismatch === 'different') await post(path + 'checks', { add: ['Другой пункт'] }, admin);
+      await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+      const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
+      const binding = {
+        principal: controller.id,
+        completionId: randomUUID(),
+        start,
+        reportId: notes.find((n) => n.kind === 'report').id,
+        fence,
+      };
+      const issuedAt = Date.now();
+      const common = { binding, invocation, issuedAt, validUntil: issuedAt + 30000, outcome };
+      const statement = (source, key, data) => {
+        const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record: { ...common, ...data } });
+        return {
+          source,
+          claimIdentity,
+          payload,
+          signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
+        };
+      };
+      const remainder = { num: 1, criterion, reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed' };
+      const scope = {
+        protocol: 'ordinary-remainder-v1',
+        binding,
+        invocation,
+        commit: policy.commit,
+        artifact: digest,
+        outcome,
+        remainder,
+        issuedAt,
+        validUntil: common.validUntil,
+      };
+      const witness = (extra = {}) =>
+        statement('witness', b, {
+          noIrreversibleEffect: true,
+          safeRemainder: true,
+          requiredDelivery: 'none-pending',
+          acceptance: 'incomplete',
+          artifact,
+          remainder,
+          ...(dynamic ? { remainderSignature: countersign(scope) } : {}),
+          ...extra,
+        });
+      const first = statement('controller', a, { released: true, exclusiveTerminal: true });
+      assert.equal((await publish(first)).proof, null);
+      if (dynamic) {
+        for (const remainderSignature of [
+          undefined,
+          countersign({ ...scope, protocol: 'ordinary-check-fixture-v1' }),
+          countersign(scope, a.privateKey),
+          countersign(scope, b.privateKey),
+          countersign({ ...scope, binding: { ...binding, completionId: randomUUID() } }),
+        ])
+          await assert.rejects(publish(witness({ remainderSignature })), conflict);
+      }
+      if (mismatch) {
+        await assert.rejects(publish(witness()), conflict);
+        assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+        return;
+      }
+      for (const bad of [
+        { artifact: { ...artifact, changes: [{ file: 'other' }] } },
+        { artifact: { ...artifact, sourceCommit: 'c'.repeat(40) } },
+        { artifact: undefined },
+        { acceptedCheck: {} },
+        { remainder: undefined },
+        { remainder: { num: 1, criterion, reason: 'unknown' } },
+        { requiredDelivery: 'unknown' },
+        { noIrreversibleEffect: false },
+      ])
+        await assert.rejects(publish(witness(bad)), conflict);
+      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+      pack.close();
+      pack = openDev(dir, paired);
+      assert.equal((await publish(witness())).proof.kind, 'releasable');
+      const intent = {
+        claimIdentity,
+        baseRev: start.committedRev,
+        attempt: 1,
+        generation: queueClaim.generation,
+        queueId: queueClaim.id,
+        completionId: binding.completionId,
+        fence,
+      };
+      await post(path + 'reconciliation-arm', intent);
+      const commit = () => post(path + 'reconcile-attempt-ordered', intent);
+      const result = await commit();
+      assert.equal(result.receipt.status, 'todo');
+      assert.deepEqual(await commit(), result);
+      const after = (await send('GET', 'tasks/' + task.id, {}, admin)).task;
+      assert.equal(after.status, 'todo');
+      assert.equal(after.assignee ?? null, null);
+      return;
+    }
+    const issued = Date.now();
+    function countersign(scope, key = operator.privateKey) {
+      return sign(
+        null,
+        Buffer.from(
+          JSON.stringify(['ordinary-operator-v1', policy.operatorId, policy.principal, policy.branch, scope]),
+        ),
+        key,
+      ).toString('base64');
+    }
+    function ticket(fields = {}) {
+      const scope = {
+        protocol: 'ordinary-check-fixture-v1',
+        receipt: start,
+        invocation,
+        reportId: notes.find((n) => n.kind === 'report').id,
+        commit: policy.commit,
+        artifact: digest,
+        num: 1,
+        criterion,
+        issuedAt: issued,
+        validUntil: issued + 10000,
+        ...fields,
+      };
+      return {
+        scope,
+        ...(dynamic ? { operatorSignature: countersign(scope) } : {}),
+        signature: sign(null, Buffer.from(JSON.stringify(scope)), b.privateKey).toString('base64'),
+      };
+    }
+    const exact = ticket();
+    if (dynamic) {
+      for (const operatorSignature of [
+        undefined,
+        exact.signature,
+        countersign(exact.scope, a.privateKey),
+        countersign(exact.scope, b.privateKey),
+        countersign({ ...exact.scope, reportId: 99 }),
+      ])
+        await assert.rejects(approve({ ...exact, operatorSignature }), conflict);
+    } else await assert.rejects(approve({ ...exact, operatorSignature: countersign(exact.scope) }), conflict);
+    for (const who of [controller, { ...admin, id: 'foreign' }, { ...admin, via: 'site' }])
+      await assert.rejects(approve(exact, who), { status: 403 });
+    await assert.rejects(approve({ ...exact, by: admin.name }), { status: 400 });
+    await assert.rejects(post('tasks/99999/reconciliation-check', exact, admin), conflict);
+    policy.commit = 'c'.repeat(40);
+    await assert.rejects(approve(ticket()), conflict);
+    await assert.rejects(approve(ticket({ commit: exact.scope.commit, invocation: randomUUID() })), conflict);
+    assert.deepEqual((await approve(exact)).applied.done, [1]);
+    await assert.rejects(approve(exact), conflict);
+    const acceptedCheck = { ...exact.scope };
+    delete acceptedCheck.issuedAt;
+    delete acceptedCheck.validUntil;
     const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
     const binding = {
       principal: controller.id,
-      completionId: randomUUID(),
+      completionId: fixtureCompletionId,
       start,
       reportId: notes.find((n) => n.kind === 'report').id,
       fence,
     };
     const issuedAt = Date.now();
-    const common = { binding, invocation, issuedAt, validUntil: issuedAt + 30000, outcome };
-    const statement = (source, key, data) => {
-      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record: { ...common, ...data } });
+    function envelope(source, key, fields = {}) {
+      const record = {
+        binding,
+        invocation,
+        issuedAt,
+        validUntil: issuedAt + 30000,
+        outcome: 'success',
+        ...(source === 'controller'
+          ? { released: true, exclusiveTerminal: true }
+          : {
+              noIrreversibleEffect: true,
+              acceptance: 'verified',
+              requiredDelivery: 'verified',
+              acceptedCheck,
+              artifact,
+            }),
+        ...fields,
+      };
+      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record });
       return {
         source,
         claimIdentity,
         payload,
         signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
       };
-    };
-    const remainder = { num: 1, criterion, reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed' };
-    const scope = {
-      protocol: 'ordinary-remainder-v1',
-      binding,
-      invocation,
-      commit: policy.commit,
-      artifact: digest,
-      outcome,
-      remainder,
-      issuedAt,
-      validUntil: common.validUntil,
-    };
-    const witness = (extra = {}) =>
-      statement('witness', b, {
-        noIrreversibleEffect: true,
-        safeRemainder: true,
-        requiredDelivery: 'none-pending',
-        acceptance: 'incomplete',
-        artifact,
-        remainder,
-        ...(dynamic ? { remainderSignature: countersign(scope) } : {}),
-        ...extra,
-      });
-    const first = statement('controller', a, { released: true, exclusiveTerminal: true });
-    assert.equal((await publish(first)).proof, null);
-    if (dynamic) {
-      for (const remainderSignature of [
-        undefined,
-        countersign({ ...scope, protocol: 'ordinary-check-fixture-v1' }),
-        countersign(scope, a.privateKey),
-        countersign(scope, b.privateKey),
-        countersign({ ...scope, binding: { ...binding, completionId: randomUUID() } }),
-      ])
-        await assert.rejects(publish(witness({ remainderSignature })), conflict);
     }
-    if (mismatch) {
-      await assert.rejects(publish(witness()), conflict);
-      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+    if (stopMode) {
+      const stopPublish = (body, who = controller) => post(path + 'reconciliation-stop-evidence', body, who);
+      const stopIntent = {
+        claimIdentity,
+        baseRev: start.committedRev,
+        attempt: 1,
+        generation: queueClaim.generation,
+        queueId: queueClaim.id,
+        completionId: binding.completionId,
+        fence,
+      };
+      const { completionId: _completion, fence: _fence, ...revokeIntent } = stopIntent;
+      await assert.rejects(stopPublish(envelope('controller', a)), conflict);
+      for (const who of [admin, { ...controller, id: 'runner' }])
+        await assert.rejects(stopPublish(envelope('controller', a), who), { status: 403 });
+      if (stopMode === 'armed')
+        assert.equal((await post(path + 'reconciliation-arm', stopIntent)).control.state, 'armed');
+      const now = Date.now();
+      const firstStop = envelope('controller', a, {
+        issuedAt: now,
+        validUntil: now + (stopMode === 'expired' ? 30 : 800),
+      });
+      const secondStop = envelope('witness', b, { issuedAt: now, validUntil: now + 800 });
+      if (stopMode === 'expired') {
+        await publish(firstStop);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      assert.equal((await post(path + 'reconciliation-revoke', revokeIntent)).control.state, 'stop-pending');
+      await assert.rejects(publish(firstStop), conflict);
+      await assert.rejects(post(path + 'reconcile-attempt-ordered', stopIntent), conflict);
+      if (stopMode === 'expired') {
+        await assert.rejects(stopPublish(secondStop), conflict);
+        return;
+      }
+      if (stopMode === 'unarmed') {
+        const reportDb = new DatabaseSync(join(dir, 'dev.db'));
+        const original = reportDb.prepare('select created_at from notes where id=?').get(binding.reportId).created_at;
+        try {
+          reportDb.prepare('update notes set created_at=1 where id=?').run(binding.reportId);
+          const freshFence = (await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity }))
+            .fence;
+          assert.equal(freshFence, binding.fence); // timestamp не входит в fingerprint отчёта, fence остаётся актуальным
+          const signedOldReport = envelope('controller', a, { binding: { ...binding, fence: freshFence } });
+          await assert.rejects(stopPublish(signedOldReport), conflict);
+          assert.equal(reportDb.prepare('select count(*) as n from ordinary_evidence').get().n, 0);
+        } finally {
+          reportDb.prepare('update notes set created_at=? where id=?').run(original, binding.reportId);
+          reportDb.close();
+        }
+      }
+
+      for (const bad of [
+        envelope('witness', b, { noIrreversibleEffect: false }),
+        envelope('controller', a, { binding: { ...binding, completionId: randomUUID() } }),
+        envelope('controller', a, { binding: { ...binding, fence: '0'.repeat(64) } }),
+      ]) {
+        if (
+          bad.source === 'witness' ||
+          (stopMode === 'unarmed' && JSON.parse(bad.payload).record.binding.completionId !== binding.completionId)
+        )
+          continue;
+        await assert.rejects(stopPublish(bad), conflict);
+      }
+      assert.equal((await stopPublish(firstStop)).stop.state, 'evidence-pending');
+      await assert.rejects(stopPublish(envelope('witness', b, { noIrreversibleEffect: false })), conflict);
+      const audit = new DatabaseSync(join(dir, 'dev.db'));
+      try {
+        assert.throws(
+          () => audit.prepare("update tasks set status='todo' where id=?").run(task.id),
+          /OCW_ACTIVE_LAUNCH/,
+        );
+        audit.exec(
+          "create trigger fail_stop before update of closed on ordinary_launch when new.closed='stopped' begin select raise(abort,'stop failure'); end",
+        );
+        await assert.rejects(stopPublish(secondStop), conflict);
+        assert.equal(audit.prepare("select count(*) as n from ordinary_evidence where role='witness'").get().n, 0);
+        audit.exec('drop trigger fail_stop');
+      } finally {
+        audit.close();
+      }
+      const ack = await stopPublish(secondStop);
+      if (compositionMode && compositionClosureKind()) return;
+      const closureRequest = {
+        queueId: queueClaim.id,
+        generation: queueClaim.generation,
+        attempt: 1,
+        project: task.project,
+        expectedRev: task.rev,
+        claimIdentity,
+        executorId,
+        profileId,
+        branch: 'feat/fixture',
+        invocation,
+        ...(grantNote !== undefined ? { note: grantNote } : {}),
+      };
+      const writtenClosure = exerciseWrittenClosure({
+        dir,
+        id: task.id,
+        kind: 'stopped',
+        request: closureRequest,
+        completionId: binding.completionId,
+        paired,
+      });
+
+      assert.equal(ack.stop.state, 'stopped');
+      assert.equal((await post(path + 'reconciliation-revoke', revokeIntent)).control.state, 'stopped');
+      await assert.rejects(post(path + 'reconcile-attempt-ordered', stopIntent), conflict);
+      pack.close();
+      pack = openDev(dir, paired);
+      await new Promise((resolve) => setTimeout(resolve, 850));
+      const edit = new DatabaseSync(join(dir, 'dev.db'));
+      try {
+        edit.prepare('update tasks set rev=rev+1 where id=?').run(task.id);
+        edit.prepare('update worker_start_receipt set identity=? where task_id=?').run(randomUUID(), task.id);
+      } finally {
+        edit.close();
+      }
+      assert.deepEqual(await stopPublish(firstStop), ack);
+      assert.deepEqual(await stopPublish(secondStop), ack);
+      exerciseWrittenClosure({
+        dir,
+        id: task.id,
+        kind: 'stopped',
+        request: closureRequest,
+        completionId: binding.completionId,
+        paired,
+        expected: writtenClosure,
+      });
+      await exerciseWrittenClosureHttp({
+        dir,
+        id: task.id,
+        kind: 'stopped',
+        request: closureRequest,
+        completionId: binding.completionId,
+        expected: writtenClosure,
+      });
+      await assert.rejects(stopPublish({ ...secondStop, signature: firstStop.signature }), conflict);
       return;
     }
+    const first = envelope('controller', a);
+    for (const who of [admin, { ...controller, id: 'runner' }])
+      await assert.rejects(publish(first, who), { status: 403 });
+    await assert.rejects(publish({ ...first, by: controller.name }), { status: 400 });
     for (const bad of [
-      { artifact: { ...artifact, changes: [{ file: 'other' }] } },
-      { artifact: { ...artifact, sourceCommit: 'c'.repeat(40) } },
-      { artifact: undefined },
-      { acceptedCheck: {} },
-      { remainder: undefined },
-      { remainder: { num: 1, criterion, reason: 'unknown' } },
-      { requiredDelivery: 'unknown' },
-      { noIrreversibleEffect: false },
+      { ...first, source: 'witness' },
+      envelope('controller', b),
+      envelope('controller', a, { invocation: randomUUID() }),
+      envelope('controller', a, { binding: { ...binding, fence: '0'.repeat(64) } }),
     ])
-      await assert.rejects(publish(witness(bad)), conflict);
-    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+      await assert.rejects(publish(bad), conflict);
+    assert.equal((await publish(first)).proof, null);
     pack.close();
     pack = openDev(dir, paired);
-    assert.equal((await publish(witness())).proof.kind, 'releasable');
+    assert.equal((await publish(first)).proof, null);
+    await assert.rejects(
+      publish(envelope('witness', b, { binding: { ...binding, completionId: randomUUID() } })),
+      conflict,
+    );
+    await assert.rejects(publish(envelope('witness', b, { outcome: 'failed' })), conflict);
+    await assert.rejects(publish(envelope('witness', b, { acceptedCheck: null })), conflict);
+    await assert.rejects(publish(envelope('witness', b, { artifact: { ...artifact, changes: [1] } })), conflict);
+    const peer = new DatabaseSync(join(dir, 'dev.db'));
+    try {
+      if (dynamic) {
+        peer.prepare('update ordinary_operator_signature set signature=?').run(exact.signature);
+        await assert.rejects(publish(envelope('witness', b)), conflict);
+        peer.prepare('update ordinary_operator_signature set signature=?').run(exact.operatorSignature);
+      }
+      peer.exec('begin immediate');
+      peer.prepare("update ordinary_check_receipt set operator='foreign'").run();
+      peer.exec('commit');
+      await assert.rejects(publish(envelope('witness', b)), conflict);
+      peer.prepare('update ordinary_check_receipt set operator=?').run(admin.id);
+    } finally {
+      peer.close();
+    }
+    const pair = await publish(envelope('witness', b, { validUntil: issuedAt + 22000 }));
+    assert.equal(pair.proof.kind, 'accepted');
+    assert.equal(pair.validUntil, issuedAt + 22000);
+    assert.deepEqual(await publish(first), pair);
+    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+    if (!direct) await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
     const intent = {
       claimIdentity,
       baseRev: start.committedRev,
@@ -1120,404 +1433,126 @@ async function checkPair(
       completionId: binding.completionId,
       fence,
     };
-    await post(path + 'reconciliation-arm', intent);
-    const commit = () => post(path + 'reconcile-attempt-ordered', intent);
-    const result = await commit();
-    assert.equal(result.receipt.status, 'todo');
-    assert.deepEqual(await commit(), result);
-    const after = (await send('GET', 'tasks/' + task.id, {}, admin)).task;
-    assert.equal(after.status, 'todo');
-    assert.equal(after.assignee ?? null, null);
-    return;
-  }
-  const issued = Date.now();
-  function countersign(scope, key = operator.privateKey) {
-    return sign(
-      null,
-      Buffer.from(JSON.stringify(['ordinary-operator-v1', policy.operatorId, policy.principal, policy.branch, scope])),
-      key,
-    ).toString('base64');
-  }
-  function ticket(fields = {}) {
-    const scope = {
-      protocol: 'ordinary-check-fixture-v1',
-      receipt: start,
-      invocation,
-      reportId: notes.find((n) => n.kind === 'report').id,
-      commit: policy.commit,
-      artifact: digest,
-      num: 1,
-      criterion,
-      issuedAt: issued,
-      validUntil: issued + 10000,
-      ...fields,
-    };
-    return {
-      scope,
-      ...(dynamic ? { operatorSignature: countersign(scope) } : {}),
-      signature: sign(null, Buffer.from(JSON.stringify(scope)), b.privateKey).toString('base64'),
-    };
-  }
-  const exact = ticket();
-  if (dynamic) {
-    for (const operatorSignature of [
-      undefined,
-      exact.signature,
-      countersign(exact.scope, a.privateKey),
-      countersign(exact.scope, b.privateKey),
-      countersign({ ...exact.scope, reportId: 99 }),
-    ])
-      await assert.rejects(approve({ ...exact, operatorSignature }), conflict);
-  } else await assert.rejects(approve({ ...exact, operatorSignature: countersign(exact.scope) }), conflict);
-  for (const who of [controller, { ...admin, id: 'foreign' }, { ...admin, via: 'site' }])
-    await assert.rejects(approve(exact, who), { status: 403 });
-  await assert.rejects(approve({ ...exact, by: admin.name }), { status: 400 });
-  await assert.rejects(post('tasks/99999/reconciliation-check', exact, admin), conflict);
-  policy.commit = 'c'.repeat(40);
-  await assert.rejects(approve(ticket()), conflict);
-  await assert.rejects(approve(ticket({ commit: exact.scope.commit, invocation: randomUUID() })), conflict);
-  assert.deepEqual((await approve(exact)).applied.done, [1]);
-  await assert.rejects(approve(exact), conflict);
-  const acceptedCheck = { ...exact.scope };
-  delete acceptedCheck.issuedAt;
-  delete acceptedCheck.validUntil;
-  const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
-  const binding = {
-    principal: controller.id,
-    completionId: randomUUID(),
-    start,
-    reportId: notes.find((n) => n.kind === 'report').id,
-    fence,
-  };
-  const issuedAt = Date.now();
-  function envelope(source, key, fields = {}) {
-    const record = {
-      binding,
-      invocation,
-      issuedAt,
-      validUntil: issuedAt + 30000,
-      outcome: 'success',
-      ...(source === 'controller'
-        ? { released: true, exclusiveTerminal: true }
-        : {
-            noIrreversibleEffect: true,
-            acceptance: 'verified',
-            requiredDelivery: 'verified',
-            acceptedCheck,
-            artifact,
-          }),
-      ...fields,
-    };
-    const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record });
-    return {
-      source,
-      claimIdentity,
-      payload,
-      signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
-    };
-  }
-  if (stopMode) {
-    const stopPublish = (body, who = controller) => post(path + 'reconciliation-stop-evidence', body, who);
-    const stopIntent = {
+    assert.equal((await post(path + 'reconciliation-arm', intent)).control.state, 'armed');
+    if (direct) {
+      pack.close();
+      pack = openDev(dir, { ...paired, ordinaryCheckPolicy: { ...policy, commit: exact.scope.commit } });
+      const finish = () => post(path + 'reconcile-attempt-ordered', intent);
+      await assert.rejects(finish(), conflict);
+      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+      excluded = true;
+      if (split) {
+        fault = 'missing';
+        await assert.rejects(finish(), conflict);
+        assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
+        fault = null;
+        assert.deepEqual([...phases], ['start', 'consume', 'terminal']);
+      }
+      // Ошибка после закрытия резерва откатывает и карточку, и право запуска.
+      const auditDb = new DatabaseSync(join(dir, 'dev.db'));
+      try {
+        auditDb.exec(`create trigger fail_terminal before update of status on tasks when new.status='review'
+        begin select raise(abort,'Сбой фиксации результата'); end`);
+        await assert.rejects(finish(), /Сбой фиксации результата/);
+        assert.equal(
+          auditDb.prepare('select closed from ordinary_launch where claim=?').get(claimIdentity).closed,
+          null,
+        );
+        assert.equal(pack.getTask(task.id).status, 'doing');
+        auditDb.exec('drop trigger fail_terminal');
+      } finally {
+        auditDb.close();
+      }
+      const receipt = await finish();
+      if (split && !compositionMode) {
+        const terminalClosure = exerciseWrittenClosure({
+          dir,
+          id: task.id,
+          kind: 'terminal',
+          request: {
+            queueId: queueClaim.id,
+            generation: queueClaim.generation,
+            attempt: 1,
+            project: task.project,
+            expectedRev: task.rev,
+            claimIdentity,
+            executorId,
+            profileId,
+            branch: 'feat/fixture',
+            invocation,
+            ...(grantNote !== undefined ? { note: grantNote } : {}),
+          },
+          completionId: binding.completionId,
+          paired,
+        });
+        await exerciseWrittenClosureHttp({
+          dir,
+          id: task.id,
+          kind: 'terminal',
+          request: terminalClosure.verifiedRequest,
+          completionId: binding.completionId,
+          expected: terminalClosure,
+        });
+      }
+
+      assert.deepEqual(await finish(), receipt);
+      if (split) {
+        const db = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
+        try {
+          assert.deepEqual(
+            db
+              .prepare('select phase from ordinary_pair_receipt order by rowid')
+              .all()
+              .map((row) => row.phase),
+            ['start', 'consume', 'terminal'],
+          );
+        } finally {
+          db.close();
+        }
+      }
+      const { completionId: _completionId, fence: _fence, ...stop } = intent;
+      assert.deepEqual((await post(path + 'reconciliation-revoke', stop)).control, {
+        state: 'committed',
+        receipt: receipt.receipt,
+      });
+      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'review');
+      return;
+    }
+    const reopened = openDev(dir, legacyOptions);
+    try {
+      for (const legacy of [old, reopened]) {
+        await assert.rejects(
+          legacy.route(
+            'POST',
+            (path + 'reconcile-attempt-ordered').split('/'),
+            new URLSearchParams(),
+            intent,
+            controller,
+          ),
+          conflict,
+        );
+      }
+      assert.equal(calls, 0);
+    } finally {
+      reopened.close();
+    }
+    const audit = new DatabaseSync(join(dir, 'dev.db'));
+    try {
+      const ledger = openOrdinaryEvidence(audit, paired.ordinaryEvidenceKeys);
+      assert.equal(ledger.verify(binding).kind, 'accepted');
+      await post(path + 'checks', { undone: [1] }, admin);
+      await post(path + 'checks', { done: [1] }, admin);
+      assert.equal(ledger.verify(binding), null);
+    } finally {
+      audit.close();
+    }
+    await post(path + 'reconciliation-revoke', {
       claimIdentity,
       baseRev: start.committedRev,
       attempt: 1,
       generation: queueClaim.generation,
       queueId: queueClaim.id,
-      completionId: binding.completionId,
-      fence,
-    };
-    const { completionId: _completion, fence: _fence, ...revokeIntent } = stopIntent;
-    await assert.rejects(stopPublish(envelope('controller', a)), conflict);
-    for (const who of [admin, { ...controller, id: 'runner' }])
-      await assert.rejects(stopPublish(envelope('controller', a), who), { status: 403 });
-    if (stopMode === 'armed')
-      assert.equal((await post(path + 'reconciliation-arm', stopIntent)).control.state, 'armed');
-    const now = Date.now();
-    const firstStop = envelope('controller', a, {
-      issuedAt: now,
-      validUntil: now + (stopMode === 'expired' ? 30 : 800),
     });
-    const secondStop = envelope('witness', b, { issuedAt: now, validUntil: now + 800 });
-    if (stopMode === 'expired') {
-      await publish(firstStop);
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    }
-    assert.equal((await post(path + 'reconciliation-revoke', revokeIntent)).control.state, 'stop-pending');
-    await assert.rejects(publish(firstStop), conflict);
-    await assert.rejects(post(path + 'reconcile-attempt-ordered', stopIntent), conflict);
-    if (stopMode === 'expired') {
-      await assert.rejects(stopPublish(secondStop), conflict);
-      return;
-    }
-    if (stopMode === 'unarmed') {
-      const reportDb = new DatabaseSync(join(dir, 'dev.db'));
-      const original = reportDb.prepare('select created_at from notes where id=?').get(binding.reportId).created_at;
-      try {
-        reportDb.prepare('update notes set created_at=1 where id=?').run(binding.reportId);
-        const freshFence = (await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity })).fence;
-        assert.equal(freshFence, binding.fence); // timestamp не входит в fingerprint отчёта, fence остаётся актуальным
-        const signedOldReport = envelope('controller', a, { binding: { ...binding, fence: freshFence } });
-        await assert.rejects(stopPublish(signedOldReport), conflict);
-        assert.equal(reportDb.prepare('select count(*) as n from ordinary_evidence').get().n, 0);
-      } finally {
-        reportDb.prepare('update notes set created_at=? where id=?').run(original, binding.reportId);
-        reportDb.close();
-      }
-    }
-
-    for (const bad of [
-      envelope('witness', b, { noIrreversibleEffect: false }),
-      envelope('controller', a, { binding: { ...binding, completionId: randomUUID() } }),
-      envelope('controller', a, { binding: { ...binding, fence: '0'.repeat(64) } }),
-    ]) {
-      if (
-        bad.source === 'witness' ||
-        (stopMode === 'unarmed' && JSON.parse(bad.payload).record.binding.completionId !== binding.completionId)
-      )
-        continue;
-      await assert.rejects(stopPublish(bad), conflict);
-    }
-    assert.equal((await stopPublish(firstStop)).stop.state, 'evidence-pending');
-    await assert.rejects(stopPublish(envelope('witness', b, { noIrreversibleEffect: false })), conflict);
-    const audit = new DatabaseSync(join(dir, 'dev.db'));
-    try {
-      assert.throws(() => audit.prepare("update tasks set status='todo' where id=?").run(task.id), /OCW_ACTIVE_LAUNCH/);
-      audit.exec(
-        "create trigger fail_stop before update of closed on ordinary_launch when new.closed='stopped' begin select raise(abort,'stop failure'); end",
-      );
-      await assert.rejects(stopPublish(secondStop), conflict);
-      assert.equal(audit.prepare("select count(*) as n from ordinary_evidence where role='witness'").get().n, 0);
-      audit.exec('drop trigger fail_stop');
-    } finally {
-      audit.close();
-    }
-    const ack = await stopPublish(secondStop);
-    const closureRequest = {
-      queueId: queueClaim.id,
-      generation: queueClaim.generation,
-      attempt: 1,
-      project: task.project,
-      expectedRev: task.rev,
-      claimIdentity,
-      executorId,
-      profileId,
-      branch: 'feat/fixture',
-      invocation,
-      ...(grantNote !== undefined ? { note: grantNote } : {}),
-    };
-    const writtenClosure = exerciseWrittenClosure({
-      dir,
-      id: task.id,
-      kind: 'stopped',
-      request: closureRequest,
-      completionId: binding.completionId,
-      paired,
-    });
-
-    assert.equal(ack.stop.state, 'stopped');
-    assert.equal((await post(path + 'reconciliation-revoke', revokeIntent)).control.state, 'stopped');
-    await assert.rejects(post(path + 'reconcile-attempt-ordered', stopIntent), conflict);
-    pack.close();
-    pack = openDev(dir, paired);
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    const edit = new DatabaseSync(join(dir, 'dev.db'));
-    try {
-      edit.prepare('update tasks set rev=rev+1 where id=?').run(task.id);
-      edit.prepare('update worker_start_receipt set identity=? where task_id=?').run(randomUUID(), task.id);
-    } finally {
-      edit.close();
-    }
-    assert.deepEqual(await stopPublish(firstStop), ack);
-    assert.deepEqual(await stopPublish(secondStop), ack);
-    exerciseWrittenClosure({
-      dir,
-      id: task.id,
-      kind: 'stopped',
-      request: closureRequest,
-      completionId: binding.completionId,
-      paired,
-      expected: writtenClosure,
-    });
-    await exerciseWrittenClosureHttp({
-      dir,
-      id: task.id,
-      kind: 'stopped',
-      request: closureRequest,
-      completionId: binding.completionId,
-      expected: writtenClosure,
-    });
-    await assert.rejects(stopPublish({ ...secondStop, signature: firstStop.signature }), conflict);
-    return;
+    await assert.rejects(publish(first), conflict);
   }
-  const first = envelope('controller', a);
-  for (const who of [admin, { ...controller, id: 'runner' }])
-    await assert.rejects(publish(first, who), { status: 403 });
-  await assert.rejects(publish({ ...first, by: controller.name }), { status: 400 });
-  for (const bad of [
-    { ...first, source: 'witness' },
-    envelope('controller', b),
-    envelope('controller', a, { invocation: randomUUID() }),
-    envelope('controller', a, { binding: { ...binding, fence: '0'.repeat(64) } }),
-  ])
-    await assert.rejects(publish(bad), conflict);
-  assert.equal((await publish(first)).proof, null);
-  pack.close();
-  pack = openDev(dir, paired);
-  assert.equal((await publish(first)).proof, null);
-  await assert.rejects(
-    publish(envelope('witness', b, { binding: { ...binding, completionId: randomUUID() } })),
-    conflict,
-  );
-  await assert.rejects(publish(envelope('witness', b, { outcome: 'failed' })), conflict);
-  await assert.rejects(publish(envelope('witness', b, { acceptedCheck: null })), conflict);
-  await assert.rejects(publish(envelope('witness', b, { artifact: { ...artifact, changes: [1] } })), conflict);
-  const peer = new DatabaseSync(join(dir, 'dev.db'));
-  try {
-    if (dynamic) {
-      peer.prepare('update ordinary_operator_signature set signature=?').run(exact.signature);
-      await assert.rejects(publish(envelope('witness', b)), conflict);
-      peer.prepare('update ordinary_operator_signature set signature=?').run(exact.operatorSignature);
-    }
-    peer.exec('begin immediate');
-    peer.prepare("update ordinary_check_receipt set operator='foreign'").run();
-    peer.exec('commit');
-    await assert.rejects(publish(envelope('witness', b)), conflict);
-    peer.prepare('update ordinary_check_receipt set operator=?').run(admin.id);
-  } finally {
-    peer.close();
-  }
-  const pair = await publish(envelope('witness', b, { validUntil: issuedAt + 22000 }));
-  assert.equal(pair.proof.kind, 'accepted');
-  assert.equal(pair.validUntil, issuedAt + 22000);
-  assert.deepEqual(await publish(first), pair);
-  assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
-  if (!direct) await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
-  const intent = {
-    claimIdentity,
-    baseRev: start.committedRev,
-    attempt: 1,
-    generation: queueClaim.generation,
-    queueId: queueClaim.id,
-    completionId: binding.completionId,
-    fence,
-  };
-  assert.equal((await post(path + 'reconciliation-arm', intent)).control.state, 'armed');
-  if (direct) {
-    pack.close();
-    pack = openDev(dir, { ...paired, ordinaryCheckPolicy: { ...policy, commit: exact.scope.commit } });
-    const finish = () => post(path + 'reconcile-attempt-ordered', intent);
-    await assert.rejects(finish(), conflict);
-    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
-    excluded = true;
-    if (split) {
-      fault = 'missing';
-      await assert.rejects(finish(), conflict);
-      assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'doing');
-      fault = null;
-      assert.deepEqual([...phases], ['start', 'consume', 'terminal']);
-    }
-    // Ошибка после закрытия резерва откатывает и карточку, и право запуска.
-    const auditDb = new DatabaseSync(join(dir, 'dev.db'));
-    try {
-      auditDb.exec(`create trigger fail_terminal before update of status on tasks when new.status='review'
-        begin select raise(abort,'Сбой фиксации результата'); end`);
-      await assert.rejects(finish(), /Сбой фиксации результата/);
-      assert.equal(auditDb.prepare('select closed from ordinary_launch where claim=?').get(claimIdentity).closed, null);
-      assert.equal(pack.getTask(task.id).status, 'doing');
-      auditDb.exec('drop trigger fail_terminal');
-    } finally {
-      auditDb.close();
-    }
-    const receipt = await finish();
-    if (split) {
-      const terminalClosure = exerciseWrittenClosure({
-        dir,
-        id: task.id,
-        kind: 'terminal',
-        request: {
-          queueId: queueClaim.id,
-          generation: queueClaim.generation,
-          attempt: 1,
-          project: task.project,
-          expectedRev: task.rev,
-          claimIdentity,
-          executorId,
-          profileId,
-          branch: 'feat/fixture',
-          invocation,
-          ...(grantNote !== undefined ? { note: grantNote } : {}),
-        },
-        completionId: binding.completionId,
-        paired,
-      });
-      await exerciseWrittenClosureHttp({
-        dir,
-        id: task.id,
-        kind: 'terminal',
-        request: terminalClosure.verifiedRequest,
-        completionId: binding.completionId,
-        expected: terminalClosure,
-      });
-    }
-
-    assert.deepEqual(await finish(), receipt);
-    if (split) {
-      const db = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
-      try {
-        assert.deepEqual(
-          db
-            .prepare('select phase from ordinary_pair_receipt order by rowid')
-            .all()
-            .map((row) => row.phase),
-          ['start', 'consume', 'terminal'],
-        );
-      } finally {
-        db.close();
-      }
-    }
-    const { completionId: _completionId, fence: _fence, ...stop } = intent;
-    assert.deepEqual((await post(path + 'reconciliation-revoke', stop)).control, {
-      state: 'committed',
-      receipt: receipt.receipt,
-    });
-    assert.equal((await send('GET', 'tasks/' + task.id, {}, admin)).task.status, 'review');
-    return;
-  }
-  const reopened = openDev(dir, legacyOptions);
-  try {
-    for (const legacy of [old, reopened]) {
-      await assert.rejects(
-        legacy.route(
-          'POST',
-          (path + 'reconcile-attempt-ordered').split('/'),
-          new URLSearchParams(),
-          intent,
-          controller,
-        ),
-        conflict,
-      );
-    }
-    assert.equal(calls, 0);
-  } finally {
-    reopened.close();
-  }
-  const audit = new DatabaseSync(join(dir, 'dev.db'));
-  try {
-    const ledger = openOrdinaryEvidence(audit, paired.ordinaryEvidenceKeys);
-    assert.equal(ledger.verify(binding).kind, 'accepted');
-    await post(path + 'checks', { undone: [1] }, admin);
-    await post(path + 'checks', { done: [1] }, admin);
-    assert.equal(ledger.verify(binding), null);
-  } finally {
-    audit.close();
-  }
-  await post(path + 'reconciliation-revoke', {
-    claimIdentity,
-    baseRev: start.committedRev,
-    attempt: 1,
-    generation: queueClaim.generation,
-    queueId: queueClaim.id,
-  });
-  await assert.rejects(publish(first), conflict);
 }

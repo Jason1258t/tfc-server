@@ -58,3 +58,34 @@ This verifies actual protocol composition only when the separate Worker GH harne
 endpoint over verified TLS. Source checks on this helper do not establish that acceptance. Production
 authority signer/exclusion integration, ordered dispatch/revocation, stop/release producers and installed
 version rollback remain separate gates.
+
+## Optional canonical closure lifecycle
+
+`OCW_AUTHORITY_FIXTURE_CLOSURE_KIND=stopped|terminal` explicitly selects the GH-only closure fixture.
+When absent, consume-only IPC and behavior remain unchanged. The wrapper forwards only this optional
+extra variable; no runtime/production flag or caller-supplied task scope is introduced.
+The fixture allocates completionId before canonical consume and before any authority read. Ready then
+additionally contains `{closureKind,completionId}`. The Worker harness must pin both before preparing
+root enrollment or accepting any closure response.
+
+The selected mode accepts only its matching `close-stopped` or `close-terminal` command with the existing
+exact `{protocol,id,command}` shape. It invokes the extracted, unchanged paired fixture writer sequence:
+reports/check acceptance and independent fixture evidence, then actual stop-evidence commit or terminal
+reconciliation commit. Positive closed/evidence rows are never fabricated by SQL. The helper does not
+construct a normalized closure response. Local reader/HTTP assertions are suppressed only for this
+strict GH composition path, so the parent producer remains the first authority-read consumer.
+
+After commit the helper reads canonical control and the pinned completion identity, responding
+`{protocol,type:'closed-canonical',id,kind,completionId,state:'stopped'|'committed'}`. A repeat command
+never reruns the writer; it rechecks the durable canonical state/completion before repeating this public
+ACK. Writer failure or unknown/mismatched completion closes the fixture as failed instead of reporting
+memory-only success. The ACK is not a root release authorization: the producer must independently fetch
+the authenticated canonical closure endpoint over its pinned TLS origin.
+
+The parent performs its owned root reserve/cancellation or physical fixture dispatch followed by natural
+drain and signed inspect before asking for canonical closure. `close-stopped` performs the fixture's
+own canonical arm/revoke/stop-evidence sequence; issuing the separate legacy revoke beforehand may
+make that prepared sequence refuse rather than retargeting it. Services remain alive until explicit
+shutdown and clean exit. The consumed history still precedes the parent's local root reserve; shared
+fixture keys, effect attestations and exclusion callbacks are not independent production role/custody
+proofs. This extension does not remove that acceptance limitation or enable a real task/model call.

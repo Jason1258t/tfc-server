@@ -19,6 +19,13 @@ export function compositionRequested() {
   return true;
 }
 
+export function compositionClosureKind() {
+  const kind = process.env.OCW_AUTHORITY_FIXTURE_CLOSURE_KIND;
+  if (kind === undefined) return null;
+  if (!compositionRequested() || !['stopped', 'terminal'].includes(kind))
+    throw Error('Неверный закреплённый вид GH завершения');
+  return kind;
+}
 export function compositionControllerKey() {
   if (!compositionRequested()) throw Error('Закрытая композиция не включена');
   const file = process.env.OCW_AUTHORITY_FIXTURE_CONTROLLER_KEY_FILE;
@@ -49,8 +56,19 @@ export async function serveAuthorityComposition({
   controllerSpkiDerBase64,
   stateVersion,
   revoke,
+  completionId,
+  closeCanonical,
+  readClosureState,
 }) {
   if (!compositionRequested()) throw Error('Закрытая композиция не включена');
+  const closureKind = compositionClosureKind();
+  if (
+    closureKind &&
+    (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(completionId) ||
+      typeof closeCanonical !== 'function' ||
+      typeof readClosureState !== 'function')
+  )
+    throw Error('Неверные callbacks закреплённого завершения');
   const hash = (x) => createHash('sha256').update(x).digest('hex');
   const packToken = 'tfcu_' + randomBytes(32).toString('base64url'),
     token = 'ocwu_' + randomBytes(32).toString('base64url');
@@ -72,7 +90,8 @@ export async function serveAuthorityComposition({
     gateway = await bootTaskAuthorityFixture(ocwDir, ocwFile, pack.origin, upstream);
     await new Promise((resolve, reject) => {
       let busy = false,
-        closed = false;
+        closed = false,
+        completed = false;
       const deadline = setTimeout(() => finish(Error('Срок GH композиции истёк')), 600000);
       const disconnected = () => finish(Error('Родитель GH композиции отключён'));
       const finish = (error) => {
@@ -92,12 +111,30 @@ export async function serveAuthorityComposition({
           body.protocol !== 'task-authority-composition/v1' ||
           typeof body.id !== 'string' ||
           !/^[a-zA-Z0-9-]{1,64}$/.test(body.id) ||
-          !['revoke', 'shutdown'].includes(body.command)
+          !['revoke', 'shutdown', ...(closureKind ? ['close-' + closureKind] : [])].includes(body.command)
         )
           return finish(Error('Неверная команда GH композиции'));
         busy = true;
         try {
-          if (body.command === 'revoke') {
+          if (body.command === 'close-' + closureKind) {
+            if (!completed) await closeCanonical(closureKind);
+            const canonical = await readClosureState();
+            if (
+              canonical.completionId !== completionId ||
+              canonical.state !== (closureKind === 'stopped' ? 'stopped' : 'committed')
+            )
+              throw Error('Закреплённое завершение не подтверждено');
+            completed = true;
+            process.send({
+              protocol: body.protocol,
+              type: 'closed-canonical',
+              id: body.id,
+              kind: closureKind,
+              completionId,
+              state: canonical.state,
+            });
+            busy = false;
+          } else if (body.command === 'revoke') {
             const result = await revoke();
             process.send({ protocol: body.protocol, type: 'revoked', id: body.id, state: result.control.state });
             busy = false;
@@ -123,6 +160,7 @@ export async function serveAuthorityComposition({
         clientFile: client,
         fixtureOnly: true,
         authorityReadPerformed: false,
+        ...(closureKind ? { closureKind, completionId } : {}),
       });
     });
   } finally {
