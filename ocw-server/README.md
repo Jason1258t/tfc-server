@@ -437,3 +437,37 @@ OCW_WORKER_DIR=/absolute/path/to/opencode-worker NODE_EXTRA_CA_CERTS="$dir/cert"
 разрешает исполнение при сохранении допуска и отсутствии паузы. Потеря ответа
 запрещает исполнение. Контроллер передаёт подписанные свидетельства через
 `POST /tasks/:encodedRef/reconciliation-evidence`. Ключ контроллера не даёт права запуска.
+
+### Одноразовый запуск v3 через OCW
+
+Из корня tfc-server с Node 24, OpenSSL 3 и локальным репозиторием Worker в
+`OCW_REPO` запустите в отдельной оболочке:
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  git -C "${OCW_REPO:?}" archive b0f5dd7121ff0adcac0969ad129ba5fa5d3354f8 > "$dir/worker.tar"
+  mkdir "$dir/worker"
+  tar xf "$dir/worker.tar" -C "$dir/worker"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$dir/key" -out "$dir/cert" \
+    -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+  export OCW_WORKER_DIR="$dir/worker" NODE_EXTRA_CA_CERTS="$dir/cert" OCW_TEST_KEY="$dir/key"
+  node test/fixtures/direct-ocw-smoke.mjs v3
+  node test/fixtures/direct-ocw-smoke.mjs v3-lost
+)
+```
+
+Оба режима теряют ответ Pack после записи старта, восстанавливают квитанцию и проверяют
+повторную выдачу разрешения через клиент (409, одна выдача). В режиме `v3` две подписи
+Ed25519 подтверждают моделируемую неудачу проверки. После потери ответа на завершение
+клиент читает квитанцию возврата в todo. В `v3-lost` теряется сам ответ на reconcile-launch,
+клиент получает unknown и задача остаётся doing. Сообщения об отсутствии квитанции до записи
+и об отказе повторного запуска ожидаемы.
+
+Реальны HTTP API OCW, WSS со снимком, GetState по gRPC mTLS и маршруты Pack с временной SQLite.
+Тестовый HTTP-сервер Pack подставляет доверенного отправителя. Создание задачи и запись отчёта
+идут напрямую через маршрутизатор Pack. Снимок, исключение конкурента, работа исполнителя,
+артефакт и свидетельства моделируются в одном процессе. Ключи подписантов раздельные,
+сертификат mTLS общий для обеих сторон. Реальный процесс задания не запускается.
