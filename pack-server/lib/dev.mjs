@@ -1552,7 +1552,7 @@ export function openDev(
         });
         return [200, { ...taskFull(t.id, 20), applied }];
       }
-      if (id && sub === 'start-admitted' && method === 'POST' && parts.length === 3) {
+      if (id && ['start-admitted', 'admitted-receipt'].includes(sub) && method === 'POST' && parts.length === 3) {
         if (scopedReconciliation?.reserved(Number(id))) throw new HttpError(409, 'Задача зарезервирована для сверки');
         return [
           200,
@@ -1572,6 +1572,7 @@ export function openDev(
             id,
             b,
             who,
+            sub === 'admitted-receipt',
           ),
         ];
       }

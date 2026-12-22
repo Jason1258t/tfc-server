@@ -405,3 +405,12 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$dir/key" -out "$dir/
 OCW_WORKER_DIR=/absolute/path/to/opencode-worker NODE_EXTRA_CA_CERTS="$dir/cert" \
   OCW_TEST_KEY="$dir/key" node test/fixtures/direct-ocw-smoke.mjs
 ```
+
+### Потеря ответа при старте
+
+При неопределённом исходе POST `/tasks/:encodedRef/start` клиент передаёт тот же запрос
+на `/tasks/:encodedRef/start-receipt`. Эта операция только сверяет действующую квитанцию
+и повторяет проверки WSS, gRPC, исполнителя и ревизии. Повторно назначить задачу она не может.
+Для расследования после отключения предусмотрен POST `/tasks/:encodedRef/inspect-start`
+с той же привязкой. Ответ с `recoveryOnly: true` не разрешает исполнение. Отсутствие квитанции
+не доказывает, что запрос не дошёл. Устранение неопределённости не должно менять идентификатор попытки.

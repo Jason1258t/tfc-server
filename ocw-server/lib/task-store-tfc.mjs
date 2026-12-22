@@ -532,6 +532,12 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   return {
+    async lookupAdmission(ref, body) {
+      const n = parseExternalId(parseTaskRef(ref)?.externalId);
+      if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
+        throw new HttpError(409, 'Неверный адрес задачи');
+      return tfcRequest(`/dev/tasks/${n}/admitted-receipt`, { method: 'POST', body });
+    },
     async admit(ref, devId, body) {
       if (ref !== `tfc:${workspace}/${project}:${devId}`) throw new HttpError(409, 'Неверный адрес задачи');
       return tfcRequest(`/dev/tasks/${devId}/start-admitted`, { method: 'POST', body });

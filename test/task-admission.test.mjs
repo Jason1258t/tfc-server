@@ -90,7 +90,18 @@ test('Адресный старт TaskService без публикации в Pac
   ]) {
     await assert.rejects(post(route, { ...b, ...patch }), { status: 409 });
   }
+  const lookup = 'tasks/' + id + '/admitted-receipt';
+  await assert.rejects(post(lookup, request), { status: 404 });
   const first = await startAdmission(args);
+  assert.deepEqual((await post(lookup, request))[1], { task: first.task, startReceipt: first.startReceipt });
+  await assert.rejects(post(lookup, request, { ...who, id: 'wrong' }), { status: 403 });
+  for (const patch of [
+    { executorId: 'freellmapi' },
+    { generation: generation + 1 },
+    { expectedRev: expectedRev + 1 },
+    { note: 'другая' },
+  ])
+    await assert.rejects(post(lookup, { ...request, ...patch }), { status: 409 });
   assert.equal(first.task.rev, expectedRev + 1);
   assert.equal(first.task.status, 'doing');
   assert.equal(first.startReceipt.claimIdentity, claimIdentity);

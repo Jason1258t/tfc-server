@@ -9,6 +9,7 @@ export function admittedStart(
   id,
   b,
   who,
+  lookupOnly = false,
 ) {
   if (!principal || who.via !== 'key' || who.role !== 'worker' || who.id !== principal)
     throw new HttpError(403, 'Нужен ключ допуска TaskService');
@@ -31,7 +32,8 @@ export function admittedStart(
     !uuid.test(claimIdentity) ||
     typeof queueId !== 'string' ||
     typeof claimIdentity !== 'string' ||
-    ![generation, attempt, expectedRev, stateVersion, expiresAt].every(positive) ||
+    ![generation, attempt, expectedRev].every(positive) ||
+    (!lookupOnly && ![stateVersion, expiresAt].every(positive)) ||
     !['main', 'freellmapi'].includes(executorId) ||
     typeof profileId !== 'string' ||
     !/^[a-z][a-z0-9-]{0,47}$/.test(profileId) ||
@@ -65,6 +67,7 @@ export function admittedStart(
       if (prev.digest !== hash) throw new HttpError(409, 'Повтор с другими параметрами');
       return readStartReceipt(id, claimIdentity, who);
     }
+    if (lookupOnly) throw new HttpError(404, 'Квитанция допуска не найдена');
     const now = Date.now();
     if (
       expiresAt <= now ||
@@ -79,7 +82,7 @@ export function admittedStart(
       blockedReasonFor(t.id)
     )
       throw new HttpError(409, 'Допуск истёк или постановка изменилась');
-    const by = 'OCWorker';
+    const by = 'ocworker';
     checks.migrate(t);
     setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
     if (note) q.addNote.run(t.id, by, 'note', note, now);

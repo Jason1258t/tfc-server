@@ -130,7 +130,24 @@ try {
   await publish();
   const start = () =>
     client.start(current, { queueId, claimIdentity, executorId, profileId, attempt: 1, generation, expectedRev });
+  const lookup = async (op) =>
+    fetch(url + '/tasks/' + encodeURIComponent(current.id) + '/' + op, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + daemon.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        queueId,
+        claimIdentity,
+        executorId,
+        profileId,
+        attempt: 1,
+        generation,
+        expectedRev,
+        project: task.project,
+      }),
+    });
+  assert.equal((await lookup('start-receipt')).status, 404);
   const result = await start();
+  assert.deepEqual(await (await lookup('start-receipt')).json(), result);
   assert.equal(result.task.status, 'doing');
   assert.deepEqual(await start(), result);
   const command = async (action, v) => {
@@ -150,6 +167,8 @@ try {
   await start();
   abort.abort();
   await done;
+  assert.equal((await lookup('start-receipt')).status, 409);
+  assert.deepEqual(await (await lookup('inspect-start')).json(), { ...result, recoveryOnly: true });
   await assert.rejects(start(), { statusCode: 409 });
   assert(paths.every((p) => p.startsWith('/dev/tasks')));
   console.log('PASS', paths);

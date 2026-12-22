@@ -233,10 +233,16 @@ async function handle(req, res) {
     if (method === 'POST' || method === 'PATCH') {
       reqBody = await readJsonBody(req);
     }
-    if (method === 'POST' && parts.length === 3 && parts[2] === 'start') {
+    if (method === 'POST' && parts.length === 3 && ['start', 'start-receipt', 'inspect-start'].includes(parts[2])) {
       const principal = process.env.OCW_ADMISSION_KEY_ID;
       if (!principal || k.role !== 'worker' || principal !== k.id)
         throw new HttpError(403, 'Нужен ключ запуска TaskService');
+      if (parts[2] === 'inspect-start') {
+        if (!taskStore.lookupAdmission) throw new HttpError(422, 'Источник задач не поддерживает сверку');
+        const result = await taskStore.lookupAdmission(decodeURIComponent(parts[1]), reqBody ?? {});
+        res.setHeader('Task-Service-Version', 'v1');
+        return json(res, 200, { ...result, apiVersion: 'task-service/v1', recoveryOnly: true });
+      }
       if (!config.ws.cert || !config.ws.key) throw new HttpError(409, 'Нужен приватный поток WSS');
       const live = await integration.getWorkerState(config.workerId);
       const snapshot = store.snapshot.get();
@@ -254,6 +260,7 @@ async function handle(req, res) {
         taskStore,
         ref: decodeURIComponent(parts[1]),
         request: reqBody,
+        lookupOnly: parts[2] === 'start-receipt',
         snapshot,
       });
       res.setHeader('Task-Service-Version', 'v1');

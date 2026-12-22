@@ -10,6 +10,7 @@ export async function startAdmission({
   request,
   snapshot,
   now = Date.now(),
+  lookupOnly = false,
 }) {
   if (!principal || who.role !== 'worker' || who.id !== principal)
     throw new HttpError(403, 'Нужен ключ запуска TaskService');
@@ -41,7 +42,7 @@ export async function startAdmission({
     )
   )
     throw new HttpError(409, 'Нет свежего подтверждения запуска');
-  const result = await taskStore.admit(ref, row.devId, {
+  const binding = {
     queueId,
     generation,
     attempt,
@@ -52,8 +53,13 @@ export async function startAdmission({
     profileId,
     branch,
     note,
-    stateVersion: snapshot.stateVersion,
-    expiresAt: snapshot.publishedAt + 15000,
-  });
+  };
+  const result = lookupOnly
+    ? await taskStore.lookupAdmission(ref, binding)
+    : await taskStore.admit(ref, row.devId, {
+        ...binding,
+        stateVersion: snapshot.stateVersion,
+        expiresAt: snapshot.publishedAt + 15000,
+      });
   return { ...result, apiVersion: 'task-service/v1' };
 }
