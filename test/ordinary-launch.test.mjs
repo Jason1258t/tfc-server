@@ -1,3 +1,4 @@
+import { exerciseWrittenClosure } from './authority-closure-check.mjs';
 import { exerciseAuthorityReceipt } from './authority-receipt-check.mjs';
 import { admittedStart } from '../pack-server/lib/task-admission.mjs';
 import { openOrdinaryLaunch } from '../pack-server/lib/ordinary-launch.mjs';
@@ -1291,6 +1292,28 @@ async function checkPair(
       audit.close();
     }
     const ack = await stopPublish(secondStop);
+    const closureRequest = {
+      queueId: queueClaim.id,
+      generation: queueClaim.generation,
+      attempt: 1,
+      project: task.project,
+      expectedRev: task.rev,
+      claimIdentity,
+      executorId,
+      profileId,
+      branch: 'feat/fixture',
+      invocation,
+      ...(grantNote !== undefined ? { note: grantNote } : {}),
+    };
+    const writtenClosure = exerciseWrittenClosure({
+      dir,
+      id: task.id,
+      kind: 'stopped',
+      request: closureRequest,
+      completionId: binding.completionId,
+      paired,
+    });
+
     assert.equal(ack.stop.state, 'stopped');
     assert.equal((await post(path + 'reconciliation-revoke', revokeIntent)).control.state, 'stopped');
     await assert.rejects(post(path + 'reconcile-attempt-ordered', stopIntent), conflict);
@@ -1306,6 +1329,15 @@ async function checkPair(
     }
     assert.deepEqual(await stopPublish(firstStop), ack);
     assert.deepEqual(await stopPublish(secondStop), ack);
+    exerciseWrittenClosure({
+      dir,
+      id: task.id,
+      kind: 'stopped',
+      request: closureRequest,
+      completionId: binding.completionId,
+      paired,
+      expected: writtenClosure,
+    });
     await assert.rejects(stopPublish({ ...secondStop, signature: firstStop.signature }), conflict);
     return;
   }
@@ -1389,6 +1421,28 @@ async function checkPair(
       auditDb.close();
     }
     const receipt = await finish();
+    if (split)
+      exerciseWrittenClosure({
+        dir,
+        id: task.id,
+        kind: 'terminal',
+        request: {
+          queueId: queueClaim.id,
+          generation: queueClaim.generation,
+          attempt: 1,
+          project: task.project,
+          expectedRev: task.rev,
+          claimIdentity,
+          executorId,
+          profileId,
+          branch: 'feat/fixture',
+          invocation,
+          ...(grantNote !== undefined ? { note: grantNote } : {}),
+        },
+        completionId: binding.completionId,
+        paired,
+      });
+
     assert.deepEqual(await finish(), receipt);
     if (split) {
       const db = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });

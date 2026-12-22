@@ -10,6 +10,9 @@ const CLAIM = ['attempt', 'baseRev', 'claimIdentity', 'generation', 'queueId'];
 const CONTROL_TTL_MS = 45_000;
 const claimValues = (b) => CLAIM.map((k) => b[k]);
 const digest = (x) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
+export const reconciliationIntentDigest = (id, b) => digest([id, ...SHAPE.map((k) => b[k])]);
+export const reconciliationClaimDigest = (id, b, pairOwner) =>
+  digest(pairOwner ? ['pair-v1', pairOwner, id, ...claimValues(b)] : [id, ...claimValues(b)]);
 const pos = (x) => Number.isSafeInteger(x) && x > 0;
 const uuid = (x) => typeof x === 'string' && UUID.test(x);
 const workerPrincipal = (who) => who && isWorkerKey(who) && typeof who.id === 'string' && who.id.length > 0;
@@ -77,8 +80,7 @@ export function openAttemptReconciliation({
   orderedControl = false,
 }) {
   // Старый контроллер не должен освободить резерв даже при совпадении его id.
-  const claimDigest = (id, b) =>
-    digest(pairOwner ? ['pair-v1', pairOwner, id, ...claimValues(b)] : [id, ...claimValues(b)]);
+  const claimDigest = (id, b) => reconciliationClaimDigest(id, b, pairOwner);
   // An explicit server-side authority implementation is required even in a fixture.
   // Never authorize via claim payload/display name, injected model output or presence of a worker key alone.
   if (typeof verifyAuthority !== 'function') return null;
@@ -183,7 +185,7 @@ export function openAttemptReconciliation({
   }
   function arm(id, who, b) {
     checked(id, who, b, true);
-    const payloadDigest = digest([id, ...SHAPE.map((k) => b[k])]);
+    const payloadDigest = reconciliationIntentDigest(id, b);
     return tx(() => {
       const row = guard(id, who, b);
       if (!row) throw conflict();
@@ -240,7 +242,7 @@ export function openAttemptReconciliation({
   }
   function reconcile(id, who, b) {
     checked(id, who, b, true);
-    const payloadDigest = digest([id, ...SHAPE.map((k) => b[k])]);
+    const payloadDigest = reconciliationIntentDigest(id, b);
     return tx(() => {
       const prior = getReceipt.get(who.id, b.completionId);
       if (prior) {
@@ -343,7 +345,7 @@ export function openAttemptReconciliation({
       throw conflict();
     if (
       row.completion_id !== null &&
-      (row.completion_id !== b.completionId || row.intent_digest !== digest([id, ...SHAPE.map((k) => b[k])]))
+      (row.completion_id !== b.completionId || row.intent_digest !== reconciliationIntentDigest(id, b))
     )
       throw conflict();
     if (!historical) {

@@ -15,7 +15,7 @@ const keys = [
   'invocation',
 ];
 const uuid = (x) => typeof x === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
-export function verifiedConsumeReceipt(db, id, body, principal) {
+export function validateAuthorityRequest(body) {
   if (!body || Object.keys(body).sort().join(',') !== 'request,schema' || body.schema !== 1)
     throw new HttpError(400, 'Неверный запрос проверки квитанции');
   const r = body.request;
@@ -36,6 +36,10 @@ export function verifiedConsumeReceipt(db, id, body, principal) {
     ('note' in r && (typeof r.note !== 'string' || r.note.length > 2400))
   )
     throw new HttpError(400, 'Неверная неизменяемая привязка запуска');
+  return r;
+}
+export function verifiedConsumeReceipt(db, id, body, principal) {
+  const r = validateAuthorityRequest(body);
   db.exec('savepoint verified_consume_read');
   try {
     const receipt = readAuthorityConsumeReceipt(db, id, r.claimIdentity, r.invocation, principal);
