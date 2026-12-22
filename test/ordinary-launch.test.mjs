@@ -3,7 +3,17 @@ import { observer } from './admission-observer.mjs';
 import { startAdmission } from '../ocw-server/lib/start-admission.mjs';
 import { reconciliationOperation } from '../ocw-server/lib/task-reconciliation.mjs';
 import { openOrdinaryCheck } from '../pack-server/lib/ordinary-check-approval.mjs';
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
+import {
+  compositionRequested,
+  compositionControllerKey,
+  serveAuthorityComposition,
+  COMPOSITION_CASE,
+} from './task-authority-composition.mjs';
+const compositionMode = compositionRequested();
+const test = (name, ...args) => {
+  if (!compositionMode || name === COMPOSITION_CASE) return nodeTest(name, ...args);
+};
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -403,7 +413,7 @@ async function checkPair(
   missing = null,
   split = false,
   stopMode = null,
-  grantNote = undefined,
+  grantNote = compositionMode ? 'Изолированная GH композиция TaskService' : undefined,
 ) {
   let excluded = false;
   let verifyLaunch;
@@ -471,7 +481,7 @@ async function checkPair(
   }
   const operator = generateKeyPairSync('ed25519');
   const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
-  const a = generateKeyPairSync('ed25519'),
+  const a = compositionMode ? compositionControllerKey() : generateKeyPairSync('ed25519'),
     b = generateKeyPairSync('ed25519');
   const admission = missing || split ? { ...controller, id: 'admission:local' } : controller;
   const paired = {
@@ -834,6 +844,37 @@ async function checkPair(
     assert.deepEqual((await startAdmission(args)).launch, { invocation, claimIdentity });
     await assert.rejects(startAdmission(args), conflict);
   } else await post(path + 'reconcile-launch', { invocation, claimIdentity });
+  if (compositionMode) {
+    const request = {
+      queueId: queueClaim.id,
+      generation: queueClaim.generation,
+      attempt: 1,
+      project: task.project,
+      expectedRev: task.rev,
+      claimIdentity,
+      executorId,
+      profileId,
+      branch: 'feat/fixture',
+      invocation,
+      ...(grantNote !== undefined ? { note: grantNote } : {}),
+    };
+    await serveAuthorityComposition({
+      dir,
+      taskId: task.id,
+      request,
+      controllerSpkiDerBase64: a.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      stateVersion: 5,
+      revoke: () =>
+        post(path + 'reconciliation-revoke', {
+          claimIdentity,
+          baseRev: start.committedRev,
+          attempt: 1,
+          generation: queueClaim.generation,
+          queueId: queueClaim.id,
+        }),
+    });
+    return;
+  }
   if (split)
     await exerciseAuthorityReceipt({
       dir,
