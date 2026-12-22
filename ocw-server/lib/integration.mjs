@@ -101,6 +101,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
       target: payload?.executorId ?? null,
       expiresAt: expiresAtMs,
       expectedStateVersion: expectedStateVersion ?? null,
+      expectedWorkerEpoch: payload?.expectedWorkerEpoch,
     });
 
     // 2) Команда уже в конечном состоянии — возвращаем запись, не повторяем вызов.
@@ -112,6 +113,19 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
     //    должно совпадать. gRPC сам вернёт FAILED_PRECONDITION при несовпадении, но мы не
     //    дублируем вызов для уже accepted/reconciling команды без необходимости.
     if (existing.state === 'accepted' || existing.state === 'reconciling') {
+      if (existing.expectedWorkerEpoch != null) {
+        const reject = (error) =>
+          journal.updateCommandState(workerId, commandId, { state: 'rejected', result: { error } });
+        try {
+          const { methods } = await channels.grpc.getCapabilities();
+          if (!Array.isArray(methods) || !methods.includes('WorkerEpochV1')) return reject('unsupported_worker_epoch');
+          const live = await channels.grpc.getState();
+          if (live.workerEpoch !== existing.expectedWorkerEpoch) return reject('stale_epoch');
+          if (Date.now() >= expiresAtMs) return reject('expired');
+        } catch {
+          return reject('worker_unavailable');
+        }
+      }
       try {
         const response = await grpcCommand(method, {
           commandId,
@@ -158,10 +172,20 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
   /** Применить ответ работника (gRPC) к записи journal. */
   function applyGrpcResult(workerId, commandId, response) {
     const state = mapCommandState(response.state);
+    const previous = journal.getCommand(workerId, commandId);
+    if (!previous || !EFFECT_WITHOUT_RESULT.has(previous.state)) return previous;
+    const result = response.error ? { error: response.error } : normalizeResult(response.result);
+    // Неподтверждённый эффект нельзя ни повторять, ни выдавать за успешный.
+    if (
+      state === 'applied' &&
+      previous.expectedWorkerEpoch != null &&
+      result?.workerEpoch !== previous.expectedWorkerEpoch
+    )
+      return journal.updateCommandState(workerId, commandId, { state: 'reconciling' });
     const updates = {
       state,
       operationId: response.operationId ?? null,
-      result: response.error ? { error: response.error } : normalizeResult(response.result),
+      result,
       stateVersion: response.stateVersion !== undefined ? Number(response.stateVersion) : null,
     };
     const row = journal.updateCommandState(workerId, commandId, updates);
@@ -189,6 +213,13 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
       return { applied: false, reason: 'command not found' };
     }
 
+    if (
+      row.expectedWorkerEpoch != null &&
+      (envelope.workerEpoch !== row.expectedWorkerEpoch ||
+        !EFFECT_WITHOUT_RESULT.has(row.state) ||
+        (state === 'applied' && normalizeResult(payload)?.workerEpoch !== row.expectedWorkerEpoch))
+    )
+      return { applied: false, reason: 'stale_epoch' };
     const currentStateVersion = row.stateVersion ?? 0;
     const eventStateVersion = Number.isInteger(stateVersion) ? stateVersion : currentStateVersion;
     if (eventStateVersion < currentStateVersion) {
@@ -238,6 +269,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
       issuedAt: row.issuedAt,
       expiresAt: row.expiresAt,
       expectedStateVersion: row.expectedStateVersion,
+      expectedWorkerEpoch: row.expectedWorkerEpoch,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -273,6 +305,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
       if (row.expiresAt && row.expiresAt < before) continue; // истёк — не восстанавливаем
 
       const workerState = await channels.grpc.getState().catch(() => null);
+      if (row.expectedWorkerEpoch != null && workerState?.workerEpoch !== row.expectedWorkerEpoch) continue;
       const expected = row.expectedStateVersion ?? 0;
       const current = workerState ? Number(workerState.stateVersion ?? 0) : 0;
       if (expected !== 0 && expected !== current) continue; // состояние сменилось — не принимаем

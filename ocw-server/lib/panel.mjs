@@ -21,6 +21,7 @@ export async function panelIdentity(req, config, auth, verify = { verifyAppCheck
 }
 
 export function materialize(env, store, streams, workerId) {
+  if (!Number.isSafeInteger(env.workerEpoch) || env.workerEpoch < 1) throw new Error('Неверная эпоха воркера');
   if (env.workerId !== workerId) throw new Error('Другой воркер');
   return store.events.apply(env, () => writeEvent(env, store, streams, workerId));
 }
@@ -44,11 +45,15 @@ function writeEvent(env, store, streams, workerId) {
       return;
     const worker = store.snapshot.put(
       {
-        ...env.payload,
         workerEpoch: env.workerEpoch,
         stateVersion: env.stateVersion,
         eventId: env.eventId,
         occurredAt: env.occurredAt,
+        ...Object.fromEntries(
+          Object.entries(env.payload).filter(
+            ([k]) => !['workerEpoch', 'stateVersion', 'eventId', 'occurredAt'].includes(k),
+          ),
+        ),
       },
       who,
       Math.min(env.occurredAt, Date.now()),
@@ -60,29 +65,34 @@ function writeEvent(env, store, streams, workerId) {
 }
 
 export async function panelCommand(integration, workerId, body, actor, executorId, action, expiry) {
-  const { commandId, expectedStateVersion } = body ?? {};
+  const { commandId, expectedStateVersion, expectedWorkerEpoch } = body ?? {};
   if (
     typeof commandId !== 'string' ||
     !/^[\w-]{1,128}$/.test(commandId) ||
+    !Number.isSafeInteger(expectedWorkerEpoch) ||
+    expectedWorkerEpoch < 1 ||
     !Number.isSafeInteger(expectedStateVersion) ||
     expectedStateVersion < 1
   )
-    throw new HttpError(400, 'Нужны commandId и expectedStateVersion');
+    throw new HttpError(400, 'Нужны commandId, expectedWorkerEpoch и expectedStateVersion');
   return integration.handleCommand({
     workerId,
     commandId,
     expectedStateVersion,
     actor,
     method: action === 'pause' ? 'PauseExecutor' : 'ResumeExecutor',
-    payload: { executorId },
+    payload: { executorId, expectedWorkerEpoch },
     expiresAt: Math.min(expiry ?? Infinity, Date.now() + 30000),
   });
 }
 
 export function commandView(row) {
   if (!row) throw new HttpError(404, 'Команда не найдена');
+  if (row.state === 'applied' && (!row.expectedWorkerEpoch || row.result?.workerEpoch !== row.expectedWorkerEpoch))
+    throw new HttpError(409, 'stale_epoch');
   return {
     commandId: row.commandId,
+    expectedWorkerEpoch: row.expectedWorkerEpoch,
     state: row.state,
     stateVersion: row.stateVersion,
     result: row.result ? { ...row.result, executorId: row.target ?? '' } : null,

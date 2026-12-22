@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -45,19 +46,29 @@ test('Команда с квитанцией, повтором, конфликт
   const integration = createIntegration({ config: { dataDir: dir(t), workerGrpc: {} } });
   t.after(() => integration.close());
   let calls = 0;
-  const receipt = { state: 'APPLIED', result: Buffer.from('{"paused":true}'), stateVersion: 2 };
+  integration.channels.grpc.getCapabilities = async () => ({ methods: ['WorkerEpochV1'] });
+  integration.channels.grpc.getState = async () => ({ workerEpoch: 9 });
+  const receipt = { state: 'APPLIED', result: Buffer.from('{"paused":true,"workerEpoch":9}'), stateVersion: 2 };
   integration.channels.grpc.pauseExecutor = async (f) => {
     calls++;
     assert.equal(f.executorId, 'main');
+    assert.equal(JSON.parse(f.payload).expectedWorkerEpoch, 9);
     assert.equal(f.expectedStateVersion, 1);
     return { ...receipt, commandId: f.commandId };
   };
   const command = (action) =>
-    panelCommand(integration, 'main', { commandId: 'one', expectedStateVersion: 1 }, 'u', 'main', action);
+    panelCommand(
+      integration,
+      'main',
+      { commandId: 'one', expectedWorkerEpoch: 9, expectedStateVersion: 1 },
+      'u',
+      'main',
+      action,
+    );
   for (let i = 0; i < 2; i++) {
     const row = commandView(await command('pause'));
     assert.equal(row.state, 'applied');
-    assert.deepEqual(row.result, { paused: true, executorId: 'main' });
+    assert.deepEqual(row.result, { paused: true, workerEpoch: 9, executorId: 'main' });
   }
   assert.equal(calls, 1);
   await assert.rejects(command('resume'), { status: 409 });
@@ -67,7 +78,7 @@ test('Команда с квитанцией, повтором, конфликт
   const lost = await panelCommand(
     integration,
     'main',
-    { commandId: 'two', expectedStateVersion: 2 },
+    { commandId: 'two', expectedWorkerEpoch: 9, expectedStateVersion: 2 },
     'u',
     '',
     'resume',
@@ -125,7 +136,9 @@ test('WS проверяет ключ до hello, подтверждает зап
     assert.equal((await next()).seq, seq);
   };
   await send(1, 'snapshot', { paused: true });
-  assert.match(await read(), /"paused":true/);
+  const frame = await read();
+  assert.match(frame, /"paused":true/);
+  assert.match(frame, /"workerEpoch":10/);
   await send(2, 'snapshot', { paused: false });
   assert.equal(store.snapshot.get().paused, true);
   await send(3, 'event', {
@@ -186,12 +199,14 @@ test('Курсор и хвост переживают перезапуск, по
   const send = (e) => materialize(e, store, streams, 'main');
   const first = event(1, { paused: false });
   const second = event(2, { devId: 7, attempt: 1, events: [{ k: 'text', text: 'первая' }] });
+  assert.throws(() => send({ ...first, workerEpoch: 0 }), /эпоха/);
   assert.equal(send(first), 1);
   assert.equal(send(second), 2);
   store.close();
   store = openStore(path);
   streams = createStreams(store);
   t.after(() => store.close());
+  assert.equal(store.snapshot.get().workerEpoch, 42);
   assert.equal(store.events.cursor().seq, 2);
   assert.equal(send(second), 2);
   assert.throws(() => send({ ...second, payload: {} }), /Конфликт/);
@@ -209,6 +224,7 @@ test('Курсор и хвост переживают перезапуск, по
   assert.equal(send({ ...first, streamId: 'rotated', eventId: 'rotated', occurredAt: 104 }), 1);
   assert.throws(() => send(first), /закрыт/);
   assert.equal(send({ ...first, workerEpoch: 43, streamId: 'new' }), 1);
+  assert.equal(store.snapshot.get().workerEpoch, 43);
   assert.throws(() => send(third), /устарел/);
 });
 
@@ -267,11 +283,93 @@ test('HTTP — оба старых пути управления требуют 
   const host = String(line).match(/http:\/\/127\.0\.0\.1:\d+/)[0];
   const post = (path, who, body) =>
     fetch(host + path, { method: 'POST', headers: { authorization: 'Bearer ' + who.key }, body: JSON.stringify(body) });
-  const command = { workerId: 'main', commandId: 'once', method: 'PauseExecutor', expectedStateVersion: 1 };
+  const command = {
+    workerId: 'main',
+    commandId: 'once',
+    method: 'PauseExecutor',
+    expectedWorkerEpoch: 9,
+    expectedStateVersion: 1,
+  };
   for (const path of ['/dev/worker/pause', '/dev/command', '/dev/sse/command']) {
     assert.equal((await post(path, worker, command)).status, 403);
+    assert.equal((await post(path, admin, { ...command, expectedWorkerEpoch: undefined })).status, 400);
     assert.equal((await post(path, admin, command)).status, 200);
   }
   assert.equal((await post('/dev/command', admin, { ...command, method: 'ResumeExecutor' })).status, 409);
   assert.equal((await post('/dev/sse/command', admin, { ...command, workerId: 'foreign' })).status, 403);
+});
+
+test('Смена эпохи при той же версии, проверка возможностей и восстановление SQLite', async (t) => {
+  const config = { dataDir: dir(t), workerGrpc: {} };
+  let api = createIntegration({ config });
+  t.after(() => api.close());
+  const submit = (commandId, expectedWorkerEpoch) =>
+    panelCommand(api, 'main', { commandId, expectedWorkerEpoch, expectedStateVersion: 1 }, 'admin', '', 'pause');
+  let calls = 0;
+  const grpc = api.channels.grpc;
+  grpc.pauseExecutor = async ({ commandId }) => {
+    calls++;
+    return { commandId, state: 'APPLIED', result: { workerEpoch: 6 }, stateVersion: 2 };
+  };
+  grpc.getState = async () => ({ workerEpoch: 7, stateVersion: 1 });
+  grpc.getCapabilities = async () => ({ methods: ['PauseExecutor'] });
+  for (const epoch of [undefined, 0, -1, '7', 1.2, Number.MAX_SAFE_INTEGER + 1])
+    await assert.rejects(submit('bad', epoch), { status: 400 });
+  assert.equal((await submit('unsupported', 7)).result.error, 'unsupported_worker_epoch');
+  grpc.getCapabilities = async () => ({ methods: ['WorkerEpochV1'] });
+  assert.equal((await submit('stale', 6)).result.error, 'stale_epoch');
+  assert.equal(calls, 0);
+  assert.equal((await submit('recovery', 7)).state, 'reconciling');
+  api.close();
+  api = createIntegration({ config });
+  const persisted = api.journal.getCommand('main', 'recovery');
+  assert.equal(persisted.expectedWorkerEpoch, 7);
+  api.channels.grpc.getState = async () => ({ workerEpoch: 8, stateVersion: 1 });
+  assert.deepEqual(await api.reconcileRows([persisted]), []);
+  await assert.rejects(submit('recovery', 8), { status: 409 });
+  const event = {
+    workerId: 'main',
+    commandId: 'recovery',
+    workerEpoch: 8,
+    state: 'applied',
+    payload: { workerEpoch: 8 },
+    stateVersion: 2,
+  };
+  assert.equal((await api.handleWsEvent(event)).applied, false);
+  for (const epoch of [undefined, 8, 7]) {
+    api.channels.grpc.getCommandResult = async () => ({
+      found: true,
+      state: 'APPLIED',
+      result: { workerEpoch: epoch },
+      stateVersion: 2,
+    });
+    const row = await api.reconcileCommand('main', 'recovery');
+    assert.equal(row.state, epoch === 7 ? 'applied' : 'reconciling');
+  }
+  assert.equal((await submit('recovery', 7)).result.workerEpoch, 7);
+  assert.equal(calls, 1);
+  assert.throws(() => commandView({ state: 'applied', result: { paused: true } }), { status: 409 });
+});
+
+test('Миграция журнала сохраняет старую квитанцию без права подтвердить новую эпоху', (t) => {
+  const config = { dataDir: dir(t), workerGrpc: {} };
+  const initial = createIntegration({ config });
+  initial.journal.createCommand({
+    workerId: 'main',
+    commandId: 'old',
+    method: 'PauseExecutor',
+    payloadHash: 'a'.repeat(64),
+    expiresAt: Date.now() + 10000,
+  });
+  initial.journal.updateCommandState('main', 'old', { state: 'applied', result: { paused: true } });
+  initial.close();
+  const db = new DatabaseSync(join(config.dataDir, 'dev.db'));
+  db.exec('alter table command_journal drop column expectedWorkerEpoch');
+  db.close();
+  const api = createIntegration({ config });
+  t.after(() => api.close());
+  const row = api.journal.getCommand('main', 'old');
+  assert.equal(row.expectedWorkerEpoch, null);
+  assert.equal(row.result.paused, true);
+  assert.throws(() => commandView(row), { status: 409 });
 });
