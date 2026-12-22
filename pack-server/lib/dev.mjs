@@ -11,6 +11,9 @@ import { admittedStart } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { openPinnedOrdinaryCheck } from './ordinary-check-approval.mjs';
+import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
+import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
 import { openDailyReports, inputFields } from './daily-reports.mjs';
@@ -283,6 +286,9 @@ export function openDev(
     verifyAdmissionExclusion,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
     verifyReconciliationAuthority,
+    ordinaryLaunchControl = false,
+    ordinaryEvidenceKeys,
+    ordinaryCheckPolicy,
     authorizeReconciliationController,
     authorizeReconciliationControl,
     scopedReconciliation,
@@ -823,6 +829,7 @@ export function openDev(
       const br = blockedReasonFor(t.id);
       if (br) throw new HttpError(409, br, { blockedReason: br });
       checks.migrate(t);
+      launch.available(t.id);
       setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
       if (note) q.addNote.run(t.id, by, 'note', note, now);
       return t.id;
@@ -864,8 +871,22 @@ export function openDev(
     };
   }
 
+  if (ordinaryEvidenceKeys && (ordinaryLaunchControl !== true || verifyReconciliationAuthority !== undefined))
+    throw new Error('Для подписанных свидетельств нужен отдельный контроллер v3');
   const scopedSnapshot = (who, now, mode, after) =>
     scopedReconciliation?.snapshot(who, now, mode, workerSnapshot.getForExecutorAdmission, after);
+  if (
+    ordinaryLaunchControl &&
+    ((!ordinaryEvidenceKeys && typeof verifyReconciliationAuthority !== 'function') ||
+      typeof authorizeReconciliationControl !== 'function' ||
+      typeof authorizeReconciliationController !== 'function' ||
+      scopedReconciliation)
+  )
+    throw new Error('Нужен отдельный упорядоченный контроллер');
+  const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
+  const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
+  const approveCheck = ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy);
+  const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
     tx,
@@ -875,8 +896,25 @@ export function openDev(
     setStatus,
     getFreshSnapshot: scopedReconciliation
       ? (who, now, { task }) => scopedSnapshot(who, now, 'terminal', task.updated_at)
-      : workerSnapshot.getForExecutorAdmission,
-    verifyAuthority: verifyReconciliationAuthority,
+      : (who, now, { startReceipt }) => {
+          const snapshot = workerSnapshot.getForExecutorAdmission(who, now);
+          if (ordinaryLaunchControl) launch.assigned(startReceipt, snapshot, true);
+          return snapshot;
+        },
+    verifyAuthority:
+      typeof verifyTerminal === 'function'
+        ? (binding) => {
+            // Политика могла появиться после открытия соединения. Проверяем под блокировкой записи.
+            if (
+              !evidence &&
+              db.prepare("select 1 from sqlite_master where type='table' and name='ordinary_check_policy'").get()
+            )
+              throw new HttpError(409, 'Для приёмки нужны закреплённые ключи свидетельств');
+            const proof = verifyTerminal(binding);
+            launch.commit(binding, proof);
+            return proof;
+          }
+        : undefined,
     verifyAdmissionExclusion,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
@@ -900,7 +938,12 @@ export function openDev(
         200,
         {
           reconciliation: {
-            version: ordered ? 2 : 1,
+            version: ordinaryLaunchControl ? 3 : ordered ? 2 : 1,
+            ...(evidence &&
+              admissionPrincipal === who.id &&
+              typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
+            ...(evidence ? { evidence: 'signed-pair-v1' } : {}),
+            ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1' } : {}),
             exactStartReceipt: true,
             terminalReceipt: true,
             ...(ordered && { controlFence: 'server-cas-v1' }),
@@ -912,13 +955,25 @@ export function openDev(
     const devId = Number(id);
     const one = (key) => params.getAll(key).length === 1 && [...params].length === 1;
     if (
-      action === (ordered ? 'reconcile-start-ordered' : 'reconcile-start') &&
+      action ===
+        (ordinaryLaunchControl
+          ? 'reconcile-start-exclusive'
+          : ordered
+            ? 'reconcile-start-ordered'
+            : 'reconcile-start') &&
       method === 'POST' &&
       ![...params].length
     ) {
       // The versioned URL is intentional: an older Pack must 404, never fall back to a
       // generic start that might ignore fields intended to fence admission.
-      rejectUnknown(b, ['branch', 'queueClaim', 'executorId', 'profileId', 'baseRev']);
+      rejectUnknown(b, [
+        'branch',
+        'queueClaim',
+        'executorId',
+        'profileId',
+        'baseRev',
+        ...(ordinaryLaunchControl ? ['invocation'] : []),
+      ]);
       const c = b.queueClaim;
       const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
       if (
@@ -970,13 +1025,51 @@ export function openDev(
         );
         const body = readStartReceipt(devId, c.claimIdentity, who);
         if (ordered) ordered.enroll(devId, who, body.startReceipt);
+        if (ordinaryLaunchControl) {
+          launch.assigned(body.startReceipt, snapshot);
+          launch.enroll(body.startReceipt, who.id, b.invocation);
+        }
         return [200, body];
+      }, true);
+    }
+    if (ordinaryLaunchControl && action === 'reconcile-launch' && method === 'POST' && ![...params].length) {
+      rejectUnknown(b, ['claimIdentity', 'invocation']);
+      return tx(() => {
+        const { startReceipt } = readStartReceipt(devId, b.claimIdentity, who);
+        const admitted = db
+          .prepare('select 1 from task_admissions where task_id=? and identity=?')
+          .get(devId, b.claimIdentity);
+        if (admitted) {
+          const task = getTask(devId);
+          if (
+            !evidence ||
+            who.id !== admissionPrincipal ||
+            typeof verifyAdmissionExclusion !== 'function' ||
+            task.status !== 'doing' ||
+            task.rev !== startReceipt.committedRev ||
+            task.claim_id
+          )
+            throw new HttpError(409, 'Адресный запуск не подтверждён');
+        } else launch.assigned(startReceipt, workerSnapshot.getForExecutorAdmission(who, Date.now()));
+        return [200, { launch: launch.consume(startReceipt, who.id, b.invocation) }];
+      }, true);
+    }
+    if (evidence && action === 'reconciliation-evidence' && method === 'POST' && ![...params].length) {
+      rejectUnknown(b, ['payload', 'signature', 'source', 'claimIdentity']);
+      return tx(() => {
+        const { startReceipt } = readStartReceipt(devId, b.claimIdentity, who);
+        const fence = attemptReconciliation.fence(devId, who, b.claimIdentity);
+        return [200, evidence.publish(b, who.id, startReceipt, fence)];
       }, true);
     }
     if (ordered && action === 'reconciliation-arm' && method === 'POST' && ![...params].length)
       return [200, { control: ordered.arm(devId, who, b) }];
     if (ordered && action === 'reconciliation-revoke' && method === 'POST' && ![...params].length)
-      return [200, { control: ordered.revoke(devId, who, b) }];
+      return tx(() => {
+        const control = ordered.revoke(devId, who, b);
+        if (control.state === 'revoked') launch.revoke(devId, b.claimIdentity);
+        return [200, { control }];
+      }, true);
     if (ordered && action === 'reconciliation-control' && method === 'GET' && one('claimIdentity'))
       return [200, { control: ordered.read(devId, who, params.get('claimIdentity')) }];
     if (action === 'reconciliation-fence' && method === 'GET' && one('claimIdentity'))
@@ -994,6 +1087,7 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
+    launch.available(Number(id));
     if (scopedReconciliation?.reserved(Number(id)) && (!protectedSnapshot || !scopedReconciliation.authorize(who)))
       throw new HttpError(409, 'Задача зарезервирована для отдельной сверки');
     if (protectedSnapshot && getTask(id).claim_id) throw new HttpError(409, 'У задачи уже есть активный исполнитель');
@@ -1093,6 +1187,7 @@ export function openDev(
       const br = blockedReasonFor(t.id);
       if (br) throw new HttpError(409, br, { blockedReason: br });
       checks.migrate(t);
+      launch.available(t.id);
       setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
       if (note) q.addNote.run(t.id, by, 'note', note, now);
       if (requestedReceipt) {
@@ -1374,12 +1469,21 @@ export function openDev(
     }
     const by = typeof b.by === 'string' && b.by.trim().length >= 2 && b.by.length <= 24 ? b.by.trim() : who.name;
     const [res, id, sub] = parts;
+    if (res === 'tasks' && sub === 'reconciliation-check') {
+      if (!approveCheck || method !== 'POST' || parts.length !== 3 || [...params].length)
+        throw new HttpError(404, 'Нет такого адреса');
+      rejectUnknown(b, ['scope', 'signature', 'operatorSignature']);
+      return [200, approveCheck(who, id, b)];
+    }
     const reconciliationRoute =
       (res === 'worker' && id === 'reconciliation-capability') ||
       (res === 'tasks' &&
         [
           'reconcile-start',
           'reconcile-start-ordered',
+          'reconcile-start-exclusive',
+          'reconcile-launch',
+          'reconciliation-evidence',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',
@@ -1570,6 +1674,9 @@ export function openDev(
               q,
               isWorker,
               principal: admissionPrincipal,
+              launch,
+              exclusive: ordinaryLaunchControl === true,
+              signed: Boolean(evidence),
               enroll:
                 typeof verifyAdmissionExclusion === 'function' &&
                 authorizeReconciliationController?.(who) === true &&
@@ -1630,6 +1737,7 @@ export function openDev(
         const now = Date.now();
         tx(() => {
           const cur = getTask(id);
+          launch.available(cur.id);
           if (cur.status === 'doing' || cur.status === 'claimed')
             throw new HttpError(403, `Задача #${cur.id} уже удерживается другим claim-холдером`);
           if (b.baseRev !== undefined && cur.rev !== t.rev)

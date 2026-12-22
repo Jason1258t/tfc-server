@@ -243,7 +243,11 @@ async function handle(req, res) {
       res.setHeader('Task-Service-Version', 'v1');
       return json(res, 200, result);
     }
-    if (method === 'POST' && parts.length === 3 && ['start', 'start-receipt', 'inspect-start'].includes(parts[2])) {
+    if (
+      method === 'POST' &&
+      parts.length === 3 &&
+      ['start', 'start-receipt', 'inspect-start', 'reconcile-launch'].includes(parts[2])
+    ) {
       const principal = process.env.OCW_ADMISSION_KEY_ID;
       if (
         !(parts[2] === 'inspect-start' && isController(k)) &&
@@ -273,6 +277,7 @@ async function handle(req, res) {
         taskStore,
         ref: decodeURIComponent(parts[1]),
         request: reqBody,
+        consume: parts[2] === 'reconcile-launch',
         lookupOnly: parts[2] === 'start-receipt',
         snapshot,
       });

@@ -16,7 +16,12 @@ const reads = new Map([
   ['reconciliation-control', 'claimIdentity'],
   ['reconcile-receipt', 'completionId'],
 ]);
-const writes = new Set(['reconciliation-arm', 'reconciliation-revoke', 'reconcile-attempt-ordered']);
+const writes = new Set([
+  'reconciliation-evidence',
+  'reconciliation-arm',
+  'reconciliation-revoke',
+  'reconcile-attempt-ordered',
+]);
 
 export function reconciliationOperation(parts, method, query) {
   if (parts.length === 2 && parts[1] === 'reconciliation-capability') {

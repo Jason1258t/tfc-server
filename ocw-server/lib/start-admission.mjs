@@ -11,6 +11,7 @@ export async function startAdmission({
   snapshot,
   now = Date.now(),
   lookupOnly = false,
+  consume = false,
 }) {
   if (!principal || who.role !== 'worker' || who.id !== principal)
     throw new HttpError(403, 'Нужен ключ запуска TaskService');
@@ -29,14 +30,29 @@ export async function startAdmission({
     profileId,
     branch,
     note,
+    ...(request.invocation !== undefined && { invocation: request.invocation }),
   };
-  const result = lookupOnly
-    ? await taskStore.lookupAdmission(ref, binding)
-    : await taskStore.admit(ref, row.devId, {
-        ...binding,
-        stateVersion: snapshot.stateVersion,
-        expiresAt: snapshot.publishedAt + 15000,
-      });
+  if (consume && (lookupOnly || !request.invocation || !taskStore.reconcile))
+    throw new HttpError(409, 'Нужен адресный допуск v3');
+  const result =
+    lookupOnly || consume
+      ? await taskStore.lookupAdmission(ref, binding)
+      : await taskStore.admit(ref, row.devId, {
+          ...binding,
+          stateVersion: snapshot.stateVersion,
+          expiresAt: snapshot.publishedAt + 15000,
+        });
+  if (consume) {
+    if (result.startReceipt?.devId !== row.devId || result.startReceipt.claimIdentity !== claimIdentity)
+      throw new HttpError(409, 'Квитанция не совпадает');
+    const { launch } = await taskStore.reconcile(
+      { ref, action: 'reconcile-launch', method: 'POST', suffix: '' },
+      { claimIdentity, invocation: request.invocation },
+    );
+    if (launch?.claimIdentity !== claimIdentity || launch.invocation !== request.invocation)
+      throw new HttpError(409, 'Запуск не подтверждён');
+    return { ...result, launch, apiVersion: 'task-service/v1' };
+  }
   return { ...result, apiVersion: 'task-service/v1' };
 }
 

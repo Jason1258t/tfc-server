@@ -62,10 +62,14 @@ test('pack pinned admission: exact fresh signed identity and queued revision, at
     });
     return { status: response.status, ...(await response.json()) };
   }
-  for (let i = 0; i < 50; i++) {
+  // При параллельном старте фикстур не переходим к записи до готовности локального Pack.
+  const deadline = performance.now() + 10_000;
+  for (;;) {
     if ((await send('GET', 'tasks').catch(() => null))?.status === 200) break;
     assert.equal(child.exitCode, null, 'pack server exited before fixture was ready');
-    await sleep(20);
+    assert.equal(child.signalCode, null, 'pack server stopped before fixture was ready');
+    assert.ok(performance.now() < deadline, 'Локальный Pack не подтвердил готовность за 10 секунд');
+    await sleep(50);
   }
   async function create(title, status = 'queued') {
     const res = await send('POST', 'tasks', { title, project: 'fixture-docs', status }, 'admin');

@@ -428,3 +428,12 @@ OCW_WORKER_DIR=/absolute/path/to/opencode-worker NODE_EXTRA_CA_CERTS="$dir/cert"
 При неопределённом исходе задача сохраняет назначение. Успех со всеми отметками,
 подтверждением доставки и отчётом допускает только передачу на проверку. Возврат в «Надо»
 требует доказательства безопасного остатка. Сверка и отмена используют одну квитанцию.
+
+В режиме v3 контроллер проверяет на `GET /tasks/reconciliation-capability` наличие
+`admittedLaunch=invocation-v1`, `evidence=signed-pair-v1` и `launchFence=consume-once-v1`.
+Демон передаёт одинаковое тело с UUID `invocation` в `start`, `start-receipt` и
+`POST /tasks/:encodedRef/reconcile-launch` для freellmapi / ordinary-local-code-v1.
+Только последний ответ с совпадающими `launch.claimIdentity` и `launch.invocation`
+разрешает исполнение при сохранении допуска и отсутствии паузы. Потеря ответа
+запрещает исполнение. Контроллер передаёт подписанные свидетельства через
+`POST /tasks/:encodedRef/reconciliation-evidence`. Ключ контроллера не даёт права запуска.

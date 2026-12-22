@@ -61,3 +61,54 @@ Do not prune guard and immutable terminal receipts while a client can replay/rea
 ## Ordinary terminal policy (source only)
 
 The unwired ordinaryTerminalVerifier consumes two trusted synchronous readers under the same transaction. The controller must certify release and exclusive terminal state (including no pending retry, resume or other claim). An independent observer must bind the same invocation, outcome, report and full admission/fence, positively exclude irreversible effects and certify acceptance and required delivery for success. Partial and failed require confirmed safe remainder, incomplete acceptance and no pending delivery. Cancellation, expired evidence or uncertainty hold. The fixture uses separate in-memory maps for these inputs and real SQLite for task state and receipts. It does not establish independent credentials, durable observer ingestion or production authority. Never populate both readers from runner output.
+
+## Signed evidence storage
+
+Open the optional ordinary evidence ledger against the same local dev.db, with distinct pinned Ed25519 public keys. Each signer signs the exact UTF-8 JSON envelope containing protocol `ocw-ordinary-v1`, source (controller or witness) and record. The record carries the full policy binding, invocation UUID, issuedAt and validUntil in milliseconds (maximum lifetime 45 seconds). A completion, invocation and claim each admit one immutable statement per role. Conflict requires manual review. Pack rechecks both signatures and expiry during its immediate transaction. Keep both signing capabilities away from the runner. Key separation proves provenance only if custody and the observed facts are independently established. No route, boot registration or automatic key provisioning is included.
+
+## Exclusive admission for isolated local review
+
+With explicit ordinaryLaunchControl and ordered authorization, Pack advertises v3 for the ordinary-local-code-v1 FreeLLMAPI lane only. No server boot option enables it. A dedicated exclusive start atomically binds the invocation UUID, principal, task and accepted start receipt. All participating schedulers must use this Pack database. A start receipt alone never grants execution. Only the single successful reconcile-launch POST with the bound invocation may start the editor. It rechecks current assignment before consuming the grant. An ambiguous launch reply requires a hold. Never reissue based on receipt readback.
+
+The shared reservation survives restart and requeue. Start and claim paths check the database even on connections opened before enrollment. An unused grant can be revoked. After consumption, revocation prevents settlement but cannot prove process termination. The internal ledger can release a revoked grant only with both independent, valid terminal statements for this exact invocation. A committed terminal receipt releases the grant in the same transaction. Missing or expired evidence leaves a hold for manual investigation. This protocol does not fence previous binaries, independent Pack databases or an executor outside the protocol.
+
+Both admission checks require the exact attempt number. Competing executor slots, inconsistent current or provider views and waiting entries veto a grant. Terminal verification also rejects a still-active view. Both signed statements must be issued at or after grant consumption. Clock skew may hold the task and must never extend authorization.
+
+## Local checklist approval
+
+The isolated adapter may open openOrdinaryCheck with a trusted operator ID, controller principal, distinct controller and witness public keys, branch and one exact criterion. Supply the authenticated operator and independently expected binding separately from the signed approval. The witness signs the complete scope including the source commit, report ID, artifact digest, invocation, current start receipt, item number, criterion and millisecond issuance and expiry. Lifetime is at most ten seconds.
+
+An immediate SQLite transaction verifies the signature, consumed launch, live owner, revision, generation, branch, absence of leases, control state, latest report since launch and sole pending item. The normal checklist operation and unique claim and invocation receipt commit together. A lost response requires inspection of the saved receipt and current item. Never reapply a previous approval after an operator clears the item. Existing human edits remain possible. This internal adapter adds no server route or authorization grant.
+
+## Signed evidence transport
+
+Only an isolated v3 controller with both authorization checks and explicitly pinned distinct Ed25519 public keys advertises `evidence: signed-pair-v1`. The built-in verifier and an external verification callback are mutually exclusive. Production does not supply these keys. The controller relays each signed envelope unchanged to `POST tasks/{id}/reconciliation-evidence`. The source selects a pinned verification key, never a caller-provided key. The server checks the current receipt, consumed invocation, principal, fence, latest report since launch and unarmed control inside one immediate transaction. One statement yields no proof. A matching pair returns the earlier deadline. An inconsistent second statement rolls back. Exact replay cannot extend the deadline. Publication cannot change task status. Terminal reconciliation checks the ledger again.
+
+## Operator approval in the isolated signed profile
+
+Supplying ordinaryCheckPolicy with the two public keys before launch pins one queue attempt, invocation, project, revision, branch, controller, operator, criterion, source commit and expected artifact digest in dev.db. Only the designated authenticated administrator can POST the witness ticket to tasks/{id}/reconciliation-check. Request fields cannot select a different policy. The operation marks one item and records the signed receipt. It never sets the task status.
+
+Once this database uses pinned acceptance, unpinned pairs cannot authorize a terminal transition. Reopening without the operator route retains the pin. A successful pair requires the current sole completed item, a matching operator receipt and witness signature, and the same artifact and report in the terminal evidence. Production supplies no policy.
+
+Any later checklist edit invalidates the operator receipt for terminal acceptance, including undo followed by a new mark. The invalidation survives process restart.
+
+The terminal transaction refuses a legacy verification callback once a policy exists, including on connections opened before enrollment.
+
+For an edit whose final bytes are unknown before dispatch, the isolated policy may pin an operator public key instead of an expected digest. The key must differ from both evidence keys. The designated authenticated operator countersigns the full witness scope, including the actual report and artifact digest, under the ordinary-operator-v1 domain with operator ID, controller principal and branch. Pack verifies both signatures in the checklist transaction and stores the countersignature under the same claim. Terminal acceptance checks the saved signature again and compares the artifact bytes with the signed digest. Fixed-digest policies reject this alternative input.
+
+For a pinned partial result or definitive local failure the witness signs the sole outstanding item number, its exact text and the reason (handoff or local-validation-failed). The branch must match, the item must remain open and there must be no acceptance receipt. The actual artifact must start from the pinned commit and hash to the latest report observed before signing. An artifact equal to the preapproved success digest cannot authorize a return to todo. These checks run when the pair is assembled and inside terminal reconciliation.
+
+Where the result is unknown in advance, returning an incomplete attempt also requires the pinned operator to countersign ordinary-remainder-v1 over the complete terminal binding, invocation, commit, actual digest, outcome, remaining criterion, reason and validity window. An approval of success cannot authorize this transition.
+
+## Addressed admission with signed evidence
+
+Require the dedicated controller's v3 capability with admittedLaunch=invocation-v1,
+signed-pair-v1 and consume-once-v1 before requesting this mode. Use the same
+invocation UUID in start-admitted and admitted-receipt for freellmapi /
+ordinary-local-code-v1. Neither response grants execution. Serialize the single
+reconcile-launch call (claimIdentity, invocation) with pause and dispatch.
+Never execute after an ambiguous response. Use reconciliation-evidence and
+ordered completion as above. The admission and launch reservation share a
+transaction. The terminal transaction still requires independent synchronous
+exclusion through commit. Without it retain doing. This opt-in composition
+does not install a controller or switch production routes.

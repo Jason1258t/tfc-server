@@ -5,7 +5,22 @@ const positive = (n) => Number.isSafeInteger(n) && n > 0;
 
 // Только выделенная учётная запись TaskService вправе подтвердить проверку состояния воркера.
 export function admittedStart(
-  { db, tx, getTask, readStartReceipt, blockedReasonFor, checks, setStatus, q, isWorker, principal, enroll },
+  {
+    db,
+    tx,
+    getTask,
+    readStartReceipt,
+    blockedReasonFor,
+    checks,
+    setStatus,
+    q,
+    isWorker,
+    principal,
+    enroll,
+    launch,
+    exclusive,
+    signed,
+  },
   id,
   b,
   who,
@@ -44,6 +59,17 @@ export function admittedStart(
     (note !== undefined && (typeof note !== 'string' || note.length > 2400))
   )
     throw new HttpError(400, 'Неверная привязка запуска');
+  if (
+    exclusive &&
+    (!signed ||
+      !enroll ||
+      executorId !== 'freellmapi' ||
+      profileId !== 'ordinary-local-code-v1' ||
+      typeof b.invocation !== 'string' ||
+      !uuid.test(b.invocation))
+  )
+    throw new HttpError(409, 'Не подтверждён адресный контроллер v3');
+  if (!exclusive && b.invocation !== undefined) throw new HttpError(409, 'Режим v3 выключен');
   const hash = createHash('sha256')
     .update(
       JSON.stringify([
@@ -57,6 +83,7 @@ export function admittedStart(
         profileId,
         branch,
         note,
+        ...(exclusive ? [b.invocation] : []),
       ]),
     )
     .digest('hex');
@@ -68,6 +95,7 @@ export function admittedStart(
       return readStartReceipt(id, claimIdentity, who);
     }
     if (lookupOnly) throw new HttpError(404, 'Квитанция допуска не найдена');
+    launch.available(t.id);
     const now = Date.now();
     if (
       expiresAt <= now ||
@@ -101,6 +129,7 @@ export function admittedStart(
     db.prepare('insert into task_admissions values(?,?,?,?)').run(claimIdentity, t.id, hash, stateVersion);
     const result = readStartReceipt(t.id, claimIdentity, who);
     enroll?.(t.id, who, result.startReceipt);
+    if (exclusive) launch.enroll(result.startReceipt, who.id, b.invocation);
     return result;
   }, true);
 }
