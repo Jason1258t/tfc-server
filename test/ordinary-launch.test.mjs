@@ -1,0 +1,684 @@
+import { openOrdinaryCheck } from '../pack-server/lib/ordinary-check-approval.mjs';
+import { test } from 'node:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { openOrdinaryEvidence } from '../pack-server/lib/ordinary-evidence-ledger.mjs';
+import { openDev } from '../pack-server/lib/dev.mjs';
+
+const controller = { via: 'key', role: 'worker', name: 'ocworker', id: 'local-controller' };
+const admin = { via: 'key', role: 'admin', name: 'operator', id: 'fixture-admin' };
+const authorized = (who) => who.id === controller.id;
+const options = {
+  ordinaryLaunchControl: true,
+  authorizeReconciliationControl: authorized,
+  authorizeReconciliationController: authorized,
+  verifyReconciliationAuthority: () => null,
+};
+const conflict = { status: 409 };
+
+for (const mode of ['unused', 'early', 'current'])
+  test('Общий допуск Pack, разрешение использовано — ' + mode, async (t) => {
+    const consumed = mode !== 'unused';
+    const dir = await mkdtemp(join(tmpdir(), 'pack-launch-'));
+    const old = openDev(dir);
+    let current = openDev(dir, options);
+    t.after(async () => {
+      old.close();
+      current.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const post = (path, b, who = controller, db = current) =>
+      db.route('POST', path.split('/'), new URLSearchParams(), b, who).then(([, data]) => data);
+    const { task } = await post('tasks', { title: 'local', project: 'fixture-docs', status: 'queued' }, admin);
+    const endpoint = 'tasks/' + task.id + '/';
+    const invocation = randomUUID(),
+      claimIdentity = randomUUID();
+    const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
+    const start = {
+      invocation,
+      queueClaim,
+      baseRev: task.rev,
+      executorId: 'freellmapi',
+      profileId: 'ordinary-local-code-v1',
+      branch: 'feat/fixture',
+    };
+    const selected = {
+      devId: task.id,
+      project: task.project,
+      queueId: queueClaim.id,
+      queueGeneration: task.queueGeneration,
+      trackerRev: task.rev,
+      executorId: start.executorId,
+      executionProfileId: start.profileId,
+      attempt: { number: 1 },
+    };
+    const slots = { main: null, freellmapi: selected };
+    const publish = (extra = {}) =>
+      current.route(
+        'PUT',
+        ['worker'],
+        new URLSearchParams(),
+        {
+          current: selected,
+          currentByExecutor: slots,
+          waiting: [],
+          activeByProvider: { freellmapi: { ...selected, provider: 'freellmapi', status: 'running' } },
+          instances: [{ id: 'freellmapi', current: { devId: task.id, queueId: queueClaim.id } }],
+          ...extra,
+        },
+        controller,
+      );
+    const rival = { ...selected, queueId: randomUUID() };
+    const conflicts = [
+      { current: rival },
+      { currentByExecutor: { ...slots, another: rival } },
+      { current: { ...selected, attempt: { number: 2 } } },
+      { activeByProvider: { nvidia: rival } },
+      { instances: [{ id: 'other', current: rival }] },
+      { waiting: [rival] },
+      { instances: [{ id: 'freellmapi', current: { ...selected, queueGeneration: 99, attempt: { number: 2 } } }] },
+      ...[
+        { generation: 99 },
+        { queueGeneration: 99 },
+        { attempt: { number: 2 } },
+        { project: 'wrong' },
+        { executorId: 'main' },
+        { trackerRev: 97 },
+        { claimIdentity: randomUUID() },
+      ].map((change) => ({ activeByProvider: { freellmapi: { ...selected, ...change } } })),
+    ];
+    for (const bad of conflicts) {
+      await publish(bad);
+      await assert.rejects(post(endpoint + 'reconcile-start-exclusive', start), conflict);
+    }
+    await publish();
+    await assert.rejects(post(endpoint + 'reconcile-start-exclusive', { ...start, invocation: 'invalid' }), conflict);
+    const { startReceipt } = await post(endpoint + 'reconcile-start-exclusive', start);
+    const launch = () => post(endpoint + 'reconcile-launch', { invocation, claimIdentity });
+    await assert.rejects(post(endpoint + 'reconcile-launch', { invocation: randomUUID(), claimIdentity }), conflict);
+    await assert.rejects(
+      post(endpoint + 'reconcile-launch', { invocation, claimIdentity }, { ...controller, id: 'other' }),
+      { status: 403 },
+    );
+    for (const bad of conflicts) {
+      await publish(bad);
+      await assert.rejects(launch(), conflict);
+    }
+    await publish();
+    if (consumed) {
+      assert.deepEqual((await launch()).launch, { invocation, claimIdentity });
+      current.close();
+      current = openDev(dir, options);
+      await assert.rejects(launch(), conflict);
+    }
+    await assert.rejects(post(endpoint + 'start', { queueClaim }, controller, old), conflict);
+    const db = new DatabaseSync(join(dir, 'dev.db'));
+    t.after(() => db.close());
+    const a = generateKeyPairSync('ed25519'),
+      b = generateKeyPairSync('ed25519');
+    const ledger = openOrdinaryEvidence(db, { controller: a.publicKey, witness: b.publicKey });
+    const binding = {
+      principal: controller.id,
+      completionId: randomUUID(),
+      start: startReceipt,
+      reportId: 1,
+      fence: 'a'.repeat(64),
+    };
+    const issuedAt = Date.now();
+    const shared = { binding, invocation, issuedAt, validUntil: issuedAt + 30000, outcome: 'success' };
+    const add = (source, key, data) => {
+      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record: { ...shared, ...data } });
+      ledger.append(source, payload, sign(null, Buffer.from(payload), key.privateKey));
+    };
+    add('controller', a, { released: true, exclusiveTerminal: true });
+    add('witness', b, {
+      noIrreversibleEffect: true,
+      acceptance: 'verified',
+      requiredDelivery: 'verified',
+      issuedAt: mode === 'early' ? issuedAt - 5000 : issuedAt,
+    });
+    assert.throws(() => ledger.confirmStopped(binding));
+    const stop = {
+      claimIdentity,
+      baseRev: startReceipt.committedRev,
+      attempt: 1,
+      generation: queueClaim.generation,
+      queueId: queueClaim.id,
+    };
+    assert.equal((await post(endpoint + 'reconciliation-revoke', stop)).control.state, 'revoked');
+    await assert.rejects(launch(), conflict);
+    const body = { takeover: true, branch: 'feat/other' };
+    if (consumed) {
+      await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
+      await post(endpoint + 'requeue', {}, admin);
+      await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
+      if (mode === 'early') {
+        assert.throws(() => ledger.confirmStopped(binding));
+        await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
+      } else {
+        ledger.confirmStopped(binding);
+        ledger.confirmStopped(binding);
+        assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
+      }
+    } else assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
+  });
+
+test('Атомарная отметка — чужой писатель, откат, перезапуск и повтор после снятия', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pack-check-'));
+  const pack = openDev(dir, options);
+  const file = join(dir, 'dev.db');
+  const db = new DatabaseSync(file);
+  const peer = new DatabaseSync(file);
+  t.after(async () => {
+    peer.close();
+    db.close();
+    pack.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const send = (method, path, body, who = controller) =>
+    pack.route(method, path.split('/'), new URLSearchParams(), body, who).then(([, data]) => data);
+  const criterion = 'Проверить правку';
+  const { task } = await send(
+    'POST',
+    'tasks',
+    { title: 'local', project: 'fixture-docs', status: 'queued', checklist: [criterion] },
+    admin,
+  );
+  const route = 'tasks/' + task.id + '/';
+  const invocation = randomUUID(),
+    claimIdentity = randomUUID();
+  const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
+  const branch = 'feat/fixture',
+    executorId = 'freellmapi',
+    profileId = 'ordinary-local-code-v1';
+  const selected = {
+    devId: task.id,
+    project: task.project,
+    queueId: queueClaim.id,
+    queueGeneration: task.queueGeneration,
+    trackerRev: task.rev,
+    executorId,
+    executionProfileId: profileId,
+    attempt: { number: 1 },
+  };
+  await send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: selected }, waiting: [] });
+  const { startReceipt: receipt } = await send('POST', route + 'reconcile-start-exclusive', {
+    invocation,
+    queueClaim,
+    baseRev: task.rev,
+    executorId,
+    profileId,
+    branch,
+  });
+  await send('POST', route + 'reconcile-launch', { invocation, claimIdentity });
+  const artifact = 'b'.repeat(64);
+  const { notes } = await send('POST', route + 'notes', {
+    kind: 'report',
+    text: 'ordinary-review.json sha256 ' + artifact,
+  });
+  const expected = {
+    protocol: 'ordinary-check-fixture-v1',
+    receipt,
+    invocation,
+    reportId: notes.find((n) => n.kind === 'report').id,
+    commit: 'a'.repeat(40),
+    artifact,
+    num: 1,
+    criterion,
+  };
+  const a = generateKeyPairSync('ed25519'),
+    b = generateKeyPairSync('ed25519');
+  const policy = {
+    principal: controller.id,
+    operatorId: admin.id,
+    controller: a.publicKey,
+    witness: b.publicKey,
+    branch,
+    criterion,
+  };
+  for (const operatorKey of [policy.controller, policy.witness, a.privateKey, null])
+    assert.throws(() => openOrdinaryCheck(db, { ...policy, operatorKey }), conflict);
+  const apply = openOrdinaryCheck(db, policy);
+  let issuedAt = Date.now();
+  function ticket(extra = {}, key = b.privateKey) {
+    const scope = { ...expected, issuedAt, validUntil: issuedAt + 10000, ...extra };
+    return { scope, signature: sign(null, Buffer.from(JSON.stringify(scope)), key).toString('base64') };
+  }
+  let approval = ticket();
+  const mark = () => apply(admin, expected, approval);
+  const state = () => [
+    peer.prepare('select done from checks').get().done,
+    peer.prepare('select count(*) n from ordinary_check_receipt').get().n,
+  ];
+  assert.throws(() => apply(controller, expected, approval), { status: 403 });
+  assert.throws(() => apply({ ...admin, id: 'other' }, expected, approval), { status: 403 });
+  for (const bad of [
+    ticket({}, a.privateKey),
+    ticket({ validUntil: issuedAt }),
+    ticket({ validUntil: issuedAt + 10001 }),
+    ticket({ invocation: randomUUID() }),
+  ])
+    assert.throws(() => apply(admin, expected, bad), conflict);
+  await send('POST', route + 'notes', { kind: 'report', text: 'Результат изменён' });
+  assert.throws(mark, conflict);
+  assert.deepEqual(state(), [0, 0]);
+  const next = await send('POST', route + 'notes', { kind: 'report', text: 'ordinary-review.json sha256 ' + artifact });
+  assert.throws(mark, conflict);
+  expected.reportId = Math.max(...next.notes.filter((n) => n.kind === 'report').map((n) => n.id));
+  issuedAt = Date.now();
+  approval = ticket();
+  peer.exec('begin immediate');
+  assert.throws(mark, /locked/);
+  peer.exec('rollback');
+  db.exec("create temp trigger fail_mark before update of done on checks begin select raise(abort,'test-abort'); end");
+  assert.throws(mark, /test-abort/);
+  db.exec('drop trigger fail_mark');
+  assert.deepEqual(state(), [0, 0]);
+  let blocked = false;
+  db.function('compete', () => {
+    try {
+      peer.prepare('update tasks set rev=rev+1 where id=?').run(task.id);
+    } catch (error) {
+      blocked = error.errcode === 5;
+    }
+    return 0;
+  });
+  db.exec('create temp trigger race_mark before update of done on checks begin select compete(); end');
+  assert.deepEqual(mark().applied.done, [1]);
+  assert.equal(blocked, true);
+  assert.deepEqual(state(), [1, 1]);
+  await send('POST', route + 'checks', { undone: [1] }, admin);
+  const reopened = new DatabaseSync(file);
+  try {
+    assert.throws(() => openOrdinaryCheck(reopened, policy)(admin, expected, approval), conflict);
+    assert.deepEqual(state(), [0, 1]);
+  } finally {
+    reopened.close();
+  }
+});
+
+for (const dynamic of [false, true])
+  test('Пара через v3 — ' + (dynamic ? 'отдельная подпись оператора' : 'заданный хеш'), (t) => checkPair(t, dynamic));
+
+for (const outcome of ['partial', 'failed']) test('Остаток через v3 — ' + outcome, (t) => checkPair(t, false, outcome));
+
+for (const outcome of ['partial', 'failed'])
+  test('Оператор подтверждает остаток — ' + outcome, (t) => checkPair(t, true, outcome));
+
+for (const mismatch of ['done', 'different', 'accepted-result', 'wrong-commit'])
+  test('Остаток запрещён до снятия снимка — ' + mismatch, (t) => checkPair(t, false, 'partial', mismatch));
+
+async function checkPair(t, dynamic, outcome, mismatch) {
+  const operator = generateKeyPairSync('ed25519');
+  const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
+  const a = generateKeyPairSync('ed25519'),
+    b = generateKeyPairSync('ed25519');
+  const paired = {
+    ...options,
+    verifyReconciliationAuthority: undefined,
+    ordinaryEvidenceKeys: { controller: a.publicKey, witness: b.publicKey },
+  };
+  let pack = openDev(dir, options);
+  t.after(async () => {
+    pack.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const send = (method, path, body = {}, who = controller, query = {}) =>
+    pack.route(method, path.split('/'), new URLSearchParams(query), body, who).then(([, data]) => data);
+  const post = (path, body, who) => send('POST', path, body, who);
+  const criterion = 'Проверить правку';
+  const { task } = await post(
+    'tasks',
+    {
+      title: 'local',
+      project: 'fixture-docs',
+      status: 'queued',
+      checklist: [criterion],
+    },
+    admin,
+  );
+  const path = 'tasks/' + task.id + '/';
+  const publish = (body, who) => post(path + 'reconciliation-evidence', body, who);
+  await assert.rejects(publish({}), { status: 404 });
+  pack.close();
+  pack = openDev(dir, paired);
+  assert.equal((await send('GET', 'worker/reconciliation-capability')).reconciliation.evidence, 'signed-pair-v1');
+  const invocation = randomUUID(),
+    claimIdentity = randomUUID();
+  const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
+  const profileId = 'ordinary-local-code-v1',
+    executorId = 'freellmapi';
+  const artifact = { sourceCommit: (mismatch === 'wrong-commit' ? 'c' : 'b').repeat(40), changes: [] };
+  const digest = createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+  let calls = 0;
+  const legacyOptions = {
+    ...options,
+    verifyReconciliationAuthority: () => {
+      calls++;
+      return null;
+    },
+  };
+  const old = openDev(dir, legacyOptions);
+  t.after(() => old.close());
+  const approve = (body, who = admin) => post(path + 'reconciliation-check', body, who);
+  await assert.rejects(approve({}), { status: 404 });
+  const policy = {
+    operatorId: admin.id,
+    principal: controller.id,
+    branch: 'feat/fixture',
+    criterion,
+    devId: task.id,
+    project: task.project,
+    queueId: queueClaim.id,
+    generation: queueClaim.generation,
+    attempt: 1,
+    baseRev: task.rev,
+    invocation,
+    commit: 'b'.repeat(40),
+    ...(dynamic
+      ? { operatorKey: operator.publicKey }
+      : { artifact: outcome && mismatch !== 'accepted-result' ? 'a'.repeat(64) : digest }),
+  };
+  pack.close();
+  pack = openDev(dir, { ...paired, ordinaryCheckPolicy: policy });
+  const slot = {
+    devId: task.id,
+    project: task.project,
+    queueId: queueClaim.id,
+    queueGeneration: task.queueGeneration,
+    trackerRev: task.rev,
+    executorId,
+    executionProfileId: profileId,
+    attempt: { number: 1 },
+  };
+  await send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: slot }, waiting: [] });
+  const { startReceipt: start } = await post(path + 'reconcile-start-exclusive', {
+    invocation,
+    queueClaim,
+    baseRev: task.rev,
+    executorId,
+    profileId,
+    branch: 'feat/fixture',
+  });
+  await post(path + 'reconcile-launch', { invocation, claimIdentity });
+  const { notes } = await post(path + 'notes', {
+    kind: 'report',
+    text: 'ordinary-review.json sha256 ' + digest,
+  });
+  if (outcome) {
+    if (mismatch === 'done') await post(path + 'checks', { done: [1] }, admin);
+    if (mismatch === 'different') await post(path + 'checks', { add: ['Другой пункт'] }, admin);
+    await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+    const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
+    const binding = {
+      principal: controller.id,
+      completionId: randomUUID(),
+      start,
+      reportId: notes.find((n) => n.kind === 'report').id,
+      fence,
+    };
+    const issuedAt = Date.now();
+    const common = { binding, invocation, issuedAt, validUntil: issuedAt + 30000, outcome };
+    const statement = (source, key, data) => {
+      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record: { ...common, ...data } });
+      return {
+        source,
+        claimIdentity,
+        payload,
+        signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
+      };
+    };
+    const remainder = { num: 1, criterion, reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed' };
+    const scope = {
+      protocol: 'ordinary-remainder-v1',
+      binding,
+      invocation,
+      commit: policy.commit,
+      artifact: digest,
+      outcome,
+      remainder,
+      issuedAt,
+      validUntil: common.validUntil,
+    };
+    const witness = (extra = {}) =>
+      statement('witness', b, {
+        noIrreversibleEffect: true,
+        safeRemainder: true,
+        requiredDelivery: 'none-pending',
+        acceptance: 'incomplete',
+        artifact,
+        remainder,
+        ...(dynamic ? { remainderSignature: countersign(scope) } : {}),
+        ...extra,
+      });
+    const first = statement('controller', a, { released: true, exclusiveTerminal: true });
+    assert.equal((await publish(first)).proof, null);
+    if (dynamic) {
+      for (const remainderSignature of [
+        undefined,
+        countersign({ ...scope, protocol: 'ordinary-check-fixture-v1' }),
+        countersign(scope, a.privateKey),
+        countersign(scope, b.privateKey),
+        countersign({ ...scope, binding: { ...binding, completionId: randomUUID() } }),
+      ])
+        await assert.rejects(publish(witness({ remainderSignature })), conflict);
+    }
+    if (mismatch) {
+      await assert.rejects(publish(witness()), conflict);
+      assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+      return;
+    }
+    for (const bad of [
+      { artifact: { ...artifact, changes: [{ file: 'other' }] } },
+      { artifact: { ...artifact, sourceCommit: 'c'.repeat(40) } },
+      { artifact: undefined },
+      { acceptedCheck: {} },
+      { remainder: undefined },
+      { remainder: { num: 1, criterion, reason: 'unknown' } },
+      { requiredDelivery: 'unknown' },
+      { noIrreversibleEffect: false },
+    ])
+      await assert.rejects(publish(witness(bad)), conflict);
+    assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+    pack.close();
+    pack = openDev(dir, paired);
+    assert.equal((await publish(witness())).proof.kind, 'releasable');
+    const intent = {
+      claimIdentity,
+      baseRev: start.committedRev,
+      attempt: 1,
+      generation: queueClaim.generation,
+      queueId: queueClaim.id,
+      completionId: binding.completionId,
+      fence,
+    };
+    await post(path + 'reconciliation-arm', intent);
+    const commit = () => post(path + 'reconcile-attempt-ordered', intent);
+    const result = await commit();
+    assert.equal(result.receipt.status, 'todo');
+    assert.deepEqual(await commit(), result);
+    const after = (await send('GET', 'tasks/' + task.id)).task;
+    assert.equal(after.status, 'todo');
+    assert.equal(after.assignee ?? null, null);
+    return;
+  }
+  const issued = Date.now();
+  function countersign(scope, key = operator.privateKey) {
+    return sign(
+      null,
+      Buffer.from(JSON.stringify(['ordinary-operator-v1', policy.operatorId, policy.principal, policy.branch, scope])),
+      key,
+    ).toString('base64');
+  }
+  function ticket(fields = {}) {
+    const scope = {
+      protocol: 'ordinary-check-fixture-v1',
+      receipt: start,
+      invocation,
+      reportId: notes.find((n) => n.kind === 'report').id,
+      commit: policy.commit,
+      artifact: digest,
+      num: 1,
+      criterion,
+      issuedAt: issued,
+      validUntil: issued + 10000,
+      ...fields,
+    };
+    return {
+      scope,
+      ...(dynamic ? { operatorSignature: countersign(scope) } : {}),
+      signature: sign(null, Buffer.from(JSON.stringify(scope)), b.privateKey).toString('base64'),
+    };
+  }
+  const exact = ticket();
+  if (dynamic) {
+    for (const operatorSignature of [
+      undefined,
+      exact.signature,
+      countersign(exact.scope, a.privateKey),
+      countersign(exact.scope, b.privateKey),
+      countersign({ ...exact.scope, reportId: 99 }),
+    ])
+      await assert.rejects(approve({ ...exact, operatorSignature }), conflict);
+  } else await assert.rejects(approve({ ...exact, operatorSignature: countersign(exact.scope) }), conflict);
+  for (const who of [controller, { ...admin, id: 'foreign' }, { ...admin, via: 'site' }])
+    await assert.rejects(approve(exact, who), { status: 403 });
+  await assert.rejects(approve({ ...exact, by: admin.name }), { status: 400 });
+  await assert.rejects(post('tasks/99999/reconciliation-check', exact, admin), conflict);
+  policy.commit = 'c'.repeat(40);
+  await assert.rejects(approve(ticket()), conflict);
+  await assert.rejects(approve(ticket({ commit: exact.scope.commit, invocation: randomUUID() })), conflict);
+  assert.deepEqual((await approve(exact)).applied.done, [1]);
+  await assert.rejects(approve(exact), conflict);
+  const acceptedCheck = { ...exact.scope };
+  delete acceptedCheck.issuedAt;
+  delete acceptedCheck.validUntil;
+  const { fence } = await send('GET', path + 'reconciliation-fence', {}, controller, { claimIdentity });
+  const binding = {
+    principal: controller.id,
+    completionId: randomUUID(),
+    start,
+    reportId: notes.find((n) => n.kind === 'report').id,
+    fence,
+  };
+  const issuedAt = Date.now();
+  function envelope(source, key, fields = {}) {
+    const record = {
+      binding,
+      invocation,
+      issuedAt,
+      validUntil: issuedAt + 30000,
+      outcome: 'success',
+      ...(source === 'controller'
+        ? { released: true, exclusiveTerminal: true }
+        : {
+            noIrreversibleEffect: true,
+            acceptance: 'verified',
+            requiredDelivery: 'verified',
+            acceptedCheck,
+            artifact,
+          }),
+      ...fields,
+    };
+    const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source, record });
+    return {
+      source,
+      claimIdentity,
+      payload,
+      signature: sign(null, Buffer.from(payload), key.privateKey).toString('base64'),
+    };
+  }
+  const first = envelope('controller', a);
+  for (const who of [admin, { ...controller, id: 'runner' }])
+    await assert.rejects(publish(first, who), { status: 403 });
+  await assert.rejects(publish({ ...first, by: controller.name }), { status: 400 });
+  for (const bad of [
+    { ...first, source: 'witness' },
+    envelope('controller', b),
+    envelope('controller', a, { invocation: randomUUID() }),
+    envelope('controller', a, { binding: { ...binding, fence: '0'.repeat(64) } }),
+  ])
+    await assert.rejects(publish(bad), conflict);
+  assert.equal((await publish(first)).proof, null);
+  pack.close();
+  pack = openDev(dir, paired);
+  assert.equal((await publish(first)).proof, null);
+  await assert.rejects(
+    publish(envelope('witness', b, { binding: { ...binding, completionId: randomUUID() } })),
+    conflict,
+  );
+  await assert.rejects(publish(envelope('witness', b, { outcome: 'failed' })), conflict);
+  await assert.rejects(publish(envelope('witness', b, { acceptedCheck: null })), conflict);
+  await assert.rejects(publish(envelope('witness', b, { artifact: { ...artifact, changes: [1] } })), conflict);
+  const peer = new DatabaseSync(join(dir, 'dev.db'));
+  try {
+    if (dynamic) {
+      peer.prepare('update ordinary_operator_signature set signature=?').run(exact.signature);
+      await assert.rejects(publish(envelope('witness', b)), conflict);
+      peer.prepare('update ordinary_operator_signature set signature=?').run(exact.operatorSignature);
+    }
+    peer.exec('begin immediate');
+    peer.prepare("update ordinary_check_receipt set operator='foreign'").run();
+    peer.exec('commit');
+    await assert.rejects(publish(envelope('witness', b)), conflict);
+    peer.prepare('update ordinary_check_receipt set operator=?').run(admin.id);
+  } finally {
+    peer.close();
+  }
+  const pair = await publish(envelope('witness', b, { validUntil: issuedAt + 22000 }));
+  assert.equal(pair.proof.kind, 'accepted');
+  assert.equal(pair.validUntil, issuedAt + 22000);
+  assert.deepEqual(await publish(first), pair);
+  assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
+  await send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+  const intent = {
+    claimIdentity,
+    baseRev: start.committedRev,
+    attempt: 1,
+    generation: queueClaim.generation,
+    queueId: queueClaim.id,
+    completionId: binding.completionId,
+    fence,
+  };
+  assert.equal((await post(path + 'reconciliation-arm', intent)).control.state, 'armed');
+  const reopened = openDev(dir, legacyOptions);
+  try {
+    for (const legacy of [old, reopened]) {
+      await assert.rejects(
+        legacy.route(
+          'POST',
+          (path + 'reconcile-attempt-ordered').split('/'),
+          new URLSearchParams(),
+          intent,
+          controller,
+        ),
+        conflict,
+      );
+    }
+    assert.equal(calls, 0);
+  } finally {
+    reopened.close();
+  }
+  const audit = new DatabaseSync(join(dir, 'dev.db'));
+  try {
+    const ledger = openOrdinaryEvidence(audit, paired.ordinaryEvidenceKeys);
+    assert.equal(ledger.verify(binding).kind, 'accepted');
+    await post(path + 'checks', { undone: [1] }, admin);
+    await post(path + 'checks', { done: [1] }, admin);
+    assert.equal(ledger.verify(binding), null);
+  } finally {
+    audit.close();
+  }
+  await post(path + 'reconciliation-revoke', {
+    claimIdentity,
+    baseRev: start.committedRev,
+    attempt: 1,
+    generation: queueClaim.generation,
+    queueId: queueClaim.id,
+  });
+  await assert.rejects(publish(first), conflict);
+}
