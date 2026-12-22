@@ -554,17 +554,45 @@ export function openTaskStore(dataDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
       return this.idempotencyGet(key);
     },
 
+    // Открытую задачу тоже можно захватить. Снимаем допуск в той же транзакции.
+    withdraw(id, { expectedRev, expectedQueuedAt }, actor) {
+      return tx(() => {
+        const now = Date.now();
+        const result = db
+          .prepare(
+            `update ts_tasks set state='open',queued_at=null,worker_may_take=0,rev=rev+1,updated_at=?
+          where id=? and rev=? and queued_at=? and state='queued' and worker_may_take=1
+          and claim_id is null and claim_holder is null and claim_ttl is null and claim_expires_at is null`,
+          )
+          .run(now, id, expectedRev, expectedQueuedAt);
+        if (!result.changes) throw new HttpError(409, 'Задача изменилась или уже захвачена');
+        this.insertNote(
+          id,
+          {
+            kind: 'system',
+            author: actor.name,
+            text: 'Снято с очереди с запретом захвата. Администратор OCW ' + actor.id,
+          },
+          now,
+        );
+        return this.getTask(id);
+      });
+    },
+
     /**
      * Зарезервировать/обновить claim поля задачи (claimId, холдер, TTL, состояние).
      * Вызывается внутри транзакции вызывающей стороной при atomic claim.
      */
     claim(
       id,
-      { claimId, claimHolder, claimTtl, claimExpiresAt, state = 'claimed', executor, queuedAt },
+      { expectedRev, claimId, claimHolder, claimTtl, claimExpiresAt, state = 'claimed', executor, queuedAt },
       now = Date.now(),
     ) {
       const current = this.getTask(id);
       if (!current) throw new HttpError(404, 'Задача не найдена');
+      // Между проверкой допуска и входом в транзакцию задачу могли снять.
+      if (expectedRev !== undefined && current.rev !== expectedRev)
+        throw new HttpError(409, 'Задача изменилась до захвата');
       const changed = updateTaskStmt.run(
         null,
         null,

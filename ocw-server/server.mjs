@@ -58,6 +58,7 @@ import { createWsServer } from './lib/ws-server.mjs';
 import { createIntegration } from './lib/integration.mjs';
 
 const config = loadConfig();
+const withdrawKeyId = process.env.OCW_QUEUE_WITHDRAW_ADMIN_ID;
 const panelWrites = process.env.OCW_PANEL_WRITES ?? 'open';
 if (!['open', 'closed'].includes(panelWrites)) throw Error('Неизвестный OCW_PANEL_WRITES');
 function requirePanelWrite() {
@@ -244,6 +245,27 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
+    if (parts[2] === 'withdraw') {
+      if (!withdrawKeyId || !/^\/tasks\/[a-f0-9]{32}\/withdraw$/.test(req.url))
+        throw new HttpError(404, 'Снятие с очереди недоступно');
+      if (req.method !== 'POST') throw new HttpError(405, 'Нужен POST');
+      if (
+        req.headersDistinct.authorization?.length !== 1 ||
+        'x-firebase-appcheck' in req.headers ||
+        !/^Bearer ocw_[A-Za-z0-9_-]{43}$/.test(req.headers.authorization ?? '')
+      )
+        throw new HttpError(403, 'Нужен ключ администратора OCW');
+      const actor = await who(req, 'admin');
+      if (actor.id !== withdrawKeyId) throw new HttpError(403, 'Нужен назначенный администратор');
+      requirePanelWrite();
+      const body = await readJsonBody(req);
+      // Во время получения тела ключ могли отозвать.
+      const current = await who(req, 'admin');
+      if (current.id !== withdrawKeyId) throw new HttpError(403, 'Нужен назначенный администратор');
+      const result = await taskApi.withdraw(parts[1], body, current, req.headers);
+      res.setHeader('Task-Service-Version', 'v1');
+      return json(res, 200, result);
+    }
     const k = req.method === 'GET' ? { ...(await identity(req)), role: 'site' } : await who(req, 'site'); // аутентификация; роли проверяются внутри taskApi (чтение — любая, запись — admin/worker)
     const method = req.method;
     let reqBody = null;

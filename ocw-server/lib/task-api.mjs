@@ -272,6 +272,19 @@ export function createTaskApi({ taskStore, _config }) {
   }
 
   return {
+    async withdraw(id, body, actor, headers) {
+      checkTaskServiceVersion(headers);
+      if (actor?.role !== 'admin' || !actor.id) throw new HttpError(403, 'Нужен администратор');
+      if (!taskStore.withdraw) throw new HttpError(422, 'Источник задач не поддерживает снятие с очереди');
+      if (
+        !body ||
+        Object.keys(body).sort().join(',') !== 'expectedQueuedAt,expectedRev' ||
+        ![body.expectedRev, body.expectedQueuedAt].every((value) => Number.isSafeInteger(value) && value > 0)
+      )
+        throw new HttpError(400, 'Нужны только expectedRev и expectedQueuedAt');
+      return taskView(await taskStore.withdraw(id, body, actor));
+    },
+
     /**
      * Обработать запрос task API.
      * @param {string} method — HTTP метод
@@ -857,6 +870,7 @@ export function createTaskApi({ taskStore, _config }) {
             const u = await taskStore.claim(
               id,
               {
+                expectedRev: task.rev,
                 claimId: newClaimId,
                 claimHolder: w.name,
                 claimTtl: ttlMs,
