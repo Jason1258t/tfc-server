@@ -94,16 +94,16 @@ export function openCommandJournal(dataDir) {
   const updateState = db.prepare(
     `update command_journal set state = ?, operationId = coalesce(?, operationId), result = coalesce(?, result),
       stateVersion = coalesce(?, stateVersion), updatedAt = ?
-     where workerId = ? and commandId = ?`,
+     where workerId = ? and commandId = ? and state in ('accepted','running','reconciling')`,
   );
 
   const markExpired = db.prepare(
     `update command_journal set state = 'rejected', updatedAt = ?
-     where expiresAt < ? and state <> 'rejected'`,
+     where expiresAt < ? and state = 'accepted' and expectedWorkerEpoch is null`,
   );
 
   const tx = (fn) => {
-    db.exec('begin');
+    db.exec('begin immediate');
     try {
       const res = fn();
       db.exec('commit');
@@ -114,52 +114,52 @@ export function openCommandJournal(dataDir) {
     }
   };
 
+  // Только создатель записи может отправить команду. Проверка и вставка под одной блокировкой SQLite.
+  function reserveCommand({
+    workerId,
+    commandId,
+    payloadHash,
+    method,
+    target,
+    expiresAt,
+    expectedStateVersion,
+    expectedWorkerEpoch,
+  }) {
+    if (!workerId || !commandId) throw new HttpError(400, 'Нужны workerId и commandId');
+    if (!METHODS.has(method)) throw new HttpError(400, `method — одно из: ${[...METHODS].join(', ')}`);
+    if (!SHA256_RE.test(payloadHash ?? '')) throw new HttpError(400, 'payloadHash — sha256 hex (64 символа)');
+    if (!Number.isInteger(expiresAt) || expiresAt <= 0) throw new HttpError(400, 'expiresAt — unix ms > 0');
+
+    const now = Date.now();
+    return tx(() => {
+      const existing = selectRow.get(workerId, commandId);
+      if (existing) {
+        if (existing.payloadHash === payloadHash) return { created: false, row: rowToCommand(existing) };
+        throw new HttpError(409, 'тот же id с другим payload');
+      }
+      insertRow.run(
+        commandId,
+        workerId,
+        payloadHash,
+        method,
+        target ?? null,
+        'accepted',
+        null,
+        null,
+        null,
+        now,
+        expiresAt,
+        expectedStateVersion ?? null,
+        expectedWorkerEpoch ?? null,
+        now,
+        now,
+      );
+      return { created: true, row: rowToCommand(selectRow.get(workerId, commandId)) };
+    });
+  }
   return {
-    /** Создать команду. Дедупликация по workerId+commandId: тот же payloadHash → существующая запись,
-     *  другой payloadHash → 409. */
-    createCommand({
-      workerId,
-      commandId,
-      payloadHash,
-      method,
-      target,
-      expiresAt,
-      expectedStateVersion,
-      expectedWorkerEpoch,
-    }) {
-      if (!workerId || !commandId) throw new HttpError(400, 'Нужны workerId и commandId');
-      if (!METHODS.has(method)) throw new HttpError(400, `method — одно из: ${[...METHODS].join(', ')}`);
-      if (!SHA256_RE.test(payloadHash ?? '')) throw new HttpError(400, 'payloadHash — sha256 hex (64 символа)');
-      if (!Number.isInteger(expiresAt) || expiresAt <= 0) throw new HttpError(400, 'expiresAt — unix ms > 0');
-
-      const now = Date.now();
-      return tx(() => {
-        const existing = selectRow.get(workerId, commandId);
-        if (existing) {
-          if (existing.payloadHash === payloadHash) return rowToCommand(existing);
-          throw new HttpError(409, 'тот же id с другим payload');
-        }
-        insertRow.run(
-          commandId,
-          workerId,
-          payloadHash,
-          method,
-          target ?? null,
-          'accepted',
-          null,
-          null,
-          null,
-          now,
-          expiresAt,
-          expectedStateVersion ?? null,
-          expectedWorkerEpoch ?? null,
-          now,
-          now,
-        );
-        return rowToCommand(selectRow.get(workerId, commandId));
-      });
-    },
-
+    reserveCommand,
+    createCommand: (input) => reserveCommand(input).row,
     /** Получить команду по workerId+commandId или null. */
     getCommand(workerId, commandId) {
       return rowToCommand(selectRow.get(workerId, commandId));
@@ -171,21 +171,13 @@ export function openCommandJournal(dataDir) {
       const now = Date.now();
       const resultText = result === undefined ? null : JSON.stringify(result);
       return tx(() => {
-        const changed = updateState.run(
-          state,
-          operationId ?? null,
-          resultText,
-          stateVersion ?? null,
-          now,
-          workerId,
-          commandId,
-        );
-        if (changed.changes === 0) return null;
+        updateState.run(state, operationId ?? null, resultText, stateVersion ?? null, now, workerId, commandId);
+        // Поздний ответ или таймаут возвращает уже записанную финальную квитанцию.
         return rowToCommand(selectRow.get(workerId, commandId));
       });
     },
 
-    /** Пометить истёкшие записи (expiresAt < before) как rejected для истории, не удаляя. */
+    /** Старые принятые команды без эпохи. Истечение срока не доказывает отсутствие эффекта у панели. */
     expireCommands(before) {
       if (!Number.isInteger(before) || before <= 0) throw new HttpError(400, 'before — unix ms > 0');
       return tx(() => markExpired.run(Date.now(), before));

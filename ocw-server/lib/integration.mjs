@@ -70,7 +70,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
   /**
    * Единый обработчик команды из HTTP.
    * Дедуп в journal по workerId+commandId+payloadHash; повтор с тем же id и payload не
-   * создаёт новую запись и не шлёт дубль на работника, пока команда не в конечном состоянии.
+   * создаёт новую запись и не шлёт дубль на работника, при любом состоянии команды.
    * RPC timeout ≠ отмена: запись остаётся accepted/reconciling, повтор — только с тем же
    * commandId (до expiry).
    */
@@ -88,12 +88,11 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
     if (!METHODS.has(method)) throw new HttpError(400, `method — одно из: ${[...METHODS].join(', ')}`);
 
     const payloadHash = canonPayloadHash({ method, payload, expectedStateVersion, actor });
-    const previous = journal.getCommand(workerId, commandId);
     const issuedAt = Date.now();
     const expiresAtMs = Number.isInteger(expiresAt) && expiresAt > 0 ? expiresAt : issuedAt + COMMAND_TTL_MS;
 
     // 1) Journal — атомарная дедупликация.
-    const existing = journal.createCommand({
+    const { created, row: existing } = journal.reserveCommand({
       workerId,
       commandId,
       payloadHash,
@@ -104,50 +103,39 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
       expectedWorkerEpoch: payload?.expectedWorkerEpoch,
     });
 
-    // 2) Команда уже в конечном состоянии — возвращаем запись, не повторяем вызов.
-    if (previous) {
-      return existing;
-    }
-
-    // 3) expectedStateVersion проверяется перед принятием: если задано, состояние работника
-    //    должно совпадать. gRPC сам вернёт FAILED_PRECONDITION при несовпадении, но мы не
-    //    дублируем вызов для уже accepted/reconciling команды без необходимости.
-    if (existing.state === 'accepted' || existing.state === 'reconciling') {
-      if (existing.expectedWorkerEpoch != null) {
-        const reject = (error) =>
-          journal.updateCommandState(workerId, commandId, { state: 'rejected', result: { error } });
-        try {
-          const { methods } = await channels.grpc.getCapabilities();
-          if (!Array.isArray(methods) || !methods.includes('WorkerEpochV1')) return reject('unsupported_worker_epoch');
-          const live = await channels.grpc.getState();
-          if (live.workerEpoch !== existing.expectedWorkerEpoch) return reject('stale_epoch');
-          if (Date.now() >= expiresAtMs) return reject('expired');
-        } catch {
-          return reject('worker_unavailable');
-        }
-      }
+    // Дубликат вправе только прочитать квитанцию, даже если исходный запрос ещё выполняется.
+    if (!created) return reconcileCommand(workerId, commandId);
+    if (existing.expectedWorkerEpoch != null) {
+      const reject = (error) =>
+        journal.updateCommandState(workerId, commandId, { state: 'rejected', result: { error } });
       try {
-        const response = await grpcCommand(method, {
-          commandId,
-          workerId,
-          executorId: payload?.executorId ?? '',
-          expectedStateVersion: existing.expectedStateVersion ?? 0,
-          issuedAt,
-          expiresAt: expiresAtMs,
-          actor: actor ?? '',
-          correlationId: correlationId ?? '',
-          payload: JSON.stringify(payload ?? {}),
-        });
-        if (response.commandId !== commandId) throw new Error('Ответ другой команды');
-        return applyGrpcResult(workerId, commandId, response);
+        const { methods } = await channels.grpc.getCapabilities();
+        if (!Array.isArray(methods) || !methods.includes('WorkerEpochV1')) return reject('unsupported_worker_epoch');
+        const live = await channels.grpc.getState();
+        if (live.workerEpoch !== existing.expectedWorkerEpoch) return reject('stale_epoch');
+        if (Date.now() >= expiresAtMs) return reject('expired');
       } catch {
-        // При потере ответа результат сверяем через GetCommandResult, не повторяя эффект.
-        return journal.updateCommandState(workerId, commandId, { state: 'reconciling' });
+        return reject('worker_unavailable');
       }
     }
-
-    // running — уже принята работником, ждём результата (через gRPC GetCommandResult или WS).
-    return existing;
+    try {
+      const response = await grpcCommand(method, {
+        commandId,
+        workerId,
+        executorId: payload?.executorId ?? '',
+        expectedStateVersion: existing.expectedStateVersion ?? 0,
+        issuedAt,
+        expiresAt: expiresAtMs,
+        actor: actor ?? '',
+        correlationId: correlationId ?? '',
+        payload: JSON.stringify(payload ?? {}),
+      });
+      if (response.commandId !== commandId) throw new Error('Ответ другой команды');
+      return applyGrpcResult(workerId, commandId, response);
+    } catch {
+      // При потере ответа результат сверяем через GetCommandResult, не повторяя эффект.
+      return journal.updateCommandState(workerId, commandId, { state: 'reconciling' });
+    }
   }
 
   /** Вызвать метод изменения состояния работника через gRPC. */
@@ -247,7 +235,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
     try {
       response = await channels.grpc.getCommandResult({ workerId, commandId });
     } catch {
-      return row;
+      return journal.getCommand(workerId, commandId);
     }
     const latest = journal.getCommand(workerId, commandId);
     if (!response.found || !EFFECT_WITHOUT_RESULT.has(latest.state)) return latest;
