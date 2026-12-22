@@ -210,7 +210,7 @@ for (const mode of ['unused', 'early', 'current', 'unknown'])
     const body = { takeover: true, branch: 'feat/other' };
     if (consumed) {
       await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
-      await post(endpoint + 'requeue', {}, admin);
+      await assert.rejects(post(endpoint + 'requeue', {}, admin), conflict);
       await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
       if (mode === 'early') {
         assert.throws(() => ledger.confirmStopped(binding));
@@ -221,7 +221,10 @@ for (const mode of ['unused', 'early', 'current', 'unknown'])
         const stopped = outcome('stopped', 'stopped');
         assert.deepEqual(await read(), stopped);
         assert.deepEqual(await revoke(), stopped);
-        assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
+        // Старый Pack может сменить владельца только после подтверждения остановки.
+        const writer = process.env.OCW_LEGACY_PACK ? (await import(process.env.OCW_LEGACY_PACK)).openDev(dir) : old;
+        if (writer !== old) t.after(() => writer.close());
+        assert.equal((await post(endpoint + 'start', body, admin, writer)).task.branch, body.branch);
         assert.deepEqual(await read(), stopped);
       }
     } else assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
@@ -902,6 +905,18 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
     await assert.rejects(finish(), conflict);
     assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'doing');
     excluded = true;
+    // Ошибка после закрытия резерва откатывает и карточку, и право запуска.
+    const auditDb = new DatabaseSync(join(dir, 'dev.db'));
+    try {
+      auditDb.exec(`create trigger fail_terminal before update of status on tasks when new.status='review'
+        begin select raise(abort,'Сбой фиксации результата'); end`);
+      await assert.rejects(finish(), /Сбой фиксации результата/);
+      assert.equal(auditDb.prepare('select closed from ordinary_launch where claim=?').get(claimIdentity).closed, null);
+      assert.equal(pack.getTask(task.id).status, 'doing');
+      auditDb.exec('drop trigger fail_terminal');
+    } finally {
+      auditDb.close();
+    }
     const receipt = await finish();
     assert.deepEqual(await finish(), receipt);
     const { completionId, fence, ...stop } = intent;

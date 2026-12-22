@@ -1912,7 +1912,15 @@ export function openDev(
   }
 
   return {
-    route,
+    async route(...args) {
+      try {
+        return await route(...args);
+      } catch (error) {
+        if (error.code === 'ERR_SQLITE_ERROR' && error.message === 'OCW_ACTIVE_LAUNCH')
+          throw new HttpError(409, 'Запуск уже зарезервирован или не подтверждён');
+        throw error;
+      }
+    },
     attemptReconciliation,
     files,
     sessions,
