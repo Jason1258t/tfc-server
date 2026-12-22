@@ -10,8 +10,9 @@ export async function panelIdentity(req, config, auth, verify = { verifyAppCheck
     throw new HttpError(401, 'Требуются Firebase и App Check');
   let claims;
   try {
-    await verify.verifyAppCheck(appCheck, config.appCheckProject);
+    const app = await verify.verifyAppCheck(appCheck, config.appCheckProject);
     claims = await verify.verifyIdTokenClaims(token, config.firebaseProject);
+    if (app?.exp) claims = { ...claims, exp: Math.min(app.exp, claims.exp) };
   } catch {
     throw new HttpError(401, 'Недействительный токен Firebase или App Check');
   }
@@ -21,6 +22,9 @@ export async function panelIdentity(req, config, auth, verify = { verifyAppCheck
 
 export function materialize(env, store, streams, workerId) {
   if (env.workerId !== workerId) throw new Error('Другой воркер');
+  return store.events.apply(env, () => writeEvent(env, store, streams, workerId));
+}
+function writeEvent(env, store, streams, workerId) {
   const who = { name: workerId };
   if (env.type === 'snapshot') {
     const prev = store.snapshot.get();
@@ -50,11 +54,12 @@ export function materialize(env, store, streams, workerId) {
       Math.min(env.occurredAt, Date.now()),
       8 * 1024 * 1024,
     );
-    streams.publish(worker);
-  } else if (env.type === 'event') streams.workerPost(env.payload, who);
+    return () => streams.publish(worker);
+  } else if (env.type === 'event') return streams.workerPost(env.payload, who);
+  throw new Error('Неизвестный вид события');
 }
 
-export async function panelCommand(integration, workerId, body, actor, executorId, action) {
+export async function panelCommand(integration, workerId, body, actor, executorId, action, expiry) {
   const { commandId, expectedStateVersion } = body ?? {};
   if (
     typeof commandId !== 'string' ||
@@ -70,7 +75,7 @@ export async function panelCommand(integration, workerId, body, actor, executorI
     actor,
     method: action === 'pause' ? 'PauseExecutor' : 'ResumeExecutor',
     payload: { executorId },
-    expiresAt: Date.now() + 30000,
+    expiresAt: Math.min(expiry ?? Infinity, Date.now() + 30000),
   });
 }
 

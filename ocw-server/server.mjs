@@ -16,12 +16,12 @@
  *   GET    /dev/sessions/:task       — итоги попыток сессий задачи                        ключ любой роли
  *   GET    /dev/sessions/:task/:attempt — одна сессия с событиями                        ключ любой роли
  *
- *   POST   /dev/command              — команда через gRPC + journal                      admin/worker
- *   GET    /dev/command/:w/:c        — результат из journal (без WS уведомления)          ключ любой роли
+ *   POST   /dev/command              — команда через gRPC + journal                      admin
+ *   GET    /dev/command/:w/:c        — результат из journal (без WS уведомления)          admin
  *   GET    /dev/state/:w             — состояние работника через gRPC GetState            ключ любой роли
  *
- *   POST   /dev/sse/command          — старый HTTP/SSE wrapper → тот же handler/journal   admin/worker
- *   GET    /dev/sse/command/:w/:c    — старый wrapper → тот же journal                    ключ любой роли
+ *   POST   /dev/sse/command          — старый HTTP/SSE wrapper → тот же handler/journal   admin
+ *   GET    /dev/sse/command/:w/:c    — старый wrapper → тот же journal                    admin
  *   GET    /dev/sse/state/:w         — старый wrapper → gRPC GetState                    ключ любой роли
  *
  * Настройки — переменные окружения (см. .env.example). Запуск: node server.mjs.
@@ -342,81 +342,49 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- команды (gRPC + journal)
 
-  if (parts[0] === 'dev' && parts[1] === 'command' && parts.length === 2 && req.method === 'POST') {
-    const k = await who(req, 'worker');
+  // Старые адреса принимают один и тот же контракт с теми же правами и журналом.
+  if (req.method === 'POST' && ['/dev/command', '/dev/sse/command'].includes(route)) {
+    const actor = await who(req, 'admin');
     const body = await readJsonBody(req);
-    const row = await integration.handleCommand({
-      workerId: body.workerId,
-      commandId: body.commandId,
-      method: body.method,
-      payload: body.payload,
-      actor: k.id,
-      correlationId: body.correlationId,
-      expiresAt: body.expiresAt,
-      expectedStateVersion: body.expectedStateVersion,
-    });
+    if (body?.workerId !== config.workerId) throw new HttpError(403, 'Чужой воркер');
+    if (!['PauseExecutor', 'ResumeExecutor'].includes(body.method))
+      throw new HttpError(400, 'Команда не поддерживается');
+    if (
+      body.executorId !== undefined ||
+      (body.payload !== undefined &&
+        (!body.payload ||
+          typeof body.payload !== 'object' ||
+          Array.isArray(body.payload) ||
+          Object.keys(body.payload).some((k) => k !== 'executorId')))
+    )
+      throw new HttpError(400, 'Исполнитель указывается в payload.executorId');
+    const executor = body.payload?.executorId ?? '';
+    if (typeof executor !== 'string' || !/^[\w-]{0,100}$/.test(executor))
+      throw new HttpError(400, 'Некорректный исполнитель');
+    if (body.expiresAt !== undefined && (!Number.isSafeInteger(body.expiresAt) || body.expiresAt <= Date.now()))
+      throw new HttpError(400, 'Команда истекла');
+    const row = await panelCommand(
+      integration,
+      config.workerId,
+      body,
+      actor.id,
+      executor,
+      body.method === 'PauseExecutor' ? 'pause' : 'resume',
+      body.expiresAt,
+    );
     return json(res, 200, row);
   }
-
-  if (parts[0] === 'dev' && parts[1] === 'command' && parts.length === 4 && req.method === 'GET') {
-    await anyKey(req);
-    const workerId = parts[2];
-    const commandId = parts[3];
-    const result = await integration.getCommandResult(workerId, commandId);
-    return json(res, 200, result);
+  const receipt = /^\/dev\/(?:sse\/)?command\/([^/]+)\/([\w-]{1,128})$/.exec(route);
+  if (req.method === 'GET' && receipt) {
+    await who(req, 'admin');
+    if (receipt[1] !== config.workerId) throw new HttpError(403, 'Чужой воркер');
+    return json(res, 200, await integration.getCommandResult(config.workerId, receipt[2]));
   }
-
-  if (parts[0] === 'dev' && parts[1] === 'state' && parts.length === 3 && req.method === 'GET') {
+  const state = /^\/dev\/(?:sse\/)?state\/([^/]+)$/.exec(route);
+  if (req.method === 'GET' && state) {
     await anyKey(req);
-    const workerId = parts[2];
-    const state = await integration.getWorkerState(workerId);
-    return json(res, 200, state);
-  }
-
-  // ---------------------------------------------------------------- старые HTTP/SSE обёртки (миграция)
-  // Тот же handler и journal, один writer. Без скрытого fallback на WS.
-
-  if (
-    parts[0] === 'dev' &&
-    parts[1] === 'sse' &&
-    parts[2] === 'command' &&
-    parts.length === 3 &&
-    req.method === 'POST'
-  ) {
-    const k = await who(req, 'worker');
-    const body = await readJsonBody(req);
-    const row = await integration.handleCommand({
-      workerId: body.workerId,
-      commandId: body.commandId,
-      method: body.method,
-      payload: body.payload,
-      actor: k.id,
-      correlationId: body.correlationId,
-      expiresAt: body.expiresAt,
-      expectedStateVersion: body.expectedStateVersion,
-    });
-    return json(res, 200, row);
-  }
-
-  if (
-    parts[0] === 'dev' &&
-    parts[1] === 'sse' &&
-    parts[2] === 'command' &&
-    parts.length === 5 &&
-    req.method === 'GET'
-  ) {
-    await anyKey(req);
-    const workerId = parts[3];
-    const commandId = parts[4];
-    const result = await integration.getCommandResult(workerId, commandId);
-    return json(res, 200, result);
-  }
-
-  if (parts[0] === 'dev' && parts[1] === 'sse' && parts[2] === 'state' && parts.length === 4 && req.method === 'GET') {
-    await anyKey(req);
-    const workerId = parts[3];
-    const state = await integration.getWorkerState(workerId);
-    return json(res, 200, state);
+    if (state[1] !== config.workerId) throw new HttpError(403, 'Чужой воркер');
+    return json(res, 200, await integration.getWorkerState(config.workerId));
   }
 
   // ---------------------------------------------------------------- аналитика: приём batch событий
@@ -1058,7 +1026,7 @@ server.listen(config.port, config.host, async () => {
   const s = store.stats();
   const r = await readiness();
   console.log(
-    `OCW сервер: http://${config.host}:${config.port}, данные — ${config.dataDir}, ` +
+    `OCW сервер: http://${config.host}:${server.address().port}, данные — ${config.dataDir}, ` +
       `снимков ${s.snapshots}, сессий ${s.sessions}, задач ${r.taskStore?.tasks ?? 'недоступно'}`,
   );
   if (!r.ok) console.warn(`OCW сервер не готов к приёму запросов: ${r.error}`);
@@ -1087,7 +1055,7 @@ if (config.ws.cert && config.ws.key) {
       config: {
         wsHost: config.ws.host,
         workerKey: config.ws.workerKey,
-        maxEventsPerConnection: config.ws.maxEventsPerConnection,
+
         heartbeatMs: config.ws.heartbeatMs,
         heartbeatTimeoutMs: config.ws.heartbeatTimeoutMs,
         maxMessageSize: config.ws.maxMessageSize,

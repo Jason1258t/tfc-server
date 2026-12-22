@@ -1,9 +1,9 @@
+import { openEvents } from './event-store.mjs';
 import { cleanEvent, compact } from './streams.mjs';
 /**
  * Хранилище состояния OCW сервера: <DATA_DIR>/dev.db (node:sqlite, без отдельной службы).
  * Таблицы: worker_snapshot (живой снимок воркера), worker_sessions (итоги попыток сессий).
- * OCW сервер — единственный writer этих объектов; pack server больше не пишет в них
- * (его /dev/* маршруты временно проксируются сюда через compatibility proxy).
+ * OCW сохраняет в этой же базе курсор, квитанции и ограниченные хвосты активных сессий.
  *
  * Перенос из pack-server dev.db: идемпотентный (повтор не дублирует записи),
  * с резервной копией pack-базы перед копированием.
@@ -288,6 +288,7 @@ export function openStore(dataDir, { packDataDir } = {}) {
   return {
     snapshot,
     sessions,
+    events: openEvents(db),
     /** Статистика для /ready и логов */
     stats() {
       const snap = db.prepare('select count(*) c from worker_snapshot').get().c;
