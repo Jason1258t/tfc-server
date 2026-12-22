@@ -50,12 +50,23 @@ const ID_ABC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 /** id документа как у Firestore: 20 знаков */
 const randomId = () => [...randomBytes(20)].map((b) => ID_ABC[b % ID_ABC.length]).join('');
 
-export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl }) {
+export function openSite(
+  dataDir,
+  {
+    repoDir,
+    scripts,
+    addonCatalogFile = path.join(repoDir, 'src', 'data', 'addonsCatalog.json'),
+    media,
+    ttlMs = 5 * 60_000,
+    docsUrl,
+  },
+) {
   const filesDir = path.join(dataDir, 'site-files');
   let rest = null;
 
   /** Модуль ядра — установленный выпуск @tfc/core из копии репозитория (архив релиза tfc-core, dev #895) */
   function coreModule(name) {
+    if (scripts) return import(scripts().core(name));
     const file = path.join(repoDir, 'node_modules', '@tfc', 'core', 'dist', `${name}.js`);
     if (!fs.existsSync(file)) throw new Error(`нет ${file} — запустите сборку копии репозитория (npm ci)`);
     return import(pathToFileURL(file).href);
@@ -64,12 +75,18 @@ export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl 
   async function firestore() {
     if (rest) return rest;
     const file = path.join(repoDir, 'scripts', 'firestore-rest.mjs');
-    if (!fs.existsSync(file))
+    if (!scripts && !fs.existsSync(file))
       throw new HttpError(
         503,
         'Нет копии репозитория сайта — она появляется после первой сборки (POST /admin/rebuild)',
       );
-    const m = await import(pathToFileURL(file).href);
+    let target;
+    try {
+      target = scripts ? scripts().module('firestore-rest.mjs') : pathToFileURL(file).href;
+    } catch (e) {
+      throw new HttpError(503, `Scripts: ${e.message}`);
+    }
+    const m = await import(target);
     let tok = null;
     let refreshing = null;
     rest = {
@@ -423,7 +440,7 @@ export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl 
 
   /** Карточки аддонов из снимка закреплённого каталога (src/data/addonsCatalog.json) */
   function addonCards() {
-    const file = path.join(repoDir, 'src', 'data', 'addonsCatalog.json');
+    const file = addonCatalogFile;
     if (!fs.existsSync(file)) return [];
     try {
       const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -446,10 +463,7 @@ export function openSite(dataDir, { repoDir, media, ttlMs = 5 * 60_000, docsUrl 
     const cards = addonCards();
     // Пустой список программа поняла бы как «все аддоны убраны с сайта» и предложила бы их удалить
     if (!cards.length)
-      throw new HttpError(
-        503,
-        `На сервере сборки нет снимка карточек аддонов (${path.join(repoDir, 'src', 'data', 'addonsCatalog.json')}) — сообщите хосту`,
-      );
+      throw new HttpError(503, `На сервере сборки нет снимка карточек аддонов (${addonCatalogFile}) — сообщите хосту`);
     const versions = await cached('addonVersions');
     const out = [];
     for (const c of cards) {

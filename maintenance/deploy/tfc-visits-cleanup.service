@@ -7,9 +7,10 @@ After=network-online.target
 Type=oneshot
 User=tfcpack
 Group=tfcpack
-WorkingDirectory=/opt/tfc-plans
+WorkingDirectory=/opt/tfc-pack-maintenance
+EnvironmentFile=/etc/tfc-visits-cleanup.env
 Environment=GOOGLE_APPLICATION_CREDENTIALS=/etc/tfc-pack/firebase-sa.json
-ExecStart=/usr/bin/node /opt/tfc-plans/scripts/visits-cleanup.mjs --apply
+ExecStart=/usr/bin/node /opt/tfc-pack-maintenance/visits-cleanup.mjs --apply
 TimeoutStartSec=15min
 NoNewPrivileges=true
 ProtectSystem=strict

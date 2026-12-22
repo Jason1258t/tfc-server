@@ -214,7 +214,7 @@ npm run key -- add host --role admin   # ключ в ./data/keys.json
 npm run dev                            # http://127.0.0.1:8788, данные — ./data
 ```
 
-В составе tfc-plans локальный сервер использует его сборщики; при отдельном запуске держит копию композиции в `DATA_DIR/repo`. `REPO_DIR` позволяет выбрать готовую композицию. Пробная публикация читает Firebase от имени
+Автономный сервер использует проверенный установленный `@tfc/scripts` (`TFC_SCRIPTS_DIR` и точный `TFC_SCRIPTS_VERSION`). Сборка не читает checkout сайта; `TFC_PACK_ROOT` и `TFC_ADDON_CATALOG_FILE` задают данные отдельно. `REPO_DIR` / `PACK_LEGACY_SITE_CHECKOUT=1` — явная временная совместимость только до миграции. Пробная публикация читает Firebase от имени
 `firebase login`.
 
 ## Публикация схем из CLI

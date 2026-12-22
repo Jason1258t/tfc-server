@@ -87,6 +87,7 @@ import {
   parseQueueExecutorBody,
   relayQueueExecutor,
 } from './lib/queue-executor.mjs';
+import { scriptsRuntime } from './lib/scripts-runtime.mjs';
 import { openJobs, PUBLISH } from './lib/jobs.mjs';
 import { deploymentsOf } from './lib/datapacks.mjs';
 import { changeDatapacks, snapshotDatapacks } from './lib/datapack-deployment.mjs';
@@ -174,18 +175,28 @@ const devSite = {
   appCheckProject: env.APP_CHECK_PROJECT_NUMBER ?? '',
 };
 
-/**
- * Код разборщиков. Сервер запущен из репозитория (npm run dev) — берём его же, git pull не делаем (это рабочая
- * копия разработчика). Установлен в /opt/tfc-pack — своя копия в <DATA_DIR>/repo, её обновляет git pull.
- */
+/** Standalone runtime: installed tools and explicit root/catalog; legacy site checkout only by opt-in. */
 const here = path.dirname(fileURLToPath(import.meta.url));
-const inRepo = fs.existsSync(path.join(here, '..', '..', 'scripts', 'pack.mjs'));
+const legacyBuild = !env.TFC_SCRIPTS_DIR && (env.PACK_LEGACY_SITE_CHECKOUT === '1' || !!env.REPO_DIR);
+const inRepo = legacyBuild && fs.existsSync(path.join(here, '..', '..', 'scripts', 'pack.mjs'));
 const repoDir = path.resolve(
   env.REPO_DIR ?? (inRepo ? path.join(here, '..', '..') : path.join(config.dataDir, 'repo')),
 );
+const packRoot = path.resolve(env.TFC_PACK_ROOT ?? config.dataDir);
+const scripts = legacyBuild
+  ? null
+  : () => scriptsRuntime({ dir: env.TFC_SCRIPTS_DIR, version: env.TFC_SCRIPTS_VERSION });
+if (!legacyBuild) {
+  // Scripts auth and paths are captured lazily on module import, not from a site checkout.
+  process.env.TFC_PACK_ROOT = packRoot;
+  process.env.TFC_FIREBASE_PROJECT ??= devSite.projectId;
+}
 const jobs = openJobs(config.dataDir, {
   repoDir,
-  managedRepo: env.REPO_MANAGED ? env.REPO_MANAGED === '1' : !inRepo && !env.REPO_DIR,
+  scripts,
+  workerFile: path.join(here, 'worker.mjs'),
+  packRoot,
+  managedRepo: legacyBuild && (env.REPO_MANAGED ? env.REPO_MANAGED === '1' : !inRepo && !env.REPO_DIR),
   repoUrl: env.REPO_URL ?? 'https://github.com/Jason1258t/tfc-plans.git',
   repoBranch: env.REPO_BRANCH ?? 'main',
   heapMb: Number(env.BUILD_HEAP_MB) || 0,
@@ -193,6 +204,9 @@ const jobs = openJobs(config.dataDir, {
 });
 const site = openSite(config.dataDir, {
   repoDir,
+  scripts,
+  addonCatalogFile:
+    env.TFC_ADDON_CATALOG_FILE ?? (legacyBuild ? undefined : path.join(config.dataDir, 'addonsCatalog.json')),
   media,
   ttlMs: Number(env.SITE_CACHE_SEC ?? 300) * 1000,
   docsUrl: env.SITE_DOCS_URL, // для проверки на заглушке Firestore
@@ -1077,7 +1091,7 @@ server.listen(config.port, config.host, async () => {
       `снимков ${s.snapshots}, файлов ${s.blobs}, текущий — ${s.current ?? 'нет'}`,
   );
   console.log(
-    `Сборка данных: код — ${repoDir}${inRepo ? ' (репозиторий, без git pull)' : ''}; после смены текущего — ` +
+    `Сборка данных: код — ${legacyBuild ? repoDir : (env.TFC_SCRIPTS_DIR ?? 'не настроен')}; после смены текущего — ` +
       `${autoBuild ? `сборка, публикация ${autoPublish}` : 'ничего (AUTO_BUILD=off)'}`,
   );
   if (!(await keys.list()).some((k) => k.role === 'admin'))

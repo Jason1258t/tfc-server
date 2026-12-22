@@ -19,6 +19,7 @@ import { deploymentsOf } from './lib/datapacks.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { scriptsRuntime } from './lib/scripts-runtime.mjs';
 
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const DATA = path.resolve(spec.dataDir);
@@ -29,9 +30,16 @@ const snapDir = (id) => path.join(DATA, 'data', id);
 // разборщиков; без него он искал бы jar в mods/ копии репозитория, где их нет
 process.env.TFC_MODS_DIR = path.join(DATA, 'work', spec.snapshot, 'mods');
 // граница-ок: worker запускается только в полной копии репозитория (код разборщиков), не в /opt/tfc-pack, где нет npm
-const { runPack } = await import('../../scripts/pack.mjs');
+const runtime = process.env.TFC_SCRIPTS_DIR
+  ? scriptsRuntime({ dir: process.env.TFC_SCRIPTS_DIR, version: process.env.TFC_SCRIPTS_VERSION })
+  : null;
+if (!runtime && process.env.PACK_LEGACY_SITE_CHECKOUT !== '1')
+  throw new Error('Для сборщика нужен закреплённый Scripts или явно разрешённая старая композиция');
+const { runPack } = await import(runtime ? runtime.module('pack.mjs') : '../../scripts/pack.mjs');
 // граница-ок: то же
-const { dataFiles, publishData } = await import('../../scripts/publish-data.mjs');
+const { dataFiles, publishData } = await import(
+  runtime ? runtime.module('publish-data.mjs') : '../../scripts/publish-data.mjs'
+);
 
 /** Снимок → папка версии из жёстких ссылок на blobs. Блоб — только чтение: разборщик его не испортит */
 function materialize(snap, dir) {

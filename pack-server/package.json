@@ -1,7 +1,7 @@
 {
   "name": "@tfc/pack-server",
   "private": true,
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Сервер сборки «TFC Studio»: снимки сборки (моды, конфиги, KubeJS, ресурспаки) и раздача программе tfc",
   "type": "module",
   "exports": {
@@ -14,5 +14,14 @@
     "start": "node server.mjs",
     "dev": "DATA_DIR=./data node --watch server.mjs",
     "key": "DATA_DIR=./data node cli.mjs key"
-  }
+  },
+  "files": [
+    "lib/",
+    "server.mjs",
+    "cli.mjs",
+    "worker.mjs",
+    "deploy/",
+    "README.md",
+    ".env.example"
+  ]
 }

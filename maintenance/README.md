@@ -2,7 +2,7 @@
 
 Для коротких периодических задач проекта используем **systemd timer + oneshot service** на VPS `ssh tfc`.
 Процесс запускается по расписанию и завершается; отдельный демон, порт, Firebase Blaze и npm-пакеты не нужны.
-Код находится в этом репозитории, расписание и ограничения ресурсов — в `deploy/`.
+Точка запуска, расписание и ограничения ресурсов — в `deploy/`, реализация очистки — закреплённый `@tfc/scripts`.
 
 ## Очистка visits — dev #436
 
@@ -16,16 +16,19 @@
 Запросы расходуют обычную квоту чтений и удалений Firestore; предел ограничивает расход за один запуск,
 но ручные повторные запуски тоже расходуют квоту. Просмотр показывает максимум 200, а не общее число.
 
-Установка после merge/push из чистого `main`:
+Установка из проверенного автономного архива tfc-server при уже настроенном закреплённом Scripts:
 
 ```bash
-ssh tfc 'cd /opt/tfc-plans && git pull --ff-only && bash server/maintenance/deploy/install.sh'
-# Просмотр от того же пользователя и с тем же ключом, что у службы:
-ssh tfc 'cd /opt/tfc-plans && sudo -u tfcpack env GOOGLE_APPLICATION_CREDENTIALS=/etc/tfc-pack/firebase-sa.json node scripts/visits-cleanup.mjs --dry-run'
-ssh tfc 'systemctl start tfc-visits-cleanup.service'
-ssh tfc 'systemctl list-timers tfc-visits-cleanup.timer --no-pager'
-ssh tfc 'journalctl -u tfc-visits-cleanup.service -n 30 --no-pager'
+# На VPS, в каталоге распакованного архива релиза (не checkout сайта).
+sudo bash maintenance/deploy/install.sh
+# Unit получает только pin Scripts и Firebase project из /etc/tfc-visits-cleanup.env,
+# существующий ключ Firebase остаётся /etc/tfc-pack/firebase-sa.json.
+systemctl list-timers tfc-visits-cleanup.timer --no-pager
+journalctl -u tfc-visits-cleanup.service -n 30 --no-pager
 ```
+
+Допуск на реальный `--apply` отдельно; при проверке используйте только `--dry-run` с тем же непривилегированным
+пользователем и указанными ограниченными настройками. Не передавайте содержимое env/ключа в чат, лог или argv.
 
 Запуск ежедневно в 02:00 UTC (05:00 МСК), со случайной задержкой до 15 минут.
 `Persistent=true` догоняет пропущенный запуск после выключения VPS. systemd не запускает вторую копию
