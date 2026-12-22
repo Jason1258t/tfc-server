@@ -32,7 +32,7 @@ node --watch server.mjs                  # http://127.0.0.1:8791, данные �
 Роли:
 
 - `admin` — полный доступ (ключи, снимок, сессии).
-- `worker` — снимок воркера (`PUT /dev/worker`) и канал сессий (`/dev/worker/session`).
+- `worker` — публикация через `PUT /dev/worker` только при отключённом WSS.
 - `site` — чтение (`GET /dev/worker`, `GET /dev/sessions/:task`).
 
 ## TaskService CLI (builtin/sqlite)
@@ -135,14 +135,33 @@ multiwriter (одновременную запись нескольких про
 `GET /dev/worker` возвращает снимок целиком, включая поле `ratings`, если оно было сохранено.
 Старые клиенты, не знающие о поле `ratings`, читают снимок как есть — обратная совместимость не ломается.
 
-### Сетевой мост (задача #764)
+### Прямая панель воркера
 
-OCW сервер общается с независимым воркником через два разделённых канала:
+Укажите `OCW_ORIGINS`, `OCW_FIREBASE_PROJECT_ID` и `OCW_APP_CHECK_PROJECT_NUMBER`.
+На маршрутах панели сервер проверяет Firebase ID (Bearer) и `X-Firebase-AppCheck` независимо от Pack.
+Нужен `player: true`, для команд и техработ дополнительно `role: admin`. Ключи OCW для машинных
+клиентов работают отдельно. Firebase даёт только чтение TaskService через `GET /tasks` и
+`GET /tasks/:id`, включая очередь `?state=queued&sort=queued_at`. Кодируйте TaskRef целиком.
 
-- **gRPC WorkerControl** (управление) — приватный HTTP/2 + mTLS маршрут server→worker. Методы: GetCapabilities, GetState, PauseExecutor, ResumeExecutor, CancelAttempt, RetryTask, UpdateConfig, GetCommandResult. Публичного listener нет; endpoint слушает только приватный интерфейс. mTLS + peer identity + per-method auth. RPC deadline; повтор только с исходным commandId.
-- **WebSocket события** (источник — воркер) — исходящее WSS соединение воркера → OCW сервер. Только event/status/log/snapshot + heartbeat/ack/resume/auth; бизнес-команды отклоняются. Envelope: workerEpoch, streamId, seq, eventId, stateVersion, commandId/operationId. Durable replay, cursor, gap → snapshot+watermark, bounded buffers, раздельное здоровье каналов.
+- `GET /dev/worker/events` отдаёт SSE `snapshot` с полем `worker` при подключении и после обновлений.
+  `GET /dev/worker` и `GET /dev/stats` читают последнее сохранённое состояние.
+  `PUT /dev/worker/maintenance` меняет только отметку техработ, сохраняя возраст снимка.
+- `GET /dev/session?task=N&v=2` открывает отдельный SSE сессии. `POST /dev/session/log` с
+  `{task: N}` запрашивает журнал через этот канал. Для истории используйте
+  `GET /dev/sessions/:task/:attempt?v=2`, кодируя символ `#` как `%23`.
+- `POST /dev/worker/pause`, `POST /dev/worker/resume` и варианты `/dev/worker/executors/:id/{pause,resume}`
+  принимают `commandId` и `expectedStateVersion` из снимка. OCW вызывает WorkerControl через mTLS
+  (`WORKER_GRPC_HOST/PORT/CA/KEY/CERT`). Только `applied` подтверждает применение. При потере ответа
+  `GET /dev/worker/commands/:commandId` сверяет журнал с GetCommandResult. Повтор того же запроса
+  возвращает квитанцию без повторного вызова. Изменение тела при том же идентификаторе даёт 409.
 
-Command-journal (`workerId`+`commandId` + payload hash) обеспечивает атомарную дедупликацию; состояния accepted/running/applied/failed/reconciling переживают рестарт. GetCommandResult/GetState восстанавливают результат без потерянного WS-события.
+Воркер подключается к `wss://<host>:8794/ocw/events` с подпротоколами `ocw` и значением
+`OCW_WS_WORKER_KEY`. Укажите `OCW_WS_CERT`, `OCW_WS_KEY` и одинаковый `OCW_WORKER_ID` на обеих сторонах.
+Сервер принимает одно соединение и отключает HTTP-публикацию при настройке WSS. `snapshot` содержит
+состояние в payload, `event` передаёт пачку сессии, итог или ответ журнала. После обработки приходит
+`ack` с seq. При переподключении сервер возвращает подписки и запросы через `hello`, воркер
+передаёт свежий снимок. Живой хвост хранится в памяти, завершённые попытки и снимок в SQLite OCW.
+При запуске сервер не открывает базу Pack.
 
 ## Переменные окружения
 

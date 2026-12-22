@@ -89,8 +89,10 @@ function taskFromTfcRow(r, workspace, project) {
     _externalId: externalId,
     _externalDevId: extNum,
     _externalUrl: r.url ?? null,
-    _workerMayTake: r.worker_may_take !== undefined ? r.worker_may_take === 1 : true,
-    _queueGeneration: r.queue_generation ?? null,
+    workerMayTake: r.workerMayTake ?? true,
+    _workerMayTake: r.workerMayTake ?? true,
+    queueGeneration: r.queueGeneration ?? null,
+    _queueGeneration: r.queueGeneration ?? null,
   };
 }
 
@@ -137,18 +139,6 @@ export function openTaskStoreTfc(config = {}) {
     }
   }
 
-  /** Задача pack-server по внешнему id. */
-  async function getTfcTaskByExternal(externalId) {
-    const data = await tfcRequest(`/dev/tasks/${encodeURIComponent(String(externalId))}`);
-    return data && data.task ? data.task : null;
-  }
-
-  /** Полная задача pack-server (с notes, docs, files, links). */
-  async function getTfcTaskFull(externalId) {
-    const data = await tfcRequest(`/dev/tasks/${encodeURIComponent(String(externalId))}`);
-    return data && data.task ? data.task : null;
-  }
-
   /** Map packing-checklist в TaskService checklist. */
   function tfcChecksToChecklist(checks) {
     if (!checks || !Array.isArray(checks)) return [];
@@ -166,20 +156,22 @@ export function openTaskStoreTfc(config = {}) {
     // id — TaskRef tfc:workspace/project:externalId
     const ref = parseTaskRef(id);
     if (!ref) return null;
-    const row = await getTfcTaskByExternal(ref.externalId);
+    if (!parseExternalId(ref.externalId)) return null;
+    const full = await tfcRequest('/dev/tasks/' + encodeURIComponent(ref.externalId));
+    const row = full?.task;
     if (!row) return null;
     const task = taskFromTfcRow(row, ref.workspace ?? workspace, ref.project ?? project);
     // подтягиваем чек-лист/документы/артефакты из полного ответа, если pack-server отдаёт
-    const full = await getTfcTaskFull(ref.externalId).catch(() => null);
+
     if (full) {
-      if (full.checklist !== undefined) task.checklist = tfcChecksToChecklist(full.checklist);
+      task.checklist = tfcChecksToChecklist(row.checklist);
       if (full.docs !== undefined)
         task.docs = full.docs.map((d) => ({
           title: d.title,
           type: d.type ?? 'plan',
           url: d.url ?? d.id,
           author: d.author ?? null,
-          createdAt: d.created_at ?? null,
+          createdAt: d.createdAt ?? null,
         }));
       if (full.files !== undefined)
         task.artifacts = full.files.map((f) => ({
@@ -188,7 +180,7 @@ export function openTaskStoreTfc(config = {}) {
           mime: f.mime ?? null,
           sha256: f.sha256 ?? null,
           size: f.size ?? null,
-          uploadedAt: f.created_at ?? null,
+          uploadedAt: f.createdAt ?? null,
           author: f.author ?? null,
         }));
     }
@@ -196,7 +188,12 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   async function listTasks({ state, project: prj, executor, sort = 'updated_at', limit, offset } = {}) {
-    const data = await tfcRequest('/dev/tasks?' + new URLSearchParams({ order: 'id' }).toString());
+    const data = await tfcRequest(
+      '/dev/tasks?' +
+        new URLSearchParams(
+          sort === 'queued_at' && state === 'queued' ? { status: 'queued', order: 'queue' } : { order: 'id' },
+        ).toString(),
+    );
     const rows = Array.isArray(data && data.tasks) ? data.tasks : [];
     let list = rows.map((r) => taskFromTfcRow(r, workspace, project));
     if (state !== undefined) list = list.filter((t) => t.state === state);
@@ -205,7 +202,9 @@ export function openTaskStoreTfc(config = {}) {
     const orderMap = {
       updated_at: (a, b) => b.updatedAt - a.updatedAt,
       created_at: (a, b) => b.createdAt - a.createdAt,
-      queued_at: (a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0),
+      queued_at: (a, b) =>
+        (a.queuedAt ?? Number.MAX_SAFE_INTEGER) - (b.queuedAt ?? Number.MAX_SAFE_INTEGER) ||
+        a._externalDevId - b._externalDevId,
       priority: (a, b) => b.priority - a.priority || b.updatedAt - a.updatedAt,
     };
     const cmp = orderMap[sort] ?? orderMap.updated_at;
@@ -324,14 +323,14 @@ export function openTaskStoreTfc(config = {}) {
     const parts = String(task_id).split(':');
     const externalId = parts.slice(2).join(':');
     const data = await tfcRequest(`/dev/tasks/${encodeURIComponent(externalId)}`);
-    const notes = (data && data.task && data.task.notes) || [];
+    const notes = data?.notes ?? [];
     return notes.map((n) => ({
       id: n.id,
       task_id,
       kind: n.kind,
       author: n.author,
       text: n.text,
-      createdAt: n.created_at,
+      createdAt: n.createdAt,
     }));
   }
 

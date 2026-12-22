@@ -30,6 +30,7 @@ import { createHash } from 'node:crypto';
 
 /** Кодирует неотрицательное целое в protobuf varint. */
 export function encodeVarint(value) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error('Некорректный varint');
   const bytes = [];
   let v = value;
   // eslint-disable-next-line no-constant-condition
@@ -52,7 +53,9 @@ export function decodeVarint(buffer, offset) {
   while (true) {
     byte = buffer[offset];
     offset += 1;
-    result |= (byte & 0x7f) << shift;
+    if (byte === undefined || shift > 49) throw new Error('Некорректный varint');
+    result += (byte & 0x7f) * 2 ** shift;
+    if (!Number.isSafeInteger(result)) throw new Error('Слишком большой varint');
     if (!(byte & 0x80)) break;
     shift += 7;
   }

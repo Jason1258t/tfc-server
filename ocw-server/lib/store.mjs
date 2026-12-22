@@ -1,3 +1,4 @@
+import { cleanEvent, compact } from './streams.mjs';
 /**
  * Хранилище состояния OCW сервера: <DATA_DIR>/dev.db (node:sqlite, без отдельной службы).
  * Таблицы: worker_snapshot (живой снимок воркера), worker_sessions (итоги попыток сессий).
@@ -59,7 +60,7 @@ function limited(value, depth = 0) {
   if (Array.isArray(value)) return value.slice(0, MAX_ARRAY).map((v) => limited(v, depth + 1) ?? null);
   if (value && typeof value === 'object') {
     const out = {};
-    for (const [k, v] of Object.entries(value).slice(0, 40)) {
+    for (const [k, v] of Object.entries(value).slice(0, 128)) {
       const item = limited(v, depth + 1);
       if (item !== undefined) out[k.slice(0, 40)] = item;
     }
@@ -129,7 +130,26 @@ export function openStore(dataDir, { packDataDir } = {}) {
   const getSnapshotRow = db.prepare('select data, author, updated_at, maintenance from worker_snapshot where id = 1');
 
   const snapshot = {
-    put(body, who, now = Date.now()) {
+    maintenance(body, who) {
+      if (
+        ![null, 'maintenance', 'update'].includes(body?.status) ||
+        (body.note != null && typeof body.note !== 'string')
+      )
+        throw new HttpError(400, 'Некорректный статус техработ');
+      const value = body.status
+        ? JSON.stringify({
+            status: body.status,
+            note: body.note?.slice(0, 500) ?? null,
+            updatedAt: Date.now(),
+            updatedBy: who.name,
+          })
+        : null;
+      db.prepare(
+        "insert into worker_snapshot (id,data,author,updated_at,maintenance) values (1,'{}','',0,?) on conflict(id) do update set maintenance=excluded.maintenance",
+      ).run(value);
+      return snapshot.get();
+    },
+    put(body, who, now = Date.now(), maxBytes = MAX_TOTAL) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'Снимок — объект');
       const waiting = Array.isArray(body.waiting) ? body.waiting : [];
       const history = Array.isArray(body.history) ? body.history : [];
@@ -170,7 +190,7 @@ export function openStore(dataDir, { packDataDir } = {}) {
         });
       }
       const json = JSON.stringify(snap);
-      if (json.length > MAX_TOTAL) throw new HttpError(400, 'Снимок слишком большой');
+      if (Buffer.byteLength(json) > maxBytes) throw new HttpError(400, 'Снимок слишком большой');
       putSnapshotRow.run(json, who.name, now);
       return snapshot.get();
     },
@@ -205,12 +225,13 @@ export function openStore(dataDir, { packDataDir } = {}) {
     put(b, who, now = Date.now()) {
       const devId = Number(b.devId);
       const number = Number(b.number);
-      if (!devId || !number) throw new HttpError(400, 'Нужны devId и number');
+      if (!Number.isSafeInteger(devId) || devId < 1 || !Number.isSafeInteger(number) || number < 1)
+        throw new HttpError(400, 'Нужны devId и number');
       if (typeof b.queueId !== 'string' || !/^[\w-]{1,64}$/.test(b.queueId))
         throw new HttpError(400, 'queueId — запись очереди');
       if (!OUTCOMES.has(b.outcome)) throw new HttpError(400, `outcome — одно из: ${[...OUTCOMES].join(', ')}`);
       const finishedAt = Number.isFinite(b.finishedAt) ? Math.round(b.finishedAt) : now;
-      const events = (Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean);
+      const events = compact((Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean));
       const cut = tail(
         events.map((e) => JSON.stringify(e)),
         1024 * 1024,
@@ -256,7 +277,10 @@ export function openStore(dataDir, { packDataDir } = {}) {
         events: r.events,
         truncated: r.truncated,
         usage: parseUsage(r.usage),
-        eventsRaw: r.data.split('\n').map((l) => JSON.parse(l)),
+        eventsRaw: r.data
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l)),
       };
     },
   };
@@ -366,54 +390,6 @@ function migrateFromPack(db, packDataDir) {
   } finally {
     pack.close();
   }
-}
-
-function cleanEvent(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const out = { k: raw.k, t: Number.isFinite(raw.t) ? Math.round(raw.t) : null };
-  const text = (value, limit) => {
-    if (typeof value !== 'string') return undefined;
-    if (Buffer.byteLength(value) <= limit) return value;
-    out.truncated = true;
-    return Buffer.from(value)
-      .subarray(0, limit)
-      .toString('utf8')
-      .replace(/\uFFFD$/, '');
-  };
-  if (raw.v === 2 && typeof raw.id === 'string') {
-    out.v = 2;
-    out.id = String(raw.id).slice(0, 240);
-    out.status = String(raw.status ?? '').slice(0, 24);
-    if (raw.truncated) out.truncated = true;
-  }
-  if (raw.v === 2)
-    for (const [field, limit] of [
-      ['sessionID', 128],
-      ['parentID', 128],
-      ['agent', 120],
-      ['model', 240],
-      ['tierNotice', 1200],
-    ]) {
-      const value = text(raw[field], limit);
-      if (value !== undefined) out[field] = value;
-    }
-  if (['text', 'reasoning', 'error'].includes(raw.k)) {
-    out.text = text(raw.text, 64 * 1024);
-    if (out.text === undefined) return null;
-  } else if (raw.k === 'tool') {
-    out.name = String(raw.name ?? '?').slice(0, 60);
-    out.title = String(raw.title ?? '').slice(0, 300);
-    out.status = String(raw.status ?? '').slice(0, 24);
-    for (const [field, limit] of [
-      ['input', 32768],
-      ['output', 98304],
-      ['error', 8192],
-    ]) {
-      const value = text(raw[field], limit);
-      if (value !== undefined) out[field] = value;
-    }
-  } else return null;
-  return out;
 }
 
 function tail(lines, maxBytes) {

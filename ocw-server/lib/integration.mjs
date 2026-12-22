@@ -30,14 +30,20 @@ const STATE_BY_VALUE = {
   5: 'reconciling',
 };
 function mapCommandState(state) {
-  if (typeof state === 'string') return state;
+  if (typeof state === 'string') return state.toLowerCase();
   return STATE_BY_VALUE[state] ?? String(state);
 }
 
 // Нормализовать результат команды (gRPC приносит result как bytes/Buffer) к JSON-совместимому виду.
 function normalizeResult(result) {
   if (result === undefined || result === null) return null;
-  if (Buffer.isBuffer(result)) return result.toString('base64');
+  if (Buffer.isBuffer(result)) {
+    try {
+      return JSON.parse(result.toString('utf8'));
+    } catch {
+      return result.toString('base64');
+    }
+  }
   if (typeof result === 'object') return result;
   return String(result);
 }
@@ -81,7 +87,8 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
     if (!workerId || !commandId) throw new HttpError(400, 'Нужны workerId и commandId');
     if (!METHODS.has(method)) throw new HttpError(400, `method — одно из: ${[...METHODS].join(', ')}`);
 
-    const payloadHash = canonPayloadHash(payload);
+    const payloadHash = canonPayloadHash({ method, payload, expectedStateVersion, actor });
+    const previous = journal.getCommand(workerId, commandId);
     const issuedAt = Date.now();
     const expiresAtMs = Number.isInteger(expiresAt) && expiresAt > 0 ? expiresAt : issuedAt + COMMAND_TTL_MS;
 
@@ -91,13 +98,13 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
       commandId,
       payloadHash,
       method,
-      target: null,
+      target: payload?.executorId ?? null,
       expiresAt: expiresAtMs,
       expectedStateVersion: expectedStateVersion ?? null,
     });
 
     // 2) Команда уже в конечном состоянии — возвращаем запись, не повторяем вызов.
-    if (existing.state === 'applied' || existing.state === 'failed') {
+    if (previous) {
       return existing;
     }
 
@@ -109,6 +116,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
         const response = await grpcCommand(method, {
           commandId,
           workerId,
+          executorId: payload?.executorId ?? '',
           expectedStateVersion: existing.expectedStateVersion ?? 0,
           issuedAt,
           expiresAt: expiresAtMs,
@@ -116,17 +124,11 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
           correlationId: correlationId ?? '',
           payload: JSON.stringify(payload ?? {}),
         });
+        if (response.commandId !== commandId) throw new Error('Ответ другой команды');
         return applyGrpcResult(workerId, commandId, response);
-      } catch (e) {
-        // DEADLINE_EXCEEDED (RPC timeout) ≠ отмена: запись остаётся как была, повтор — с тем же commandId.
-        if (e.grpcStatus === 4) {
-          throw new HttpError(504, `RPC таймаут: команда ${commandId} не подтверждена работником`);
-        }
-        // NOT_FOUND: работник не знает команду — повторить можно с тем же commandId до expiry.
-        if (e.grpcStatus === 5) {
-          throw new HttpError(404, 'Команда не принята работником (повторите с тем же commandId)');
-        }
-        throw e;
+      } catch {
+        // При потере ответа результат сверяем через GetCommandResult, не повторяя эффект.
+        return journal.updateCommandState(workerId, commandId, { state: 'reconciling' });
       }
     }
 
@@ -159,7 +161,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
     const updates = {
       state,
       operationId: response.operationId ?? null,
-      result: normalizeResult(response.result),
+      result: response.error ? { error: response.error } : normalizeResult(response.result),
       stateVersion: response.stateVersion !== undefined ? Number(response.stateVersion) : null,
     };
     const row = journal.updateCommandState(workerId, commandId, updates);
@@ -206,6 +208,20 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
   }
 
   // ---------------------------------------------------------------- чтение
+
+  async function reconcileCommand(workerId, commandId) {
+    const row = journal.getCommand(workerId, commandId);
+    if (!row || !EFFECT_WITHOUT_RESULT.has(row.state)) return row;
+    let response;
+    try {
+      response = await channels.grpc.getCommandResult({ workerId, commandId });
+    } catch {
+      return row;
+    }
+    const latest = journal.getCommand(workerId, commandId);
+    if (!response.found || !EFFECT_WITHOUT_RESULT.has(latest.state)) return latest;
+    return applyGrpcResult(workerId, commandId, response);
+  }
 
   /** Результат команды из journal, без WS уведомления. */
   async function getCommandResult(workerId, commandId) {
@@ -285,6 +301,7 @@ export function createIntegration({ config, _store, onCommandResult, onWsEvent }
     getCommandResult,
     getWorkerState,
     reconcileRows,
+    reconcileCommand,
     journalRows,
     STATES,
     METHODS,

@@ -178,9 +178,9 @@ export function loadConfig(env = process.env) {
   /** Реестр инстансов воркера: id, имя, роль, провайдер, политика моделей, лимит задач. */
   const instances = loadInstances(env);
 
-  /** pack-server, чьи /dev/* маршруты временно проксируются на OCW сервер (compatibility). */
+  /** Источник задач только для адаптера tfc. */
   const packBase = env.OCW_PACK_BASE ?? 'http://127.0.0.1:8788';
-  /** pack-ключ для вызовов compatibility-прокси (без ключа — прокси закрыт). */
+  /** Ключ адаптера tfc. */
   const packToken = env.OCW_PACK_TOKEN ?? '';
 
   /** gRPC WorkerControl — приватный канал к независимому воркеру (mTLS, HTTP/2). */
@@ -200,9 +200,12 @@ export function loadConfig(env = process.env) {
   const wsMaxEventsPerConnection = Number(env.OCW_WS_MAX_EVENTS ?? 10000);
   const wsHeartbeatMs = Number(env.OCW_WS_HEARTBEAT_MS ?? 30000);
   const wsHeartbeatTimeoutMs = Number(env.OCW_WS_HEARTBEAT_TIMEOUT_MS ?? 90000);
-  const wsMaxMessageSize = Number(env.OCW_WS_MAX_MESSAGE_SIZE ?? 256 * 1024);
+  const wsMaxMessageSize = Number(env.OCW_WS_MAX_MESSAGE_SIZE ?? 8 * 1024 * 1024);
 
   return {
+    workerId: env.OCW_WORKER_ID ?? 'main',
+    firebaseProject: env.OCW_FIREBASE_PROJECT_ID,
+    appCheckProject: env.OCW_APP_CHECK_PROJECT_NUMBER,
     port,
     host,
     dataDir,

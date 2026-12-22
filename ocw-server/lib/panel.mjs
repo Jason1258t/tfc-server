@@ -1,0 +1,86 @@
+import { verifyAppCheck, verifyIdTokenClaims } from './firebase-auth.mjs';
+import { HttpError } from './util.mjs';
+import { requireRole } from './auth.mjs';
+
+export async function panelIdentity(req, config, auth, verify = { verifyAppCheck, verifyIdTokenClaims }) {
+  const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
+  if (token?.split('.').length !== 3) return requireRole(await auth.check(req.headers.authorization), 'site');
+  const appCheck = req.headers['x-firebase-appcheck'];
+  if (!config.firebaseProject || !config.appCheckProject || !appCheck)
+    throw new HttpError(401, 'Требуются Firebase и App Check');
+  let claims;
+  try {
+    await verify.verifyAppCheck(appCheck, config.appCheckProject);
+    claims = await verify.verifyIdTokenClaims(token, config.firebaseProject);
+  } catch {
+    throw new HttpError(401, 'Недействительный токен Firebase или App Check');
+  }
+  if (claims.player !== true) throw new HttpError(403, 'Требуется доступ игрока');
+  return { id: claims.sub, name: claims.sub, role: claims.role === 'admin' ? 'admin' : 'site', exp: claims.exp };
+}
+
+export function materialize(env, store, streams, workerId) {
+  if (env.workerId !== workerId) throw new Error('Другой воркер');
+  const who = { name: workerId };
+  if (env.type === 'snapshot') {
+    const prev = store.snapshot.get();
+    if (
+      !Number.isSafeInteger(env.stateVersion) ||
+      env.stateVersion < 1 ||
+      !env.payload ||
+      Array.isArray(env.payload) ||
+      typeof env.payload !== 'object'
+    )
+      throw new Error('Неверный снимок');
+    if (
+      prev?.workerEpoch > env.workerEpoch ||
+      (prev?.workerEpoch === env.workerEpoch &&
+        (prev.stateVersion > env.stateVersion || prev.occurredAt > env.occurredAt || prev.eventId === env.eventId))
+    )
+      return;
+    const worker = store.snapshot.put(
+      {
+        ...env.payload,
+        workerEpoch: env.workerEpoch,
+        stateVersion: env.stateVersion,
+        eventId: env.eventId,
+        occurredAt: env.occurredAt,
+      },
+      who,
+      Math.min(env.occurredAt, Date.now()),
+      8 * 1024 * 1024,
+    );
+    streams.publish(worker);
+  } else if (env.type === 'event') streams.workerPost(env.payload, who);
+}
+
+export async function panelCommand(integration, workerId, body, actor, executorId, action) {
+  const { commandId, expectedStateVersion } = body ?? {};
+  if (
+    typeof commandId !== 'string' ||
+    !/^[\w-]{1,128}$/.test(commandId) ||
+    !Number.isSafeInteger(expectedStateVersion) ||
+    expectedStateVersion < 1
+  )
+    throw new HttpError(400, 'Нужны commandId и expectedStateVersion');
+  return integration.handleCommand({
+    workerId,
+    commandId,
+    expectedStateVersion,
+    actor,
+    method: action === 'pause' ? 'PauseExecutor' : 'ResumeExecutor',
+    payload: { executorId },
+    expiresAt: Date.now() + 30000,
+  });
+}
+
+export function commandView(row) {
+  if (!row) throw new HttpError(404, 'Команда не найдена');
+  return {
+    commandId: row.commandId,
+    state: row.state,
+    stateVersion: row.stateVersion,
+    result: row.result ? { ...row.result, executorId: row.target ?? '' } : null,
+    error: row.result?.error,
+  };
+}

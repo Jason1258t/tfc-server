@@ -28,7 +28,8 @@
  */
 import http from 'node:http';
 import https from 'node:https';
-import path from 'node:path';
+import { createStreams } from './lib/streams.mjs';
+import { panelIdentity, materialize, panelCommand, commandView } from './lib/panel.mjs';
 import fs from 'node:fs';
 import { loadConfig } from './lib/config.mjs';
 import { openAuth, requireRole } from './lib/auth.mjs';
@@ -57,9 +58,9 @@ const config = loadConfig();
 validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
-const store = openStore(config.dataDir, {
-  packDataDir: config.packDataDir ?? path.join(config.dataDir, '..', 'pack-server', 'data'),
-});
+const store = openStore(config.dataDir);
+const streams = createStreams(store);
+const identity = (req) => panelIdentity(req, config, auth);
 setStore(store);
 
 // TaskService v1: выбор источника при развёртывании конфигурацией (adapter/storage), не динамически.
@@ -204,8 +205,8 @@ function cors(req, res) {
   if (!origin || !(local || config.origins.includes(origin))) return;
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Firebase-AppCheck');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
@@ -225,13 +226,13 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
-    const k = await who(req, 'site'); // аутентификация; роли проверяются внутри taskApi (чтение — любая, запись — admin/worker)
+    const k = req.method === 'GET' ? { ...(await identity(req)), role: 'site' } : await who(req, 'site'); // аутентификация; роли проверяются внутри taskApi (чтение — любая, запись — admin/worker)
     const method = req.method;
     let reqBody = null;
     if (method === 'POST' || method === 'PATCH') {
       reqBody = await readJsonBody(req);
     }
-    const result = await taskApi.handle(method, parts, url.searchParams, reqBody, k, req.headers);
+    const result = await taskApi.handle(method, parts, Object.fromEntries(url.searchParams), reqBody, k, req.headers);
     if (result !== null) {
       const [status, responseBody] = result;
       res.writeHead(status, {
@@ -262,15 +263,60 @@ async function handle(req, res) {
     throw new HttpError(404, 'Нет такого адреса');
   }
 
+  const route = url.pathname;
+  if (req.method === 'GET' && ['/dev/worker/events', '/dev/session'].includes(route)) {
+    const k = await identity(req);
+    if (k.exp) {
+      const expiry = setTimeout(() => res.end(), Math.max(1, Math.min(900000, k.exp * 1000 - Date.now())));
+      res.once('close', () => clearTimeout(expiry));
+    }
+    if (route === '/dev/worker/events') return streams.panelStream(res);
+    return streams.siteStream(res, Number(url.searchParams.get('task')), url.searchParams.get('v') === '2');
+  }
+  if (req.method === 'POST' && route === '/dev/session/log') {
+    await identity(req);
+    return json(res, 200, { request: streams.requestLog((await readJsonBody(req))?.task) });
+  }
+  if (req.method === 'GET' && route === '/dev/stats') {
+    await identity(req);
+    return json(res, 200, { stats: store.snapshot.get()?.stats ?? [] });
+  }
+  if (req.method === 'PUT' && route === '/dev/worker/maintenance') {
+    const k = requireRole(await identity(req), 'admin');
+    const worker = store.snapshot.maintenance(await readJsonBody(req), k);
+    streams.publish(worker);
+    return json(res, 200, { worker });
+  }
+  const action = /^\/dev\/worker\/(?:executors\/([\w-]{1,100})\/)?(pause|resume)$/.exec(route);
+  if (req.method === 'POST' && action) {
+    const k = requireRole(await identity(req), 'admin');
+    const row = await panelCommand(
+      integration,
+      config.workerId,
+      await readJsonBody(req),
+      k.id,
+      action[1] ?? '',
+      action[2],
+    );
+    return json(res, 200, commandView(row));
+  }
+  const command = /^\/dev\/worker\/commands\/([\w-]{1,128})$/.exec(route);
+  if (req.method === 'GET' && command) {
+    requireRole(await identity(req), 'admin');
+    return json(res, 200, commandView(await integration.reconcileCommand(config.workerId, command[1])));
+  }
   // Живой снимок воркера: публикует воркер ключом admin/worker, читают все с ключом
   if (parts[0] === 'dev' && parts[1] === 'worker' && parts.length === 2) {
     if (req.method === 'PUT') {
       const k = await who(req, 'worker');
+      if (config.ws.cert || config.ws.key) throw new HttpError(409, 'Источник снимков — WSS');
       const body = await readJsonBody(req);
-      return json(res, 200, { worker: store.snapshot.put(body, k) });
+      const worker = store.snapshot.put(body, k);
+      streams.publish(worker);
+      return json(res, 200, { worker });
     }
     if (req.method === 'GET') {
-      await anyKey(req);
+      await identity(req);
       return json(res, 200, { worker: store.snapshot.get() });
     }
     throw new HttpError(405, 'Метод не поддерживается');
@@ -278,18 +324,19 @@ async function handle(req, res) {
 
   // Итоги сессий воркера
   if (parts[0] === 'dev' && parts[1] === 'sessions' && parts.length === 3 && req.method === 'GET') {
-    await anyKey(req);
+    await identity(req);
     const task = Number(parts[2]);
     if (!Number.isInteger(task) || task <= 0) throw new HttpError(404, 'Нет такой задачи');
     return json(res, 200, { sessions: store.sessions.list(task) });
   }
   if (parts[0] === 'dev' && parts[1] === 'sessions' && parts.length === 4 && req.method === 'GET') {
-    await anyKey(req);
+    await identity(req);
     const task = Number(parts[2]);
-    const attempt = parts[3];
+    const attempt = decodeURIComponent(parts[3]);
     if (!Number.isInteger(task) || task <= 0) throw new HttpError(404, 'Нет такой задачи');
     const s = store.sessions.get(task, attempt);
     if (!s) throw new HttpError(404, 'Нет такой сессии');
+    if (url.searchParams.get('v') === '2') s.events = s.eventsRaw;
     return json(res, 200, { session: s });
   }
 
@@ -303,7 +350,7 @@ async function handle(req, res) {
       commandId: body.commandId,
       method: body.method,
       payload: body.payload,
-      actor: body.actor ?? k.name,
+      actor: k.id,
       correlationId: body.correlationId,
       expiresAt: body.expiresAt,
       expectedStateVersion: body.expectedStateVersion,
@@ -311,7 +358,7 @@ async function handle(req, res) {
     return json(res, 200, row);
   }
 
-  if (parts[0] === 'dev' && parts[1] === 'command' && parts.length === 3 && req.method === 'GET') {
+  if (parts[0] === 'dev' && parts[1] === 'command' && parts.length === 4 && req.method === 'GET') {
     await anyKey(req);
     const workerId = parts[2];
     const commandId = parts[3];
@@ -319,7 +366,7 @@ async function handle(req, res) {
     return json(res, 200, result);
   }
 
-  if (parts[0] === 'dev' && parts[1] === 'state' && parts.length === 2 && req.method === 'GET') {
+  if (parts[0] === 'dev' && parts[1] === 'state' && parts.length === 3 && req.method === 'GET') {
     await anyKey(req);
     const workerId = parts[2];
     const state = await integration.getWorkerState(workerId);
@@ -343,7 +390,7 @@ async function handle(req, res) {
       commandId: body.commandId,
       method: body.method,
       payload: body.payload,
-      actor: body.actor ?? k.name,
+      actor: k.id,
       correlationId: body.correlationId,
       expiresAt: body.expiresAt,
       expectedStateVersion: body.expectedStateVersion,
@@ -355,7 +402,7 @@ async function handle(req, res) {
     parts[0] === 'dev' &&
     parts[1] === 'sse' &&
     parts[2] === 'command' &&
-    parts.length === 4 &&
+    parts.length === 5 &&
     req.method === 'GET'
   ) {
     await anyKey(req);
@@ -365,7 +412,7 @@ async function handle(req, res) {
     return json(res, 200, result);
   }
 
-  if (parts[0] === 'dev' && parts[1] === 'sse' && parts[2] === 'state' && parts.length === 3 && req.method === 'GET') {
+  if (parts[0] === 'dev' && parts[1] === 'sse' && parts[2] === 'state' && parts.length === 4 && req.method === 'GET') {
     await anyKey(req);
     const workerId = parts[3];
     const state = await integration.getWorkerState(workerId);
@@ -993,6 +1040,11 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  cors(req, res);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
   handle(req, res).catch((e) => {
     const status = e instanceof HttpError ? e.status : 500;
     if (status === 500) console.error(e);
@@ -1000,12 +1052,6 @@ const server = http.createServer((req, res) => {
     if (!req.complete) res.setHeader('Connection', 'close');
     json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
   });
-  if (req.method === 'OPTIONS') {
-    cors(req, res);
-    res.writeHead(204);
-    return res.end();
-  }
-  cors(req, res);
 });
 
 server.listen(config.port, config.host, async () => {
@@ -1047,14 +1093,8 @@ if (config.ws.cert && config.ws.key) {
         maxMessageSize: config.ws.maxMessageSize,
       },
       store,
-      emitEvent: async (env) => {
-        // Событие от работника через WS поток обновляет command-journal (координация каналов, #13).
-        try {
-          await integration.handleWsEvent(env);
-        } catch (e) {
-          console.error(`WS event update failed: ${e.message}`);
-        }
-      },
+      onConnect: streams.workerStream,
+      emitEvent: (env) => materialize(env, store, streams, config.workerId),
     });
     wssServer.listen(config.ws.port, config.ws.host, () => {
       console.log(`OCW WSS: wss://${config.ws.host}:${config.ws.port}/ocw/events (сертификат ${config.ws.cert})`);

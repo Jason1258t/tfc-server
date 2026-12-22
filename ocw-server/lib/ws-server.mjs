@@ -148,7 +148,7 @@ class WsSession {
     // Bufer событий, пришедших с gap (seq > ожидаемого), ключ seq -> envelope.
     this.buffer = new Map();
     this.bufferSize = 0;
-    this.bufferLimit = config.maxEventsPerConnection ?? DEFAULT_MAX_EVENTS;
+    this.bufferLimit = Math.min(4, config.maxEventsPerConnection ?? DEFAULT_MAX_EVENTS);
 
     // Heartbeat.
     this.heartbeatInterval = null;
@@ -231,7 +231,7 @@ class WsSession {
         // ждём drain (backpressure)
         return;
       }
-      this._sendDraining = false;
+      this.socket.removeListener('drain', onDrain);
       this._releaseSend();
       resolve();
     });
@@ -337,23 +337,12 @@ function handleEnvelope(session, env) {
   // 1) Дедупликация eventId в пределах workerEpoch/streamId.
   const dedupKey = `${workerEpoch}|${streamId}|${eventId}`;
   if (session.seenEventIds.has(dedupKey)) {
-    // Дубль eventId — не применяем повторно, но продвигаем seq,
-    // чтобы не блокировать поток на уже полученном номере.
-    if (seq >= session.expectedSeq) {
-      session.lastSeq = seq;
-      session.expectedSeq = seq + 1;
-      while (session.buffer.has(session.expectedSeq)) {
-        const buffered = session.buffer.get(session.expectedSeq);
-        session.buffer.delete(session.expectedSeq);
-        session.bufferSize -= 1;
-        session.seenEventIds.set(`${buffered.workerEpoch}|${buffered.streamId}|${buffered.eventId}`, buffered.seq);
-        session.emitEvent(buffered);
-        session.lastSeq = buffered.seq;
-        session.expectedSeq = buffered.seq + 1;
-      }
-    }
-    return { ok: true };
+    if (seq !== session.seenEventIds.get(dedupKey))
+      return { closeCode: WS_CLOSE.INVALID_ENVELOPE, closeReason: 'eventId conflict' };
+    return { ok: true, buffered: seq > session.lastSeq };
   }
+  if (session.seenEventIds.size >= (session.config.maxEventsPerConnection ?? DEFAULT_MAX_EVENTS))
+    session.seenEventIds.delete(session.seenEventIds.keys().next().value);
   session.seenEventIds.set(dedupKey, seq);
 
   // 2) Контроль seq.
@@ -463,7 +452,7 @@ function processOneFrame(session, socket, frame) {
  * @param {Function} opts.emitEvent — (envelope) => Promise<void>, вызывается на каждое применимое событие
  * @returns {object} { close() }
  */
-export function createWsServer({ server: httpServer, config, emitEvent = async () => {} }) {
+export function createWsServer({ server: httpServer, config, emitEvent = () => {}, onConnect }) {
   const wssPath = '/ocw/events';
   const decoderPerSocket = new WeakMap();
   const sessions = new Set();
@@ -476,7 +465,11 @@ export function createWsServer({ server: httpServer, config, emitEvent = async (
     }
 
     // --- Авторизация: токен в query ?token= или заголовке Sec-WebSocket-Protocol.
-    const token = url.searchParams.get('token') || req.headers['sec-websocket-protocol'];
+    const [protocol, token] = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((x) => x.trim());
+    if (protocol !== 'ocw' || !config.workerKey || token !== config.workerKey) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return;
+    }
 
     // --- Handshake.
     const key = req.headers['sec-websocket-key'];
@@ -492,7 +485,7 @@ export function createWsServer({ server: httpServer, config, emitEvent = async (
       'Upgrade: websocket',
       'Connection: Upgrade',
       `Sec-WebSocket-Accept: ${accept}`,
-      'Sec-WebSocket-Protocol: ocw-worker',
+      'Sec-WebSocket-Protocol: ocw',
     ];
     // Разрешаем кросс-доменные WS подключения с сайта.
     const origin = req.headers.origin;
@@ -503,7 +496,11 @@ export function createWsServer({ server: httpServer, config, emitEvent = async (
 
     const session = new WsSession(socket, config, emitEvent);
     session.authorize(token);
+    for (const old of sessions) old.close(CLOSE_CODE.GOING_AWAY, 'reconnect');
     sessions.add(session);
+    onConnect?.(socket, (type, payload) =>
+      session.send(JSON.stringify({ type, payload })).catch(() => session.close()),
+    );
 
     const decoder = createFrameDecoder();
     decoderPerSocket.set(socket, decoder);
@@ -514,28 +511,10 @@ export function createWsServer({ server: httpServer, config, emitEvent = async (
       }
     }
 
-    // Пропускаем начальные байты, которые могут быть остатками HTTP-запроса
-    // (некоторые реализации HTTPS не потребляют их перед emitting upgrade).
-    let skippingHttp = true;
-
     socket.on('data', (chunk) => {
       if (session.closed) return;
-
-      if (skippingHttp) {
-        const httpEnd = chunk.indexOf('\r\n\r\n');
-        if (httpEnd >= 0) {
-          skippingHttp = false;
-          const rest = chunk.subarray(httpEnd + 4);
-          if (rest.length > 0) {
-            const frames = decoder.feed(rest);
-            for (const f of frames) {
-              if (!processOneFrame(session, socket, f)) return;
-            }
-          }
-        }
-        return;
-      }
-
+      if (decoder.remainder().length + chunk.length > (config.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE) + 65536)
+        return session.close(CLOSE_CODE.MESSAGE_TOO_BIG, 'frame too large');
       const frames = decoder.feed(chunk);
       for (const f of frames) {
         if (!processOneFrame(session, socket, f)) return;
@@ -571,7 +550,7 @@ export function createWsServer({ server: httpServer, config, emitEvent = async (
 }
 
 /** Обработать одно text-сообщение (конверт события). */
-async function processMessage(session, text) {
+function processMessage(session, text) {
   if (session.closed) return;
 
   // Лимит размера сообщения.
@@ -602,23 +581,20 @@ async function processMessage(session, text) {
 
   const env = check.envelope;
 
-  // Если ещё не авторизован — только тип 'auth' пропускаем.
-  if (!session.authorized) {
-    if (env.type !== 'auth') {
-      session.close(WS_CLOSE.AUTH_REQUIRED, 'требуется авторизация (worker ключ)');
-      return;
+  if (!session.authorized) return session.close(WS_CLOSE.AUTH_FAILED, 'key required');
+  if (session.workerId && env.workerId !== session.workerId)
+    return session.close(WS_CLOSE.EPOCH_CHANGED, 'unexpected worker');
+  let result;
+  try {
+    result = handleEnvelope(session, env);
+    if (result.ok && !result.buffered && ['event', 'snapshot', 'log', 'status'].includes(env.type)) {
+      session.send(JSON.stringify({ type: 'ack', seq: session.lastSeq })).catch(() => session.close());
     }
-    // auth сообщение — проверяем токен уже проведён при upgrade; помечаем авторизованным.
-    session.authorized = true;
-    session.workerId = env.workerId;
-    session.workerEpoch = env.workerEpoch;
-    session.streamId = env.streamId;
-    session.expectedSeq = env.seq;
+  } catch (e) {
+    console.error('Ошибка записи события OCW', e.message);
+    session.close(WS_CLOSE.INTERNAL_ERROR, 'event failed');
     return;
   }
-
-  // Рабочие события.
-  const result = handleEnvelope(session, env);
   if (result.closeCode) {
     session.close(result.closeCode, result.closeReason);
     return;
