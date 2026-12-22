@@ -120,3 +120,20 @@ The generic `taskId` is obtained from the canonical stored start receipt, never 
 The TFC adapter requires it to equal its canonical TaskRef mapping before normalizing the response.
 Root enrollment compares this TaskService identity explicitly; Worker core does not parse a numeric suffix.
 The upstream response has exactly ten fields. verifiedReceiptSha256 covers canonical JSON of the other nine, including taskId; the hash never includes itself.
+
+## Exact bounded documentation admission pair
+
+Exclusive admission retains the existing freellmapi × ordinary-local-code-v1 path. Only an authenticated
+admission-pair composition additionally accepts main or freellmapi × bounded-docs-review-v1.
+That pair requires an immutable nonempty note equal to its trimmed value, without NUL and at most1024
+UTF-8 bytes. Executor/profile/note remain bound by the unchanged admission digest and existing signed
+18-element scope binding; no version, scope order or table changes. Other exclusive pairs are refused.
+Legacy snapshot `assigned()` rules are not expanded. Paired bounded admission/consume relies on the
+configured independent exclusion source; it does not gain a legacy snapshot fallback.
+
+The paired fixture covers both executors through in-process Pack start/consume routes, followed by real
+Pack/TaskService normalized-authority HTTP reads with the complete frozen request. It does not prove a full
+HTTP start/consume lifecycle. Negative cases include missing/malformed note, unsupported
+executor/profile and missing pair policy. Legacy admission and assignment regressions remain separate.
+Fixture signing/exclusion is not production custody. This source compatibility does not activate a
+profile, configure production authorities or permit a real task/model call.

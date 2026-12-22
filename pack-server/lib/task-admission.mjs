@@ -131,12 +131,21 @@ export function admittedStart(
     (note !== undefined && (typeof note !== 'string' || note.length > 2400))
   )
     throw new HttpError(400, 'Неверная привязка запуска');
+  const legacyExclusive = executorId === 'freellmapi' && profileId === 'ordinary-local-code-v1';
+  const boundedExclusive =
+    Boolean(pair) &&
+    ['main', 'freellmapi'].includes(executorId) &&
+    profileId === 'bounded-docs-review-v1' &&
+    typeof note === 'string' &&
+    note.length > 0 &&
+    note.trim() === note &&
+    !note.includes('\0') &&
+    Buffer.byteLength(note, 'utf8') <= 1024;
   if (
     exclusive &&
     (!signed ||
       (!enroll && !(pair && lookupOnly)) ||
-      executorId !== 'freellmapi' ||
-      profileId !== 'ordinary-local-code-v1' ||
+      (!legacyExclusive && !boundedExclusive) ||
       typeof b.invocation !== 'string' ||
       !uuid.test(b.invocation))
   )

@@ -1,4 +1,7 @@
 import { exerciseAuthorityReceipt } from './authority-receipt-check.mjs';
+import { admittedStart } from '../pack-server/lib/task-admission.mjs';
+import { openOrdinaryLaunch } from '../pack-server/lib/ordinary-launch.mjs';
+import { admissionPair } from '../pack-server/lib/admission-pair.mjs';
 import { observer } from './admission-observer.mjs';
 import { startAdmission } from '../ocw-server/lib/start-admission.mjs';
 import { reconciliationOperation } from '../ocw-server/lib/task-reconciliation.mjs';
@@ -404,6 +407,93 @@ for (const note of ['', 'Неизменяемое задание'])
     checkPair(t, false, null, null, true, null, true, null, note),
   );
 
+for (const executor of ['main', 'freellmapi'])
+  test('Адресный bounded docs — ' + executor, (t) =>
+    checkPair(t, false, null, null, true, null, true, null, undefined, executor),
+  );
+
+test('Bounded docs требует политику независимой пары', async () => {
+  const request = {
+    queueId: randomUUID(),
+    generation: 1,
+    attempt: 1,
+    project: 'fixture-docs',
+    expectedRev: 1,
+    claimIdentity: randomUUID(),
+    executorId: 'main',
+    profileId: 'bounded-docs-review-v1',
+    branch: 'feat/fixture',
+    invocation: randomUUID(),
+    note: 'Проверить документацию',
+    stateVersion: 5,
+    expiresAt: Date.now() + 10000,
+  };
+  const principal = 'admission:fixture';
+  await assert.rejects(
+    async () =>
+      admittedStart({ principal, exclusive: true, signed: true, enroll() {}, pair: undefined }, 1, request, {
+        via: 'key',
+        role: 'worker',
+        id: principal,
+      }),
+    { status: 409 },
+  );
+  const db = new DatabaseSync(':memory:');
+  try {
+    assert.throws(
+      () =>
+        admissionPair({
+          db,
+          admission: principal,
+          policy: undefined,
+          keys: {
+            controller: generateKeyPairSync('ed25519').publicKey,
+            witness: generateKeyPairSync('ed25519').publicKey,
+          },
+          attest: { key: generateKeyPairSync('ed25519').publicKey, read() {} },
+          exclude() {},
+        }),
+      { status: 409 },
+    );
+    const launch = openOrdinaryLaunch(db, false);
+    for (const executorId of ['main', 'freellmapi'])
+      assert.throws(
+        () =>
+          launch.assigned(
+            {
+              devId: 1,
+              project: request.project,
+              generation: 1,
+              queueId: request.queueId,
+              attempt: 1,
+              committedRev: 2,
+            },
+            {
+              currentByExecutor: {
+                main: null,
+                freellmapi: {
+                  devId: 1,
+                  project: request.project,
+                  queueId: request.queueId,
+                  queueGeneration: 1,
+                  trackerRev: 1,
+                  executorId,
+                  executionProfileId: 'bounded-docs-review-v1',
+                  attempt: { number: 1 },
+                },
+              },
+              waiting: [],
+              activeByProvider: {},
+              instances: [],
+            },
+          ),
+        { status: 409 },
+      );
+  } finally {
+    db.close();
+  }
+});
+
 async function checkPair(
   t,
   dynamic,
@@ -414,7 +504,9 @@ async function checkPair(
   split = false,
   stopMode = null,
   grantNote = compositionMode ? 'Изолированная GH композиция TaskService' : undefined,
+  boundedExecutor = null,
 ) {
+  if (boundedExecutor) grantNote = 'Проверить документацию в изолированном контуре';
   let excluded = false;
   let verifyLaunch;
   let previousProof;
@@ -527,8 +619,8 @@ async function checkPair(
   const invocation = randomUUID(),
     claimIdentity = randomUUID();
   const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
-  const profileId = 'ordinary-local-code-v1',
-    executorId = 'freellmapi';
+  const profileId = boundedExecutor ? 'bounded-docs-review-v1' : 'ordinary-local-code-v1',
+    executorId = boundedExecutor ?? 'freellmapi';
   const artifact = { sourceCommit: (mismatch === 'wrong-commit' ? 'c' : 'b').repeat(40), changes: [] };
   const digest = createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
   let calls = 0;
@@ -617,6 +709,23 @@ async function checkPair(
       stateVersion: 5,
       expiresAt: Date.now() + 10000,
     };
+    if (boundedExecutor) {
+      for (const patch of [
+        { note: undefined },
+        { note: '' },
+        { note: ' leading' },
+        { note: 'trailing ' },
+        { note: 'a\0b' },
+        { note: 'я'.repeat(513) },
+        { profileId: 'arbitrary-profile' },
+        { executorId: 'unknown' },
+      ]) {
+        await assert.rejects(post(path + 'start-admitted', { ...body, ...patch }, admission), (e) =>
+          [400, 409].includes(e.status),
+        );
+        assert.equal((await send('GET', path.slice(0, -1), {}, admin)).task.status, 'queued');
+      }
+    }
     if (missing) {
       await assert.rejects(send('GET', 'worker/reconciliation-capability', {}, admission), { status: 403 });
       const reader = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
@@ -743,7 +852,7 @@ async function checkPair(
       branch: 'feat/fixture',
     }));
   }
-  if (direct) {
+  if (direct && !boundedExecutor) {
     const ref = 'tfc:pack/pack:' + task.id;
     assert.equal(
       reconciliationOperation(
@@ -843,6 +952,11 @@ async function checkPair(
     }
     assert.deepEqual((await startAdmission(args)).launch, { invocation, claimIdentity });
     await assert.rejects(startAdmission(args), conflict);
+  } else if (boundedExecutor) {
+    verifyLaunch = fresh;
+    const grant = { invocation, claimIdentity, stateVersion: 5, expiresAt: Date.now() + 10000 };
+    assert.deepEqual((await post(path + 'reconcile-launch', grant)).launch, { invocation, claimIdentity });
+    await assert.rejects(post(path + 'reconcile-launch', grant), conflict);
   } else await post(path + 'reconcile-launch', { invocation, claimIdentity });
   if (compositionMode) {
     const request = {
