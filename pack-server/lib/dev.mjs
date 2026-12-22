@@ -7,7 +7,7 @@
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
-import { admittedStart } from './task-admission.mjs';
+import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -1033,24 +1033,36 @@ export function openDev(
       }, true);
     }
     if (ordinaryLaunchControl && action === 'reconcile-launch' && method === 'POST' && ![...params].length) {
-      rejectUnknown(b, ['claimIdentity', 'invocation']);
+      rejectUnknown(b, ['claimIdentity', 'invocation', 'stateVersion', 'expiresAt']);
       return tx(() => {
         const { startReceipt } = readStartReceipt(devId, b.claimIdentity, who);
         const admitted = db
-          .prepare('select 1 from task_admissions where task_id=? and identity=?')
+          .prepare('select digest,state_version from task_admissions where task_id=? and identity=?')
           .get(devId, b.claimIdentity);
         if (admitted) {
           const task = getTask(devId);
           if (
             !evidence ||
             who.id !== admissionPrincipal ||
-            typeof verifyAdmissionExclusion !== 'function' ||
+            b.stateVersion !== admitted.state_version ||
             task.status !== 'doing' ||
             task.rev !== startReceipt.committedRev ||
             task.claim_id
           )
             throw new HttpError(409, 'Адресный запуск не подтверждён');
-        } else launch.assigned(startReceipt, workerSnapshot.getForExecutorAdmission(who, Date.now()));
+          requireLaunchExclusion(verifyAdmissionExclusion, {
+            phase: 'consume',
+            principal: who.id,
+            start: startReceipt,
+            invocation: b.invocation,
+            admissionDigest: admitted.digest,
+            stateVersion: admitted.state_version,
+            expiresAt: b.expiresAt,
+          });
+        } else {
+          rejectUnknown(b, ['claimIdentity', 'invocation']);
+          launch.assigned(startReceipt, workerSnapshot.getForExecutorAdmission(who, Date.now()));
+        }
         return [200, { launch: launch.consume(startReceipt, who.id, b.invocation) }];
       }, true);
     }
@@ -1677,6 +1689,7 @@ export function openDev(
               launch,
               exclusive: ordinaryLaunchControl === true,
               signed: Boolean(evidence),
+              verifyAdmissionExclusion,
               enroll:
                 typeof verifyAdmissionExclusion === 'function' &&
                 authorizeReconciliationController?.(who) === true &&
