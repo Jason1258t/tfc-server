@@ -92,6 +92,9 @@ const pack = createServer(async (req, res) => {
     if (u.pathname.endsWith('/reconcile-attempt-ordered') && result.receipt) commits++;
     if (
       u.pathname.endsWith('/reconcile-attempt-ordered') ||
+      (mode === 'v3-lost' &&
+        u.pathname.endsWith('/reconciliation-revoke') &&
+        paths.filter((x) => x === u.pathname).length === 1) ||
       (u.pathname.endsWith('/start-admitted') && paths.filter((x) => x === u.pathname).length === 1)
     )
       return res.destroy();
@@ -223,6 +226,10 @@ try {
       lost: mode === 'v3-lost',
     });
     assert.ok(authenticatedCalls > 0);
+    if (mode === 'v3-lost') {
+      assert.equal(paths.filter((p) => p.endsWith('/reconciliation-revoke')).length, 2);
+      assert.ok(paths.filter((p) => p.endsWith('/reconciliation-control')).length >= 2);
+    }
     assert.equal(grants, 1);
     assert.equal(paths.filter((p) => p.endsWith('/reconcile-launch')).length, 2);
     assert.equal(commits, mode === 'v3-lost' ? 0 : 1);

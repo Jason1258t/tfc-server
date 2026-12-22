@@ -104,7 +104,26 @@ export function prepare({ task, queueId, claimIdentity, who }) {
     const route = async (method, suffix = '', body = {}) =>
       (await dev.route(method, ['tasks', String(devId), ...suffix], new URLSearchParams(), body, who))[1];
     assert.equal((await route('GET')).task.status, 'doing');
-    if (lost) return;
+    if (lost) {
+      // Первый ответ на отзыв теряется. Старый клиент не должен подтвердить остановку
+      // ни при сверке после обрыва, ни при получении прямого ответа на повтор.
+      for (let i = 0; i < 2; i++) {
+        const result = await api.revoke(start);
+        assert.ok(['unknown', 'stop-pending'].includes(result.state));
+      }
+      const ref = encodeURIComponent('tfc:pack/pack:' + devId);
+      const response = await fetch(url + '/tasks/' + ref + '/reconciliation-control?claimIdentity=' + claimIdentity, {
+        headers: { authorization: 'Bearer ' + controller.key },
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).control, {
+        state: 'stop-pending',
+        terminal: 'revoked',
+        launch: { state: 'consumed', claimIdentity, invocation },
+      });
+      assert.equal((await route('GET')).task.status, 'doing');
+      return;
+    }
     const artifact = { sourceCommit: commit, changes: [] };
     const digest = createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
     const { notes } = await route('POST', ['notes'], {

@@ -916,6 +916,7 @@ export function openDev(
           }
         : undefined,
     verifyAdmissionExclusion,
+    launchRevocation: launch.revocation,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
 
@@ -943,7 +944,7 @@ export function openDev(
               admissionPrincipal === who.id &&
               typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
             ...(evidence ? { evidence: 'signed-pair-v1' } : {}),
-            ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1' } : {}),
+            ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1', revokeOutcome: 'terminal-launch-v1' } : {}),
             exactStartReceipt: true,
             terminalReceipt: true,
             ...(ordered && { controlFence: 'server-cas-v1' }),
@@ -1077,11 +1078,7 @@ export function openDev(
     if (ordered && action === 'reconciliation-arm' && method === 'POST' && ![...params].length)
       return [200, { control: ordered.arm(devId, who, b) }];
     if (ordered && action === 'reconciliation-revoke' && method === 'POST' && ![...params].length)
-      return tx(() => {
-        const control = ordered.revoke(devId, who, b);
-        if (control.state === 'revoked') launch.revoke(devId, b.claimIdentity);
-        return [200, { control }];
-      }, true);
+      return [200, { control: ordered.revoke(devId, who, b) }];
     if (ordered && action === 'reconciliation-control' && method === 'GET' && one('claimIdentity'))
       return [200, { control: ordered.read(devId, who, params.get('claimIdentity')) }];
     if (action === 'reconciliation-fence' && method === 'GET' && one('claimIdentity'))

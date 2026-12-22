@@ -22,11 +22,13 @@ const options = {
 };
 const conflict = { status: 409 };
 
-for (const mode of ['unused', 'early', 'current'])
+for (const mode of ['unused', 'early', 'current', 'unknown'])
   test('Общий допуск Pack, разрешение использовано — ' + mode, async (t) => {
-    const consumed = mode !== 'unused';
+    const consumed = mode === 'early' || mode === 'current';
     const dir = await mkdtemp(join(tmpdir(), 'pack-launch-'));
     const old = openDev(dir);
+    const peer = openDev(dir, { ...options, ordinaryLaunchControl: false });
+    t.after(() => peer.close());
     let current = openDev(dir, options);
     t.after(async () => {
       old.close();
@@ -151,8 +153,60 @@ for (const mode of ['unused', 'early', 'current'])
       generation: queueClaim.generation,
       queueId: queueClaim.id,
     };
-    assert.equal((await post(endpoint + 'reconciliation-revoke', stop)).control.state, 'revoked');
+    const revoke = async (connection = current) =>
+      (await post(endpoint + 'reconciliation-revoke', stop, controller, connection)).control;
+    const read = async (connection = current) =>
+      (
+        await connection.route(
+          'GET',
+          ['tasks', String(task.id), 'reconciliation-control'],
+          new URLSearchParams({ claimIdentity }),
+          {},
+          controller,
+        )
+      )[1].control;
+    const arm = async () =>
+      (
+        await post(endpoint + 'reconciliation-arm', {
+          ...stop,
+          completionId: binding.completionId,
+          fence: binding.fence,
+        })
+      ).control;
+    const outcome = (state, launchState) => ({
+      state,
+      terminal: 'revoked',
+      launch: { state: launchState, claimIdentity, invocation },
+    });
+    const unknown = { state: 'unknown', terminal: 'revoked', launch: { state: 'unknown' } };
+    const expected =
+      mode === 'unknown' ? unknown : consumed ? outcome('stop-pending', 'consumed') : outcome('revoked', 'unused');
+    if (mode === 'unknown') db.prepare("update ordinary_launch set receipt='{}' where claim=?").run(claimIdentity);
+    // Два соединения. До расхода отзыв не даёт выполнить отложенный запрос.
+    // После расхода даже соединение v2 должно увидеть незакрытый запуск v3.
+    if (mode === 'unused') {
+      db.exec(`create trigger fail_close before update of closed on ordinary_launch
+        begin select raise(abort,'Сбой закрытия запуска'); end`);
+      await assert.rejects(revoke(peer), /Сбой закрытия запуска/);
+      assert.deepEqual(await read(), { state: 'unarmed' });
+      assert.equal(db.prepare('select closed from ordinary_launch where claim=?').get(claimIdentity).closed, null);
+      db.exec('drop trigger fail_close');
+    }
+    assert.deepEqual(await revoke(peer), expected);
+    assert.deepEqual(await read(), expected);
     await assert.rejects(launch(), conflict);
+    current.close();
+    current = openDev(dir, options);
+    assert.deepEqual(await read(), expected);
+    assert.deepEqual(await revoke(), expected);
+    assert.deepEqual(await arm(), expected);
+    assert.deepEqual(await read(peer), expected);
+    assert.equal(current.getTask(task.id).status, 'doing');
+    if (mode === 'unknown') {
+      assert.equal(db.prepare('select closed from ordinary_launch where claim=?').get(claimIdentity).closed, null);
+      await assert.rejects(post(endpoint + 'start', { takeover: true, branch: 'feat/other' }, admin, old), conflict);
+      return;
+    }
     const body = { takeover: true, branch: 'feat/other' };
     if (consumed) {
       await assert.rejects(post(endpoint + 'start', body, admin, old), conflict);
@@ -164,7 +218,11 @@ for (const mode of ['unused', 'early', 'current'])
       } else {
         ledger.confirmStopped(binding);
         ledger.confirmStopped(binding);
+        const stopped = outcome('stopped', 'stopped');
+        assert.deepEqual(await read(), stopped);
+        assert.deepEqual(await revoke(), stopped);
         assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
+        assert.deepEqual(await read(), stopped);
       }
     } else assert.equal((await post(endpoint + 'start', body, admin, old)).task.branch, body.branch);
   });
@@ -417,7 +475,9 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
   await assert.rejects(publish({}), { status: 404 });
   pack.close();
   pack = openDev(dir, paired);
-  assert.equal((await send('GET', 'worker/reconciliation-capability')).reconciliation.evidence, 'signed-pair-v1');
+  const { reconciliation } = await send('GET', 'worker/reconciliation-capability');
+  assert.equal(reconciliation.evidence, 'signed-pair-v1');
+  assert.equal(reconciliation.revokeOutcome, 'terminal-launch-v1');
   const invocation = randomUUID(),
     claimIdentity = randomUUID();
   const queueClaim = { id: randomUUID(), generation: task.queueGeneration, attempt: 1, claimIdentity };
@@ -844,6 +904,11 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
     excluded = true;
     const receipt = await finish();
     assert.deepEqual(await finish(), receipt);
+    const { completionId, fence, ...stop } = intent;
+    assert.deepEqual((await post(path + 'reconciliation-revoke', stop)).control, {
+      state: 'committed',
+      receipt: receipt.receipt,
+    });
     assert.equal((await send('GET', 'tasks/' + task.id)).task.status, 'review');
     return;
   }

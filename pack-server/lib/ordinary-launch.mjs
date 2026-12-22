@@ -146,9 +146,47 @@ export function openOrdinaryLaunch(db, enabled) {
       // Откат статуса или квитанции откатит и освобождение.
       db.prepare("update ordinary_launch set closed='committed' where claim=?").run(row.claim);
     },
-    revoke(id, claim) {
-      if (active(id)?.claim === claim)
-        db.prepare("update ordinary_launch set closed='unused' where claim=? and consumed=0").run(claim);
+    // История конкретной попытки нужна и после смены назначения. Старое соединение
+    // v2 также обязано заметить запись v3, появившуюся после открытия базы.
+    revocation(control, matches, first) {
+      const { task_id: id, start_identity: claimIdentity, principal } = control;
+      const unknown = { state: 'unknown', terminal: 'revoked', launch: { state: 'unknown' } };
+      // В смешанной базе отсутствие записи не доказывает, что разрешение не выдавалось.
+      if (!exists.get()) return enabled ? unknown : { state: 'revoked' };
+      const row = db.prepare('select * from ordinary_launch where claim=?').get(claimIdentity);
+      if (
+        !row ||
+        row.task_id !== id ||
+        row.principal !== principal ||
+        !uuid(row.invocation) ||
+        !Number.isSafeInteger(row.consumed) ||
+        row.consumed < 0
+      )
+        return unknown;
+      let start;
+      try {
+        start = JSON.parse(row.receipt);
+      } catch {
+        return unknown;
+      }
+      if (start?.devId !== id || start.claimIdentity !== claimIdentity || !matches(start)) return unknown;
+      const outcome = (state, launchState) => ({
+        state,
+        terminal: 'revoked',
+        launch: { state: launchState, claimIdentity, invocation: row.invocation },
+      });
+      if (row.consumed > 0) {
+        if (row.closed === null) return outcome('stop-pending', 'consumed');
+        if (row.closed === 'stopped') return outcome('stopped', 'stopped');
+        return unknown;
+      }
+      if (first && row.closed === null) {
+        const closed = db
+          .prepare("update ordinary_launch set closed='unused' where claim=? and consumed=0 and closed is null")
+          .run(claimIdentity);
+        if (closed.changes !== 1) conflict();
+      } else if (first || row.closed !== 'unused') return unknown;
+      return outcome('revoked', 'unused');
     },
   };
 }

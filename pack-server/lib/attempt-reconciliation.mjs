@@ -73,6 +73,7 @@ export function openAttemptReconciliation({
   getFreshSnapshot,
   verifyAuthority,
   verifyAdmissionExclusion,
+  launchRevocation,
   orderedControl = false,
 }) {
   // An explicit server-side authority implementation is required even in a fixture.
@@ -159,10 +160,15 @@ export function openAttemptReconciliation({
     if (row && (row.principal !== who.id || row.claim_digest !== claimDigest(id, b))) throw conflict();
     return row;
   }
-  function controlView(row) {
+  function controlView(row, firstRevoke = false) {
     const prior = getAttemptReceipt.get(row.task_id, row.start_identity);
     if (prior) return { state: 'committed', receipt: publicReceipt(prior) };
-    if (row.revoked_at !== null) return { state: 'revoked' };
+    if (row.revoked_at !== null)
+      return launchRevocation(
+        row,
+        (start) => claimDigest(row.task_id, { ...start, baseRev: start.committedRev }) === row.claim_digest,
+        firstRevoke,
+      );
     if (row.completion_id === null) return { state: 'unarmed' };
     if (row.expires_at <= Date.now()) return { state: 'expired', completionId: row.completion_id };
     return { state: 'armed', completionId: row.completion_id, expiresAt: row.expires_at };
@@ -200,14 +206,16 @@ export function openAttemptReconciliation({
       // does not mutate an already committed transition or make the client report it revoked.
       if (getAttemptReceipt.get(id, b.claimIdentity) || row.revoked_at !== null) return controlView(row);
       controlRevoke.run(now, id, b.claimIdentity);
-      return controlView(controlGet.get(id, b.claimIdentity));
+      return controlView(controlGet.get(id, b.claimIdentity), true);
     }, true);
   }
   function readControl(id, who, claimIdentity) {
     if (!pos(id) || !workerPrincipal(who) || !uuid(claimIdentity)) throw missing();
-    const row = controlGet.get(id, claimIdentity);
-    if (!row || row.principal !== who.id) throw missing();
-    return controlView(row);
+    return tx(() => {
+      const row = controlGet.get(id, claimIdentity);
+      if (!row || row.principal !== who.id) throw missing();
+      return controlView(row);
+    });
   }
   function requireGuard(id, who, b, payloadDigest) {
     // A v1 connection opened before another producer enabled the guard must still honor
