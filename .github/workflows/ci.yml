@@ -21,7 +21,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: find pack-server ocw-server maintenance test -name '*.mjs' -exec node --check {} \;
       - run: for file in pack-server/deploy/install.sh ocw-server/deploy/install.sh maintenance/deploy/install.sh; do bash -n "$file"; done
-      - run: node --test test/standalone-build.test.mjs test/ocw-proxy.test.mjs
+      - run: node --test test/standalone-build.test.mjs test/ocw-proxy.test.mjs test/generated-retention.test.mjs test/generated-storage.test.mjs test/generated-races.test.mjs
       - run: bash test/standalone-release.sh
       - run: bash test/verify-core-dev-refs.sh
   executor-control:

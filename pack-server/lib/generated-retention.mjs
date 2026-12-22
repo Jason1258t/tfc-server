@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash } from 'node:crypto';
 
-// План не является разрешением на удаление: сервер пока не предоставляет общий барьер GC.
+// Чистая политика: разрешение на изменение выдаёт storage controller под общим барьером.
 export function planGeneratedRetention({
   builds,
   current,
@@ -14,73 +14,56 @@ export function planGeneratedRetention({
     if (!id) return;
     reasons.set(id, [...(reasons.get(id) ?? []), reason]);
   };
-  protect(current, "current");
-  protect(
-    history?.find((entry) => entry.id && entry.id !== current)?.id,
-    "activation-rollback",
-  );
-  pinned.forEach((id) => protect(id, "pinned"));
-  inputs.forEach((id) => protect(id, "active-or-queued-input"));
+  protect(current, 'current');
+  protect(history?.findLast((entry) => entry.id && entry.id !== current)?.id, 'activation-rollback');
+  pinned.forEach((id) => protect(id, 'pinned'));
+  inputs.forEach((id) => protect(id, 'active-or-queued-input'));
   const ids = new Set();
   for (const build of builds) {
-    if (ids.has(build.id)) throw new Error("Повторяющийся ID сборки");
+    if (ids.has(build.id)) throw new Error('Повторяющийся ID сборки');
     ids.add(build.id);
   }
-  const completed = builds.filter(
-    (b) =>
-      b.verifiedTerminal === true && Number.isFinite(Date.parse(b.completedAt)),
-  );
+  const completed = builds.filter((b) => b.verifiedTerminal === true && Number.isFinite(Date.parse(b.completedAt)));
   // Три distinct ID включают current, даже если его время старше остальных.
   const recent = new Set(current ? [current] : []);
   for (const b of [...completed].sort(
-    (a, b) =>
-      Date.parse(b.completedAt) - Date.parse(a.completedAt) ||
-      a.id.localeCompare(b.id),
+    (a, b) => Date.parse(b.completedAt) - Date.parse(a.completedAt) || a.id.localeCompare(b.id),
   )) {
     if (recent.size >= 3) break;
     recent.add(b.id);
   }
-  recent.forEach((id) => protect(id, "recent"));
+  recent.forEach((id) => protect(id, 'recent'));
   const globalHold =
-    !referencesComplete ||
-    !current ||
-    !Array.isArray(history) ||
-    !history.some((e) => e.id !== current);
+    !referencesComplete || !current || !Array.isArray(history) || !history.some((e) => e.id !== current);
   const entries = builds
     .map((b) => {
       const holds = [...(reasons.get(b.id) ?? [])];
-      if (globalHold) holds.push("incomplete-reference-evidence");
-      if (!completed.includes(b)) holds.push("unknown-terminal-result");
-      if (b.verifiedManifest !== true || b.exclusiveOwnership !== true)
-        holds.push("unverified-ownership-or-manifest");
-      if (!Number.isSafeInteger(b.allocatedBytes) || b.allocatedBytes < 0)
-        holds.push("unknown-allocated-bytes");
+      if (globalHold) holds.push('incomplete-reference-evidence');
+      if (!completed.includes(b)) holds.push('unknown-terminal-result');
+      if (b.verifiedManifest !== true || b.exclusiveOwnership !== true) holds.push('unverified-ownership-or-manifest');
+      if (!Number.isSafeInteger(b.allocatedBytes) || b.allocatedBytes < 0) holds.push('unknown-allocated-bytes');
       return {
         id: b.id,
         manifestSha256: b.manifestSha256 ?? null,
         allocatedBytes: b.allocatedBytes ?? null,
-        action: holds.length ? "hold" : "candidate",
+        action: holds.length ? 'hold' : 'candidate',
         reasons: holds,
-        historicalApiImpact:
-          "После отдельного purge generated GET вернёт 404; source GET сохраняется",
+        historicalApiImpact: 'В карантине generated GET вернёт 404 до restore; purge необратим; source GET сохраняется',
       };
     })
     .sort((a, b) => a.id.localeCompare(b.id));
   const plan = {
     version: 1,
-    mode: "dry-run",
+    mode: 'dry-run',
     applyAllowed: false,
-    blockedBy:
-      "Нет общего request/job/activation/GC барьера и отдельной приёмки",
+    blockedBy: 'Чистый план не разрешает изменение хранилища',
     targetDistinctBuilds: 3,
     entries,
-    candidateAllocatedBytes: entries
-      .filter((e) => e.action === "candidate")
-      .reduce((n, e) => n + e.allocatedBytes, 0),
+    candidateAllocatedBytes: entries.filter((e) => e.action === 'candidate').reduce((n, e) => n + e.allocatedBytes, 0),
     bytesReclaimed: 0,
   };
   return {
     ...plan,
-    sha256: createHash("sha256").update(JSON.stringify(plan)).digest("hex"),
+    sha256: createHash('sha256').update(JSON.stringify(plan)).digest('hex'),
   };
 }

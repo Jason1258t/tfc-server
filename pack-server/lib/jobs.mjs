@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { HttpError, readJson, writeJsonAtomic } from './util.mjs';
+import { durableJson, writeGeneratedReceipt } from './generated-evidence.mjs';
 
 const JOB_ID_RE = /^j\d{8}-\d{6}-[0-9a-f]{4}$/;
 export const PARTS = ['mods', 'kubejs', 'config', 'quests', 'world'];
@@ -23,7 +24,19 @@ export const PUBLISH = ['none', 'dry-run', 'live'];
 
 export function openJobs(
   dataDir,
-  { repoDir, scripts, workerFile, packRoot, managedRepo, repoUrl, repoBranch, heapMb, timeoutMs },
+  {
+    repoDir,
+    scripts,
+    workerFile,
+    packRoot,
+    managedRepo,
+    repoUrl,
+    repoBranch,
+    heapMb,
+    timeoutMs,
+    generatedGate,
+    minFreeBytes = 0,
+  },
 ) {
   const jobsDir = path.join(dataDir, 'jobs');
   fs.mkdirSync(jobsDir, { recursive: true });
@@ -33,7 +46,13 @@ export function openJobs(
   const jobs = new Map();
   for (const n of fs.readdirSync(jobsDir)) {
     // .spec.json — копия для процесса (state «running»): прочитанная как задание, она затирала настоящее
-    if (!/^j.*\.json$/.test(n) || n.endsWith('.result.json') || n.endsWith('.spec.json')) continue;
+    if (
+      !/^j.*\.json$/.test(n) ||
+      n.endsWith('.result.json') ||
+      n.endsWith('.spec.json') ||
+      n.endsWith('.generated.json')
+    )
+      continue;
     try {
       const j = JSON.parse(fs.readFileSync(path.join(jobsDir, n), 'utf8'));
       if (j.state === 'running' || j.state === 'queued') {
@@ -54,7 +73,8 @@ export function openJobs(
   let draining = false;
   let accepting = 0;
 
-  const save = (j) => writeJsonAtomic(file(j.id, '.json'), j);
+  const leases = new Map();
+  const save = (j) => durableJson(file(j.id, '.json'), j);
   const appendLog = (j, text) => fs.appendFileSync(file(j.id, '.log'), text);
 
   function newId() {
@@ -165,7 +185,11 @@ export function openJobs(
           env: {
             ...process.env,
             ...(runtime
-              ? { TFC_SCRIPTS_DIR: runtime.root, TFC_SCRIPTS_VERSION: runtime.version, TFC_PACK_ROOT: packRoot }
+              ? {
+                  TFC_SCRIPTS_DIR: runtime.root,
+                  TFC_SCRIPTS_VERSION: runtime.version,
+                  TFC_PACK_ROOT: packRoot,
+                }
               : { PACK_LEGACY_SITE_CHECKOUT: '1' }),
             TFC_NICK: `${j.by} (сервер сборки)`,
             NODE_NO_WARNINGS: '1',
@@ -203,6 +227,7 @@ export function openJobs(
     try {
       await prepareRepo(j);
       j.result = await runWorker(j);
+      if (j.kind === 'build') await writeGeneratedReceipt(dataDir, j);
       j.state = 'done';
     } catch (e) {
       j.state = 'failed';
@@ -212,6 +237,8 @@ export function openJobs(
     j.finishedAt = new Date().toISOString();
     await save(j);
     console.log(`${j.state === 'done' ? '✓' : '✗'} задание ${j.id}: ${j.state}${j.error ? ` — ${j.error}` : ''}`);
+    leases.get(j.id)?.();
+    leases.delete(j.id);
     running = null;
     setImmediate(pump);
   }
@@ -220,6 +247,11 @@ export function openJobs(
     /** Поставить задание в очередь; повтор такого же, ещё не начатого, не дублируется */
     async enqueue({ kind, snapshot, parts = [], pull = false, publish = 'none', allowRemovals = false, by }) {
       if (draining) throw new HttpError(503, 'Сервер ожидает завершения заданий перед остановкой');
+      if (minFreeBytes > 0) {
+        const disk = fs.statfsSync(dataDir);
+        if (disk.bavail * disk.bsize < minFreeBytes)
+          throw new HttpError(507, 'На диске мало места для generated build/publish');
+      }
       if (!['build', 'publish'].includes(kind)) throw new HttpError(400, 'kind — build или publish');
       if (!Array.isArray(parts) || parts.some((p) => !PARTS.includes(p)))
         throw new HttpError(400, `parts — из ${PARTS.join(', ')}`);
@@ -246,6 +278,8 @@ export function openJobs(
         state: 'queued',
         createdAt: new Date().toISOString(),
       };
+      const release = generatedGate?.enter(`job:${j.id}:${snapshot}`);
+      if (release) leases.set(j.id, release);
       jobs.set(j.id, j);
       accepting++;
       try {
@@ -294,6 +328,8 @@ export function openJobs(
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     },
+
+    generatedReferences: () => ({ accepting, jobs: structuredClone([...jobs.values()]) }),
 
     busy: () => ({ running: running?.id ?? null, queued: queue.map((q) => q.id) }),
   };
