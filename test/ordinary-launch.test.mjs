@@ -1,3 +1,4 @@
+import { exerciseWrittenClosureHttp } from './authority-closure-http-check.mjs';
 import { exerciseWrittenClosure } from './authority-closure-check.mjs';
 import { exerciseAuthorityReceipt } from './authority-receipt-check.mjs';
 import { admittedStart } from '../pack-server/lib/task-admission.mjs';
@@ -1338,6 +1339,14 @@ async function checkPair(
       paired,
       expected: writtenClosure,
     });
+    await exerciseWrittenClosureHttp({
+      dir,
+      id: task.id,
+      kind: 'stopped',
+      request: closureRequest,
+      completionId: binding.completionId,
+      expected: writtenClosure,
+    });
     await assert.rejects(stopPublish({ ...secondStop, signature: firstStop.signature }), conflict);
     return;
   }
@@ -1421,8 +1430,8 @@ async function checkPair(
       auditDb.close();
     }
     const receipt = await finish();
-    if (split)
-      exerciseWrittenClosure({
+    if (split) {
+      const terminalClosure = exerciseWrittenClosure({
         dir,
         id: task.id,
         kind: 'terminal',
@@ -1442,6 +1451,15 @@ async function checkPair(
         completionId: binding.completionId,
         paired,
       });
+      await exerciseWrittenClosureHttp({
+        dir,
+        id: task.id,
+        kind: 'terminal',
+        request: terminalClosure.verifiedRequest,
+        completionId: binding.completionId,
+        expected: terminalClosure,
+      });
+    }
 
     assert.deepEqual(await finish(), receipt);
     if (split) {

@@ -55,18 +55,22 @@ test('Приватная конфигурация и неверный канон
     canonicalReceiptSha256: 'b'.repeat(64),
   };
   let response = base;
-  t.mock.method(
-    globalThis,
-    'fetch',
-    async () =>
-      new Response(JSON.stringify({ ...response, verifiedReceiptSha256: hash(canonicalReceiptJson(response)) })),
-  );
+  t.mock.method(globalThis, 'fetch', async () => {
+    const wire = JSON.parse(JSON.stringify(response));
+    return new Response(
+      JSON.stringify({
+        ...wire,
+        [wire.kind === 'consumed' ? 'verifiedReceiptSha256' : 'closureReceiptSha256']: hash(canonicalReceiptJson(wire)),
+      }),
+    );
+  });
   const store = openTaskStoreTfc({
     packBase: 'http://127.0.0.1:1',
     packToken: 'fixture-ordinary',
     authorityTokenFile: upstreamFile,
   });
   assert.equal((await store.readAuthority('tfc:pack/pack:1', 'consumed', request)).taskRef, 'tfc:pack/pack:1');
+  assert.deepEqual(authorityReadCapability(store).kinds, ['consumed', 'stopped', 'terminal']);
   for (const malformed of [
     { ...base, unexpected: true },
     { ...base, taskId: 2 },
@@ -81,6 +85,85 @@ test('Приватная конфигурация и неверный канон
       store.readAuthority('tfc:pack/pack:1', 'consumed', request),
       (e) => e.status === 409 && !e.message.includes('invalid DER') && !e.message.includes(upstream),
     );
+  }
+  const completionId = randomUUID();
+  const closure = {
+    schema: 1,
+    kind: 'stopped',
+    taskId: 1,
+    startReceipt: {
+      schema: 1,
+      state: 'current',
+      holder: 'ocworker',
+      devId: 1,
+      claimIdentity: request.claimIdentity,
+      project: request.project,
+      queueId: request.queueId,
+      generation: request.generation,
+      attempt: request.attempt,
+      committedRev: request.expectedRev + 1,
+    },
+    verifiedRequest: request,
+    stateVersion: 1,
+    completionId,
+    controllerSpkiDerBase64: base.controllerSpkiDerBase64,
+    controllerSpkiSha256: base.controllerSpkiSha256,
+    closureProofSha256: 'c'.repeat(64),
+    terminalReceipt: null,
+  };
+  response = closure;
+  assert.equal(
+    (await store.readAuthority('tfc:pack/pack:1', 'stopped', request, completionId)).completionId,
+    completionId,
+  );
+  for (const malformed of [
+    { ...closure, completionId: randomUUID() },
+    { ...closure, taskId: 2 },
+    { ...closure, extra: true },
+    { ...closure, startReceipt: { ...closure.startReceipt, claimIdentity: randomUUID() } },
+    ...[
+      { schema: 2 },
+      { state: 'started' },
+      { holder: 'other' },
+      { extra: true },
+      { generation: 1.5 },
+      { committedRev: Number.MAX_SAFE_INTEGER + 1 },
+      { holder: undefined },
+    ].map((patch) => ({ ...closure, startReceipt: { ...closure.startReceipt, ...patch } })),
+  ]) {
+    response = malformed;
+    await assert.rejects(store.readAuthority('tfc:pack/pack:1', 'stopped', request, completionId), { status: 409 });
+  }
+  const terminal = {
+    ...closure,
+    kind: 'terminal',
+    terminalReceipt: {
+      schema: 1,
+      devId: 1,
+      completionId,
+      intentDigest: 'd'.repeat(64),
+      committedRev: request.expectedRev + 2,
+      status: 'review',
+      recordedAt: 12345,
+    },
+  };
+  response = terminal;
+  assert.equal((await store.readAuthority('tfc:pack/pack:1', 'terminal', request, completionId)).kind, 'terminal');
+  for (const patch of [
+    { schema: 2 },
+    { extra: true },
+    { intentDigest: 'invalid' },
+    { committedRev: request.expectedRev + 1 },
+    { committedRev: 1.5 },
+    { recordedAt: 0 },
+    { recordedAt: Number.MAX_SAFE_INTEGER + 1 },
+    { status: 'done' },
+    { devId: 2 },
+    { completionId: randomUUID() },
+    { intentDigest: undefined },
+  ]) {
+    response = { ...terminal, terminalReceipt: { ...terminal.terminalReceipt, ...patch } };
+    await assert.rejects(store.readAuthority('tfc:pack/pack:1', 'terminal', request, completionId), { status: 409 });
   }
 });
 
@@ -149,6 +232,10 @@ for (const enabled of [false, true])
         headers: { [TASK_AUTHORITY_HEADER]: 'Bearer ' + token, 'content-type': 'application/json', ...headers },
         body: JSON.stringify({ schema: 1, request: { project: 'pack' } }),
       });
+    assert.equal(
+      (await call({}, target.replace('verified-consume-receipt', 'verified-closure-receipt'))).status,
+      enabled ? 422 : 404,
+    );
     const response = await call();
     assert.equal(response.status, enabled ? 422 : 404);
     assert.equal(response.headers.get('cache-control'), 'no-store');

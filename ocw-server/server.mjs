@@ -255,14 +255,24 @@ async function handle(req, res) {
       ].some((h) => Object.hasOwn(req.headers, h))
     )
       throw new HttpError(403, 'Смешанные полномочия');
-    const ref = taskAuthority.authorize(req);
+    const { ref, closure } = taskAuthority.authorize(req);
     if (typeof taskStore.readAuthority !== 'function')
       throw new HttpError(422, 'Источник задач не поддерживает чтение квитанций');
     const body = await readJsonBody(req, 16384);
-    if (!body || Object.keys(body).sort().join(',') !== 'request,schema' || body.schema !== 1)
+    if (
+      !body ||
+      Object.keys(body).sort().join(',') !== (closure ? 'completionId,kind,request,schema' : 'request,schema') ||
+      body.schema !== 1
+    )
       throw new HttpError(400, 'Неверный запрос проверки квитанции');
+    if (closure && !['stopped', 'terminal'].includes(body.kind)) throw new HttpError(400, 'Неверный вид завершения');
     taskAuthority.checkRequest(body);
-    const result = await taskStore.readAuthority(ref, 'consumed', body.request);
+    const result = await taskStore.readAuthority(
+      ref,
+      closure ? body.kind : 'consumed',
+      body.request,
+      closure ? body.completionId : undefined,
+    );
     res.setHeader('Task-Service-Version', 'v1');
     return json(res, 200, result);
   }

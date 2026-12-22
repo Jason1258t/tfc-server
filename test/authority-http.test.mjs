@@ -61,6 +61,16 @@ for (const enabled of [false, true])
       assert.equal(result.status, enabled ? status : 404);
       assert.equal(result.cache, 'no-store');
     }
+    assert.equal(
+      (
+        await request(
+          '/task-authority/v1/tasks/1/verified-closure-receipt',
+          { [AUTHORITY_HEADER]: 'Bearer ' + token, 'content-type': 'application/json' },
+          'POST',
+        )
+      ).status,
+      enabled ? 400 : 404,
+    );
     if (enabled) {
       await assert.rejects(bootAuthorityFixture(dir, file, 'http://127.0.0.1:1'), /Изолированный Pack не запустился/);
       assert.ok(openAuthorityHttp(file));

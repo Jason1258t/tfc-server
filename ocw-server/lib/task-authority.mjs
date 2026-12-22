@@ -7,7 +7,7 @@ const fail = (status) => {
 };
 export function authorityReadCapability(store) {
   return typeof store.readAuthority === 'function'
-    ? { protocol: 'task-authority/v1', kinds: ['consumed'] }
+    ? { protocol: 'task-authority/v1', kinds: store.authorityReadKinds ?? ['consumed'] }
     : 'unsupported';
 }
 export function openTaskAuthority(filename) {
@@ -34,7 +34,7 @@ export function openTaskAuthority(filename) {
     id: c.id,
     tokenSha256: c.tokenSha256,
     authorize(req) {
-      const m = /^\/task-authority\/v1\/tasks\/([^/?]+)\/verified-consume-receipt$/.exec(req.url);
+      const m = /^\/task-authority\/v1\/tasks\/([^/?]+)\/verified-(consume|closure)-receipt$/.exec(req.url);
       if (!m) fail(404);
       if (req.method !== 'POST') fail(405);
       const entries = req.headersDistinct[TASK_AUTHORITY_HEADER];
@@ -50,7 +50,7 @@ export function openTaskAuthority(filename) {
         fail(400);
       }
       if (!ref || encodeURIComponent(ref) !== m[1] || ref.length > 512) fail(400);
-      return ref;
+      return { ref, closure: m[2] === 'closure' };
     },
     checkRequest(body) {
       if (body?.request?.project !== c.project) fail(403);

@@ -27,7 +27,7 @@ export function openAuthorityHttp(filename) {
     principal,
     tokenSha256: c.tokenSha256,
     authorize(req) {
-      const verified = /^\/task-authority\/v1\/tasks\/([1-9]\d*)\/verified-consume-receipt$/.exec(req.url);
+      const verified = /^\/task-authority\/v1\/tasks\/([1-9]\d*)\/verified-(consume|closure)-receipt$/.exec(req.url);
       const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
       const match = new RegExp(
         '^/task-authority/v1/tasks/([1-9]\\d*)/consume-receipt\\?claimIdentity=(' +
@@ -51,7 +51,11 @@ export function openAuthorityHttp(filename) {
       if (verified) {
         if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) deny(415);
         return {
-          parts: ['tasks', verified[1], 'authority-verified-consume-receipt'],
+          parts: [
+            'tasks',
+            verified[1],
+            verified[2] === 'closure' ? 'authority-verified-closure-receipt' : 'authority-verified-consume-receipt',
+          ],
           params: new URLSearchParams(),
           post: true,
         };

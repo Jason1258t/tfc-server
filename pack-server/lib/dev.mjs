@@ -9,6 +9,7 @@
  */
 import { readAuthorityConsumeReceipt } from './authority-consume-receipt.mjs';
 import { verifiedConsumeReceipt } from './verified-consume-receipt.mjs';
+import { readAuthorityClosureReceipt } from './authority-closure-receipt.mjs';
 import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
@@ -1568,7 +1569,10 @@ export function openDev(
    * иначе имя ключа.
    */
   async function route(method, parts, params, body, who) {
-    if (parts[0] === 'tasks' && parts[2] === 'authority-verified-consume-receipt') {
+    if (
+      parts[0] === 'tasks' &&
+      ['authority-verified-consume-receipt', 'authority-verified-closure-receipt'].includes(parts[2])
+    ) {
       if (!authorityReceiptPrincipal) throw new HttpError(404, 'Маршрут не найден');
       if (who?.via !== 'key' || who.role !== 'authority' || who.id !== authorityReceiptPrincipal)
         throw new HttpError(403, 'Нужен отдельный ключ чтения квитанций');
@@ -1580,6 +1584,20 @@ export function openDev(
         !Number.isSafeInteger(Number(parts[1]))
       )
         throw new HttpError(400, 'Неверный запрос проверки квитанции');
+      if (parts[2] === 'authority-verified-closure-receipt') {
+        if (!body || Object.keys(body).sort().join(',') !== 'completionId,kind,request,schema')
+          throw new HttpError(400, 'Неверный запрос исторического завершения');
+        return [
+          200,
+          readAuthorityClosureReceipt(
+            db,
+            Number(parts[1]),
+            body.kind,
+            { schema: body.schema, request: body.request, completionId: body.completionId },
+            who,
+          ),
+        ];
+      }
       return [200, verifiedConsumeReceipt(db, Number(parts[1]), body, who.id)];
     }
     if (parts[0] === 'tasks' && parts[2] === 'authority-consume-receipt') {

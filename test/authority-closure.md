@@ -2,9 +2,9 @@
 
 `readAuthorityClosureReceipt(db, taskId, kind, {schema:1,request,completionId}, who)` is an internal
 read-only source seam. Kinds are stopped and terminal. `who` must be a dedicated key/authority identity;
-its ID must differ from the three historical pair roles. This module has no HTTP registration,
-TaskService adapter capability, producer, root permit/release operation or activation option.
-Configured upstream project restrictions remain the responsibility of any future private transport.
+its ID must differ from the three historical pair roles. The module itself creates no producer or root
+permit/release operation. Existing default-off private authority transports expose it as a bounded read
+with the same configured project restrictions; enabling the paired execution bootstrap is separate.
 
 One SQLite SAVEPOINT snapshot reads existing canonical tables only. It never creates or migrates tables.
 The immutable start is read from ordinary_launch.receipt and authenticated start/consume pair statements,
@@ -56,3 +56,26 @@ current evidence keys, replaces only latest-start/current-task context and requi
 Stopped cases repeat after their real witness TTL elapsed, including the fixture's existing historical ACK.
 After a successful read, separately labeled negative SQL corruptions must hold and are rolled back.
 This covers actual local writer→reader compatibility; it does not register a closure HTTP endpoint or producer.
+
+## Private closure HTTP and TaskService adapter
+
+The existing private authority transport accepts exact bounded POST
+`/task-authority/v1/tasks/:id/verified-closure-receipt` on Pack and
+`/task-authority/v1/tasks/<encodeURIComponent(TaskRef)>/verified-closure-receipt` on OCW.
+The exact body is `{schema:1,kind:'stopped'|'terminal',request,completionId}`. There are no query aliases,
+normalization fallbacks or ordinary credential rights. The same dedicated headers, per-project private
+credentials, no-store responses, redirect refusal and bounded request/response transport apply.
+An unset private transport remains404; stores without authority reads remain422 without changing storage.
+
+Pack returns the exact canonical reader response. The TFC adapter verifies its exact12-field shape,
+closureReceiptSha256, canonical Ed25519 SPKI, requested kind/completion/full request, TaskRef→taskId
+mapping and historical start linkage. Consumed and closure share the same response JSON/SPKI verifier.
+The adapter returns exactly schema, protocol, kind, taskRef, taskId, verifiedRequest, stateVersion,
+completionId, controllerSpkiDerBase64, controllerSpkiSha256, closureProofSha256 and
+canonicalClosureReceiptSha256. No Pack scope or terminal/current-task summary is sent to the producer.
+
+A configured TFC adapter advertises consumed/stopped/terminal authorityRead kinds as source capability,
+not installed readiness. The actual HTTP fixture reads real committed writer closures through actual
+Pack and OCW servers, including stopped evidence already expired and a replaced latest-start context.
+It checks exact normalized equality, body/mapping/completion/kind/project/auth failures and default-off/
+unsupported behavior. No release producer, root lane release or operational activation is performed.

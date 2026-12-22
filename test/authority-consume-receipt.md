@@ -89,8 +89,8 @@ profileId, branch and invocation, optionally plus note. Absence and empty note a
 trim/coalescing. A bounded execution profile may separately require nonempty frozen note.
 The read helper recomputes the original admission digest through the same extracted pure function
 used by admission writes, with the authenticated historical pair owner. No new ledger is created.
-POST here is a bounded read, not general write permission. It verifies consumed only; stopped and
-terminal authority receipts are unsupported by this interface.
+POST here is a bounded read, not general write permission. This consumed endpoint verifies consumed only; stopped and terminal use the separate
+[verified closure endpoint](authority-closure.md#private-closure-http-and-taskservice-adapter).
 
 OCW exposes the backend-neutral path
 `POST /task-authority/v1/tasks/<encodeURIComponent(TaskRef)>/verified-consume-receipt`.
@@ -110,7 +110,7 @@ controllerSpkiDerBase64,controllerSpkiSha256,canonicalProofSha256,canonicalRecei
 Producer code does not interpret Pack scope arrays or construct devId URLs. It trusts its explicitly
 selected authenticated TaskService authority. No fallback to ordinary Pack credentials or another store exists.
 
-Optional `may.authorityRead` advertises the configured adapter implementation with consumed kind only;
+Optional `may.authorityRead` advertises the configured adapter implementation with consumed/stopped/terminal kinds;
 it is not an upstream readiness or installed-version claim. Builtin SQLite/Supabase/compatible remain
 unsupported without changing storage. Actual upstream refusal/unavailability remains a refusal.
 The integration fixture runs real OCW gateway → real Pack → committed paired database, covering absent,
