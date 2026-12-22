@@ -134,12 +134,19 @@ export function pingPongFrame({ opcode = OPCODE.PING, payload = Buffer.alloc(0),
  *
  * @returns {object} { feed(buffer) → Frame[], remainder() }
  */
-export function createFrameDecoder() {
+export function createFrameDecoder(capacity = 0) {
+  // Большие кадры статистики не должны копировать весь накопленный префикс при каждом чтении TLS.
+  const storage = capacity ? Buffer.allocUnsafe(capacity) : null;
   let buffer = Buffer.alloc(0);
 
   /** Получить фреймы из накопленных байт. Можно вызывать многократно. */
   function feed(chunk) {
-    if (chunk) buffer = Buffer.concat([buffer, chunk]);
+    if (chunk && storage) {
+      if (buffer.length + chunk.length > capacity) throw Error('Слишком большой кадр');
+      if (buffer.byteOffset !== storage.byteOffset) buffer.copy(storage);
+      storage.set(chunk, buffer.length);
+      buffer = storage.subarray(0, buffer.length + chunk.length);
+    } else if (chunk) buffer = Buffer.concat([buffer, chunk]);
     const frames = [];
     while (buffer.length >= 2) {
       const parsed = tryParseFrame(buffer);

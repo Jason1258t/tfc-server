@@ -52,6 +52,7 @@ import { assessTask } from './lib/assessment.mjs';
 import { matrixEntry } from './lib/availability.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
+import { createStatistics, statisticsProtocol } from './lib/statistics.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
 import { createIntegration } from './lib/integration.mjs';
 
@@ -61,6 +62,7 @@ validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
 const store = openStore(config.dataDir);
+const statistics = createStatistics(config.dataDir);
 const streams = createStreams(store);
 const identity = (req) => panelIdentity(req, config, auth);
 setStore(store);
@@ -338,9 +340,15 @@ async function handle(req, res) {
     await identity(req);
     return json(res, 200, { request: streams.requestLog((await readJsonBody(req))?.task) });
   }
+  if (req.method === 'GET' && route === '/dev/worker/statistics') {
+    await identity(req);
+    return statistics.respond(res, store.snapshot.get(), url.searchParams.get('workerEpoch'));
+  }
   if (req.method === 'GET' && route === '/dev/stats') {
     await identity(req);
-    return json(res, 200, { stats: store.snapshot.get()?.stats ?? [] });
+    const snapshot = store.snapshot.get();
+    if (snapshot?.statisticsProtocol === statisticsProtocol) return statistics.respond(res, snapshot, null, true);
+    return json(res, 200, { stats: snapshot?.stats ?? [] });
   }
   if (req.method === 'PUT' && route === '/dev/worker/maintenance') {
     const k = requireRole(await identity(req), 'admin');
@@ -1122,6 +1130,8 @@ if (config.ws.cert && config.ws.key) {
         maxMessageSize: config.ws.maxMessageSize,
       },
       store,
+      statistics,
+      snapshot: () => store.snapshot.get(),
       onConnect: streams.workerStream,
       emitEvent: (env) => materialize(env, store, streams, config.workerId),
     });
