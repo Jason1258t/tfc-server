@@ -117,7 +117,6 @@ transaction. The terminal transaction still requires independent synchronous
 exclusion through commit. Without it retain doing. This opt-in composition
 does not install a controller or switch production routes.
 
-
 For addressed v3, Pack calls verifyAdmissionExclusion synchronously inside
 each immediate transaction. The frozen binding contains phase (start or
 consume), principal, start (frozen receipt), invocation, admissionDigest and
