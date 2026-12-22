@@ -2,11 +2,10 @@
 
 ## Repository context
 
-This repository is mounted at `server/` in the
-[tfc-plans composition](https://github.com/Jason1258t/tfc-plans).
+This repository is canonical for the Pack and OCW server components. The site consumes immutable release artifacts.
 Read its [AGENTS.md](https://github.com/Jason1258t/tfc-plans/blob/main/AGENTS.md) for shared workflow and language rules.
-Run dependency installation and integration checks from that composition's root, never from this package.
-Commit package changes here first; after they reach this repository's `origin/main`, update the composition's gitlink.
+Run standalone tests here and verify the site consumer against the exact released package.
+Commit package changes here first; after they reach `origin/main`, publish immutable versioned artifacts.
 
 Human docs — [docs/pack-server.md](https://github.com/Jason1258t/tfc-plans/blob/main/docs/pack-server.md); state — [docs/state/infra.md](https://github.com/Jason1258t/tfc-plans/blob/main/docs/state/infra.md).
 

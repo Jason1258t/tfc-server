@@ -21,7 +21,10 @@ const JOB_ID_RE = /^j\d{8}-\d{6}-[0-9a-f]{4}$/;
 export const PARTS = ['mods', 'kubejs', 'config', 'quests', 'world'];
 export const PUBLISH = ['none', 'dry-run', 'live'];
 
-export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, heapMb, timeoutMs }) {
+export function openJobs(
+  dataDir,
+  { repoDir, scripts, workerFile, packRoot, managedRepo, repoUrl, repoBranch, heapMb, timeoutMs },
+) {
   const jobsDir = path.join(dataDir, 'jobs');
   fs.mkdirSync(jobsDir, { recursive: true });
   const file = (id, ext) => path.join(jobsDir, `${id}${ext}`);
@@ -111,6 +114,13 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
 
   /** Код разборщиков: git pull своей копии и npm ci, если поменялся package-lock.json */
   async function prepareRepo(j) {
+    if (scripts) {
+      const runtime = scripts();
+      j.scriptsVersion = runtime.version;
+      if (j.pull) appendLog(j, 'git pull пропущен: Scripts обновляется только закреплённым выпуском\n');
+      appendLog(j, `код: установленный @tfc/scripts@${runtime.version}\n`);
+      return;
+    }
     const hasRepo = fs.existsSync(path.join(repoDir, 'scripts', 'pack.mjs'));
     if (!managedRepo) {
       if (!hasRepo) throw new Error(`в ${repoDir} нет scripts/pack.mjs — укажите REPO_DIR`);
@@ -139,7 +149,8 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
 
   /** Сам процесс сборки/публикации: worker.mjs из копии репозитория */
   async function runWorker(j) {
-    const worker = path.join(repoDir, 'server', 'pack-server', 'worker.mjs');
+    const runtime = scripts?.();
+    const worker = runtime ? workerFile : path.join(repoDir, 'server', 'pack-server', 'worker.mjs');
     if (!fs.existsSync(worker)) throw new Error(`нет ${worker} — код в REPO_DIR старее сервера (нужен git pull)`);
     const spec = file(j.id, '.spec.json');
     await writeJsonAtomic(spec, { ...j, dataDir });
@@ -149,9 +160,16 @@ export function openJobs(dataDir, { repoDir, managedRepo, repoUrl, repoBranch, h
       await new Promise((ok, fail) => {
         appendLog(j, `$ node ${args.join(' ')}\n`);
         const p = spawn(process.execPath, args, {
-          cwd: repoDir,
+          cwd: runtime ? packRoot : repoDir,
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, TFC_NICK: `${j.by} (сервер сборки)`, NODE_NO_WARNINGS: '1' },
+          env: {
+            ...process.env,
+            ...(runtime
+              ? { TFC_SCRIPTS_DIR: runtime.root, TFC_SCRIPTS_VERSION: runtime.version, TFC_PACK_ROOT: packRoot }
+              : { PACK_LEGACY_SITE_CHECKOUT: '1' }),
+            TFC_NICK: `${j.by} (сервер сборки)`,
+            NODE_NO_WARNINGS: '1',
+          },
         });
         const timer = setTimeout(() => {
           appendLog(j, `\nзадание идёт дольше ${Math.round(timeoutMs / 60000)} мин — останавливаю\n`);

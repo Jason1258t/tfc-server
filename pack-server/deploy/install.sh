@@ -48,6 +48,18 @@ mkdir -p "$APP" "$DATA"
 chown tfcpack:tfcpack "$DATA"
 chmod 750 "$DATA"
 
+# Проверить новый закреплённый runtime до остановки рабочей службы. Старый путь — только явный переходный режим.
+SCRIPTS_DIR=$(sed -n 's/^TFC_SCRIPTS_DIR=//p' "$ENV_FILE" | tail -1)
+SCRIPTS_VERSION=$(sed -n 's/^TFC_SCRIPTS_VERSION=//p' "$ENV_FILE" | tail -1)
+if [ -n "$SCRIPTS_DIR" ] || ! grep -Eq '^(PACK_LEGACY_SITE_CHECKOUT=1|REPO_DIR=.+)$' "$ENV_FILE"; then
+  sudo -u tfcpack node --input-type=module - "$SRC/lib/scripts-runtime.mjs" "$SCRIPTS_DIR" "$SCRIPTS_VERSION" <<'JS'
+import { pathToFileURL } from 'node:url';
+const { scriptsRuntime } = await import(pathToFileURL(process.argv[2]));
+const runtime = scriptsRuntime({ dir: process.argv[3], version: process.argv[4] });
+console.log(`→ закреплённый Scripts ${runtime.version}`);
+JS
+fi
+
 # Обновления сервера выполняются последовательно. Останавливаем до замены файлов:
 # сервер завершит задания, а systemd оставит дочерние процессы работать до его выхода.
 exec 9>/run/lock/tfc-pack-install.lock
@@ -78,7 +90,7 @@ fi
 # Код
 echo "→ Копирую сервер в $APP"
 rm -rf "$APP/lib"
-cp -r "$SRC/server.mjs" "$SRC/cli.mjs" "$SRC/lib" "$SRC/package.json" "$APP/"
+cp -r "$SRC/server.mjs" "$SRC/cli.mjs" "$SRC/worker.mjs" "$SRC/lib" "$SRC/package.json" "$APP/"
 
 # Песочница службы пускает писать только в папку данных — если её перенесли, правим и службу
 sed "s|/var/lib/tfc-pack|$DATA|" "$SRC/deploy/tfc-pack.service" > /etc/systemd/system/tfc-pack.service

@@ -1,7 +1,7 @@
 {
   "name": "@tfc/ocw-server",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "OCW server: независимая служба — собственный процесс, конфиг (переменные окружения), health/readiness, auth (ключи OCW, отдельные от pack-ключей), состояние воркера и сессии",
   "type": "module",
   "exports": {
@@ -13,5 +13,17 @@
   "scripts": {
     "start": "node server.mjs",
     "dev": "DATA_DIR=./data node --watch server.mjs"
-  }
+  },
+  "files": [
+    "lib/",
+    "server.mjs",
+    "cli.mjs",
+    "deploy/",
+    "README.md",
+    ".env.example",
+    "proto/",
+    "migrations/",
+    "MODEL-TIERS.md",
+    "ocw-routing-smoke.mjs"
+  ]
 }
