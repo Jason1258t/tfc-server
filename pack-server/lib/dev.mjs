@@ -980,7 +980,7 @@ export function openDev(
             ...(evidence &&
               controllerPrincipal === who.id &&
               typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
-            ...(evidence ? { evidence: 'signed-pair-v1' } : {}),
+            ...(evidence ? { evidence: 'signed-pair-v1', ...(pair && { stopEvidence: 'revoked-pair-v1' }) } : {}),
             ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1', revokeOutcome: 'terminal-launch-v1' } : {}),
             exactStartReceipt: true,
             terminalReceipt: true,
@@ -1109,6 +1109,25 @@ export function openDev(
         }
         return [200, { launch: launch.consume(startReceipt, who.id, b.invocation) }];
       }, true);
+    }
+    if (
+      pair &&
+      evidence &&
+      ordered &&
+      action === 'reconciliation-stop-evidence' &&
+      method === 'POST' &&
+      ![...params].length
+    ) {
+      rejectUnknown(b, ['payload', 'signature', 'source', 'claimIdentity']);
+      return tx(
+        () => [
+          200,
+          evidence.publishStopped(b, who.id, (binding, historical) =>
+            ordered.stopBinding(devId, who, binding, historical),
+          ),
+        ],
+        true,
+      );
     }
     if (evidence && action === 'reconciliation-evidence' && method === 'POST' && ![...params].length) {
       rejectUnknown(b, ['payload', 'signature', 'source', 'claimIdentity']);
@@ -1614,6 +1633,7 @@ export function openDev(
         [
           'reconcile-launch',
           'reconciliation-evidence',
+          'reconciliation-stop-evidence',
           'reconciliation-arm',
           'reconciliation-revoke',
           'reconcile-attempt-ordered',
@@ -1659,6 +1679,7 @@ export function openDev(
           'reconcile-start-exclusive',
           'reconcile-launch',
           'reconciliation-evidence',
+          'reconciliation-stop-evidence',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',

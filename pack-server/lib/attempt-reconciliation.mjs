@@ -319,10 +319,50 @@ export function openAttemptReconciliation({
       return read(id, who, b.completionId);
     }, true);
   }
+  // Только внутри внешней транзакции stop-evidence; исторический ACK не читает новую карточку.
+  function stopBinding(id, who, binding, historical = false) {
+    const start = binding?.start;
+    const b = {
+      claimIdentity: start?.claimIdentity,
+      queueId: start?.queueId,
+      generation: start?.generation,
+      attempt: start?.attempt,
+      baseRev: start?.committedRev,
+      completionId: binding?.completionId,
+      fence: binding?.fence,
+    };
+    checked(id, who, b, true);
+    const row = guard(id, who, b);
+    if (
+      !row ||
+      row.revoked_at === null ||
+      binding.principal !== who.id ||
+      start.devId !== id ||
+      getAttemptReceipt.get(id, start.claimIdentity)
+    )
+      throw conflict();
+    if (
+      row.completion_id !== null &&
+      (row.completion_id !== b.completionId || row.intent_digest !== digest([id, ...SHAPE.map((k) => b[k])]))
+    )
+      throw conflict();
+    if (!historical) {
+      const found = matchCurrent(id, who, b);
+      const state = postClaimState(found.task);
+      if (state.fence !== binding.fence || state.report?.id !== binding.reportId) throw conflict();
+    }
+    const report = db
+      .prepare(
+        `select 1 from notes n join ordinary_launch l on l.task_id=n.task_id
+      where n.id=? and n.task_id=? and n.kind='report' and l.claim=? and l.principal=? and n.created_at>=l.consumed`,
+      )
+      .get(binding.reportId, id, start.claimIdentity, who.id);
+    if (!report) throw conflict();
+  }
   return {
     fence,
     reconcile,
     read,
-    ...(orderedControl && { orderedControl: { arm, revoke, read: readControl, enroll } }),
+    ...(orderedControl && { orderedControl: { arm, revoke, read: readControl, enroll, stopBinding } }),
   };
 }

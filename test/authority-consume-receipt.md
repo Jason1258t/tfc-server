@@ -57,3 +57,25 @@ checks historical key rotation. These checks do not enable production pair boots
 
 Only one canonical store may serve these receipts. Configuring this transport together with OCW_PROXY_BASE
 is a startup error: the local database cannot attest the external proxied store, and no fallback is allowed.
+
+## Paired revoked-launch stop evidence
+
+Paired v3 explicitly advertises `stopEvidence=revoked-pair-v1`. Only that composition enables
+`POST tasks/:id/reconciliation-stop-evidence` with the existing exact body
+`{claimIdentity,source,payload,signature}`. Ordinary `reconciliation-evidence` still refuses revoked controls.
+The new route accepts the same independent signed controller/effect witness protocol; it never infers safe
+remainder or accepted delivery from root process drain. A first close requires the existing fresh proof
+verifier and pinned acceptance. Root never-dispatched consumed grants remain consumed, not unused:
+the independent never-dispatched and effect proof authority is separate unfinished integration.
+
+Only consumed, revoked launches can progress. An armed control must retain its exact existing completion
+and canonical intent digest; an unarmed control binds both sides to one completion. First close checks
+current start, fence and report under one immediate transaction, atomically publishing the final side and
+setting `ordinary_launch.closed=stopped`. Terminal commit cannot win after revoke. This closes the launch
+reserve only: the route does not change task status, release a root runner lane or create another grant.
+
+A stopped launch accepts only exact persisted signed-payload replay, returning the historical stopped fact.
+It does not renew TTL, rerun current pinned acceptance or require the latest task/start receipt. Open launches
+retain original freshness and immutable claim/role uniqueness: an expired stored proof remains held for
+manual review under #1090; no automatic overwrite, new completion or fresh grant repairs it.
+The root producer/release API and Worker stop orchestration remain separate work.
