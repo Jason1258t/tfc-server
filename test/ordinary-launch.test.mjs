@@ -659,7 +659,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
       pack.close();
       // Прежняя версия с одним ключом не может присвоить квитанцию новой пары.
       const prior = process.env.OCW_BEFORE_PAIR ? (await import(process.env.OCW_BEFORE_PAIR)).openDev : openDev;
-      const { attestAdmissionPair: ignored, ...legacy } = paired;
+      const { attestAdmissionPair: _ignored, ...legacy } = paired;
       const revoke = () =>
         post(path + 'reconciliation-revoke', {
           claimIdentity,
@@ -1099,7 +1099,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
         db.close();
       }
     }
-    const { completionId, fence, ...stop } = intent;
+    const { completionId: _completionId, fence: _fence, ...stop } = intent;
     assert.deepEqual((await post(path + 'reconciliation-revoke', stop)).control, {
       state: 'committed',
       receipt: receipt.receipt,
