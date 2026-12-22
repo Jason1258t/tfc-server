@@ -100,16 +100,16 @@ multiwriter (одновременную запись нескольких про
 
 | Запрос                   | Кто             | Что делает                                                                           |
 | ------------------------ | --------------- | ------------------------------------------------------------------------------------ |
-| `POST /dev/command`      | admin    | команда через gRPC + command-journal (commandId, payload hash, expectedStateVersion) |
-| `GET /dev/command/:w/:c` | admin | результат команды из journal (без WS уведомления, GetCommandResult)                  |
+| `POST /dev/command`      | admin           | команда через gRPC + command-journal (commandId, payload hash, expectedStateVersion) |
+| `GET /dev/command/:w/:c` | admin           | результат команды из journal (без WS уведомления, GetCommandResult)                  |
 | `GET /dev/state/:w`      | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor)    |
 
 ### Старые HTTP/SSE обёртки (только миграция)
 
 | Запрос                       | Кто             | Что делает                                                         |
 | ---------------------------- | --------------- | ------------------------------------------------------------------ |
-| `POST /dev/sse/command`      | admin    | тот же handler и journal, один writer; без скрытого fallback на WS |
-| `GET /dev/sse/command/:w/:c` | admin | тот же journal                                                     |
+| `POST /dev/sse/command`      | admin           | тот же handler и journal, один writer; без скрытого fallback на WS |
+| `GET /dev/sse/command/:w/:c` | admin           | тот же journal                                                     |
 | `GET /dev/sse/state/:w`      | ключ любой роли | gRPC GetState через тот же handler                                 |
 
 Ответы — JSON, ошибка — `{ error, ... }`.
