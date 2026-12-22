@@ -15,12 +15,34 @@ export function prepare({ task, queueId, claimIdentity, who }) {
   };
   const authorized = (k) => k.id === who.id;
   const commit = 'b'.repeat(40);
+  let reservation;
   const options = {
     ordinaryLaunchControl: true,
     admissionPrincipal: who.id,
     authorizeReconciliationControl: authorized,
     authorizeReconciliationController: authorized,
-    verifyAdmissionExclusion: (x) => x.start.claimIdentity === claimIdentity,
+    // Только стенд. Резерв привязан к подготовленному заданию и не берётся из HTTP.
+    verifyAdmissionExclusion(binding) {
+      const { start, phase, stateVersion, admissionDigest } = binding;
+      if (
+        binding.principal !== who.id ||
+        start.devId !== devId ||
+        start.claimIdentity !== claimIdentity ||
+        start.queueId !== queueId ||
+        start.generation !== generation ||
+        start.attempt !== 1 ||
+        start.project !== project ||
+        start.committedRev !== baseRev + 1
+      )
+        return false;
+      if (phase === 'start' && !reservation && binding.invocation === invocation)
+        reservation = { stateVersion, admissionDigest, validUntil: Date.now() + 10000 };
+      if (!reservation || reservation.stateVersion !== stateVersion || reservation.admissionDigest !== admissionDigest)
+        return false;
+      if (!phase) return Boolean(binding.completionId && binding.fence);
+      if (!['start', 'consume'].includes(phase) || binding.invocation !== invocation) return false;
+      return { binding, exclusive: true, validUntil: reservation.validUntil };
+    },
     ordinaryEvidenceKeys: {
       controller: keys.controller.publicKey,
       witness: keys.witness.publicKey,
