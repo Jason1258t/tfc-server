@@ -17,7 +17,7 @@ export async function readiness() {
   try {
     if (!store) store = await openStore(process.env.OCW_DATA_DIR ?? process.env.DATA_DIR ?? './data');
     const stats = store.stats();
-    const taskStats = taskStore ? taskStore.stats() : null;
+    const taskStats = taskStore ? await taskStore.stats() : null;
     ready = true;
     return { ok: true, service: 'ocw-server', ready, store: stats, taskStore: taskStats };
   } catch (e) {

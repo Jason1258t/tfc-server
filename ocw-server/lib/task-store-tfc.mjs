@@ -450,15 +450,9 @@ export function openTaskStoreTfc(config = {}) {
     }
   }
 
-  async function resetClaimsOnStart(nowMs = Date.now()) {
-    try {
-      const data = await tfcRequest('/dev/claims/reset', { method: 'POST', body: { now: nowMs } });
-      const count = data && typeof data.count === 'number' ? data.count : 0;
-      return Number(count);
-    } catch (e) {
-      if (e.status === 404) return 0;
-      throw e;
-    }
+  // У внешнего трекера собственный жизненный цикл и другие исполнители.
+  async function resetClaimsOnStart() {
+    return 0;
   }
 
   async function clearClaimFields(id, state, nowMs, rev, { doneAt = null, result = null } = {}) {

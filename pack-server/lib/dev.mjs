@@ -1713,60 +1713,26 @@ export function openDev(
       if (!isWorkerKey(who))
         throw new HttpError(403, 'Сброс истёкших claim требует ключ администратора или исполнителя (admin/worker)');
       const now = Date.now();
-      const expired = db
-        .prepare(
-          `select id, rev, claim_id, claim_holder from tasks
-           where status in ('doing', 'claimed')
-             and claim_expires_at is not null
-             and claim_expires_at < ?`,
-        )
-        .all(now);
       const results = [];
       tx(() => {
+        const expired = db
+          .prepare(
+            `select id, rev, claim_id, assignee from tasks
+          where status in ('doing','claimed') and claim_id <> '' and assignee <> ''
+          and claim_expires_at < ?`,
+          )
+          .all(now);
+        const release = db.prepare(`update tasks set status = 'todo', claim_id = null, claim_ttl = null,
+          claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1
+          where id = ? and rev = ? and claim_id = ? and assignee = ?
+          and status in ('doing','claimed') and claim_expires_at < ?`);
         for (const row of expired) {
-          try {
-            db.prepare(
-              `update tasks set status = 'todo', claim_id = null, claim_ttl = null, claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1 where id = ? and rev = ?`,
-            ).run(now, row.id, row.rev);
-            q.addNote.run(
-              row.id,
-              who.name,
-              'system',
-              `истечение аренды claim (holder=${row.claim_holder}, claimId=${row.claim_id})`,
-              now,
-            );
-            results.push({ id: row.id, claimId: row.claim_id, claimHolder: row.claim_holder });
-          } catch {
-            // конфликт ревизии — другая транзакция уже обработала
-          }
+          if (!release.run(now, row.id, row.rev, row.claim_id, row.assignee, now).changes) continue;
+          q.addNote.run(row.id, who.name, 'system', `Истекла аренда задачи (исполнитель ${row.assignee})`, now);
+          results.push({ id: row.id, claimId: row.claim_id, claimHolder: row.assignee });
         }
       });
       return [200, { claims: results }];
-    }
-
-    /** Сброс всех аренд claim при старте сервера — для внешнего адаптера TFC. */
-    if (res === 'claims' && id === 'reset' && method === 'POST') {
-      if (!isWorkerKey(who))
-        throw new HttpError(403, 'Сброс claim при старте требует ключ администратора или исполнителя (admin/worker)');
-      const now = Date.now();
-      const rows = db
-        .prepare(`select id, rev, claim_id, claim_holder from tasks where status in ('doing', 'claimed')`)
-        .all();
-      let count = 0;
-      tx(() => {
-        for (const row of rows) {
-          try {
-            db.prepare(
-              `update tasks set status = 'todo', claim_id = null, claim_ttl = null, claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1 where id = ? and rev = ?`,
-            ).run(now, row.id, row.rev);
-            q.addNote.run(row.id, who.name, 'system', `claim сброшен при перезапуске сервера`, now);
-            count++;
-          } catch {
-            // конфликт ревизии — пропускаем
-          }
-        }
-      });
-      return [200, { count }];
     }
 
     if (res === 'meta' && method === 'GET') return [200, { kinds: KINDS, areas: AREAS, statuses: STATUSES }];

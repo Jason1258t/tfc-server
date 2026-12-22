@@ -26,6 +26,7 @@ jobs:
       - run: >-
           node --test
           test/executor-control.test.mjs
+          test/ocw-safe-start.test.mjs
           test/attachment-write-policy.test.mjs
           test/artifact-only-admission.test.mjs
           test/daily-reports.test.mjs

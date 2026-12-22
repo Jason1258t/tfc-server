@@ -136,7 +136,7 @@ if (config.analyticsSupabaseUrl && config.analyticsSupabaseServiceRoleKey) {
 }
 
 // Сброс неистёкших claim при старте сервера (§3.3/§5.6 TaskService v1).
-const resetCount = await taskStore.resetClaimsOnStart();
+const resetCount = config.tasksAdapter === TASK_ADAPTER_TFC ? 0 : await taskStore.resetClaimsOnStart();
 if (resetCount) console.log(`Сброшено claim при старте: ${resetCount}`);
 
 // TaskService v1 HTTP API (create/read/list/update/revision, чек-лист, журнал, docs, artifacts, очередь/зависимости).
@@ -1010,12 +1010,11 @@ const server = http.createServer((req, res) => {
 
 server.listen(config.port, config.host, async () => {
   const s = store.stats();
-  const ts = taskStore.stats();
+  const r = await readiness();
   console.log(
     `OCW сервер: http://${config.host}:${config.port}, данные — ${config.dataDir}, ` +
-      `снимков ${s.snapshots}, сессий ${s.sessions}, задач ${ts.tasks}`,
+      `снимков ${s.snapshots}, сессий ${s.sessions}, задач ${r.taskStore?.tasks ?? 'недоступно'}`,
   );
-  const r = await readiness();
   if (!r.ok) console.warn(`OCW сервер не готов к приёму запросов: ${r.error}`);
   if (!(await auth.list()).some((k) => k.role === 'admin'))
     console.warn(
