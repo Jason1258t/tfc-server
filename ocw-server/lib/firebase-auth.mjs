@@ -19,7 +19,7 @@ function keyCache(url, parse) {
   let pending = null;
   const refresh = () =>
     (pending ??= (async () => {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
       if (!res.ok) throw new Error(`Не удалось получить ключи ${url}: ${res.status}`);
       const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get('cache-control') ?? '')?.[1] ?? 3600);
       keys = parse(await res.json());
@@ -83,5 +83,6 @@ export async function verifyAppCheck(token, projectNumber) {
     !aud.includes(`projects/${projectNumber}`)
   )
     throw new Error('токен App Check другого проекта');
-  return c.sub; // id приложения
+  if (typeof c.sub !== 'string' || !c.sub) throw new Error('Нет приложения App Check');
+  return c;
 }

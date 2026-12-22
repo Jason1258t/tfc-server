@@ -197,7 +197,6 @@ export function loadConfig(env = process.env) {
   const wsWorkerKey = env.OCW_WS_WORKER_KEY ?? '';
   const wsCert = env.OCW_WS_CERT ?? ''; // путь к сертификату WSS (самоподписанный для тестов)
   const wsKey = env.OCW_WS_KEY ?? ''; // путь к приватному ключу WSS
-  const wsMaxEventsPerConnection = Number(env.OCW_WS_MAX_EVENTS ?? 10000);
   const wsHeartbeatMs = Number(env.OCW_WS_HEARTBEAT_MS ?? 30000);
   const wsHeartbeatTimeoutMs = Number(env.OCW_WS_HEARTBEAT_TIMEOUT_MS ?? 90000);
   const wsMaxMessageSize = Number(env.OCW_WS_MAX_MESSAGE_SIZE ?? 8 * 1024 * 1024);
@@ -229,7 +228,6 @@ export function loadConfig(env = process.env) {
       workerKey: wsWorkerKey,
       cert: wsCert,
       key: wsKey,
-      maxEventsPerConnection: wsMaxEventsPerConnection,
       heartbeatMs: wsHeartbeatMs,
       heartbeatTimeoutMs: wsHeartbeatTimeoutMs,
       maxMessageSize: wsMaxMessageSize,

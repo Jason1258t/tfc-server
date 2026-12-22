@@ -193,7 +193,11 @@ export function createStreams(store) {
   function syncWatch(devId) {
     const on = (watchers.get(devId)?.size ?? 0) > 0;
     if (on) {
-      if (!live.has(devId)) live.set(devId, { attempt: null, gen: 0, events: [], bytes: 0, cut: 0, until: 0 });
+      if (!live.has(devId))
+        live.set(
+          devId,
+          store.events.loadTail(devId) ?? { attempt: null, gen: 0, events: [], bytes: 0, cut: 0, until: 0 },
+        );
       live.get(devId).until = 0;
     } else if (live.has(devId)) live.get(devId).until = Date.now() + LIMITS.graceMs;
     if (on === watched.has(devId)) return;
@@ -218,7 +222,7 @@ export function createStreams(store) {
   }
 
   function workerStream(socket, res) {
-    res('hello', { watch: [...watched], requests: [...requests.values()].map(view) });
+    res('hello', { cursor: store.events.cursor(), watch: [...watched], requests: [...requests.values()].map(view) });
     const wasOnline = workers.size > 0;
     workers.add(res);
     if (!wasOnline) for (const devId of watchers.keys()) tellWatchers(devId, 'connection', { online: true });
@@ -232,8 +236,9 @@ export function createStreams(store) {
     const devId = int(b.devId);
     const attempt = int(b.attempt);
     if (!devId || !attempt) throw bad('Нужны devId и attempt — задача и номер попытки');
-    const entry = live.get(devId);
-    if (!entry) return { ok: true };
+    const current = live.get(devId) ??
+      store.events.loadTail(devId) ?? { attempt: null, gen: 0, events: [], bytes: 0, cut: 0, until: 0 };
+    const entry = { ...current, events: [...current.events] };
     const events = compact((Array.isArray(b.events) ? b.events : []).map(cleanEvent).filter(Boolean));
     const reset = b.reset === true || entry.attempt !== attempt;
     if (reset) {
@@ -258,28 +263,30 @@ export function createStreams(store) {
       }
     }
     entry.events.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
-    if (events.length) tellWatchers(devId, 'live', { devId, attempt, gen: entry.gen, reset, cut: entry.cut, events });
-    return { ok: true };
+    store.events.saveTail(devId, entry);
+    return () => {
+      if (live.has(devId)) live.set(devId, entry);
+      if (events.length || reset)
+        tellWatchers(devId, 'live', { devId, attempt, gen: entry.gen, reset, cut: entry.cut, events });
+    };
   }
 
   /** POST /dev/worker/session — всё, что воркер шлёт наверх */
   function workerPost(b, who) {
-    let out = { ok: true };
     if (typeof b.id === 'string') {
       // Ответ на запрос: текст — успех, иначе ошибка. Истёкший запрос (ответа уже никто не ждёт) — просто забываем
       const r = requests.get(b.id);
       const text = str(b.text, LIMITS.log);
       if (r)
-        closeRequest(
-          r,
-          text !== undefined ? 'log' : 'log-error',
-          text !== undefined ? { text: mask(text) } : { error: str(b.error, 300) ?? 'Воркер не ответил' },
-        );
-    } else if (b.final === true) out = store.sessions.put(b, who);
-    else if (Array.isArray(b.events)) out = appendLive(b);
+        return () =>
+          closeRequest(
+            r,
+            text !== undefined ? 'log' : 'log-error',
+            text !== undefined ? { text: mask(text) } : { error: str(b.error, 300) ?? 'Воркер не ответил' },
+          );
+    } else if (b.final === true) store.sessions.put(b, who);
+    else if (Array.isArray(b.events)) return appendLive(b);
     else throw bad('Нужны events (пачка транскрипта), final (итог попытки) или id (ответ на запрос)');
-    // Что сейчас смотрят — видно каждой стороне канала после каждой пачки
-    return { ...out, watching: [...watched] };
   }
 
   /** POST /dev/session/log — последние 256 КиБ журнала попытки спрашивает у воркера; ответ придёт в трансляцию */
@@ -315,7 +322,7 @@ export function createStreams(store) {
     let set = watchers.get(devId);
     if (set && set.size >= LIMITS.watchersPerTask) throw new HttpError(429, 'Эту задачу сейчас смотрят слишком многие');
     if (!set) watchers.set(devId, (set = new Set()));
-    const entry = live.get(devId);
+    const entry = live.get(devId) ?? store.events.loadTail(devId);
     res.writeHead(200, HEADERS);
     send(res, 'snapshot', {
       devId,

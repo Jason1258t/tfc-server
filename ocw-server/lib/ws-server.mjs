@@ -5,7 +5,7 @@
  * bounded buffers, авторизация по worker ключу.
  *
  * Без npm-зависимостей — только node:http, node:https, node:crypto, node:fs.
- * Интеграция с command-journal / grpc-client / store — в подзадаче #13 (не трогаем).
+ * Курсор хранит event-store вместе с данными, изменения состояния идут через gRPC.
  */
 
 import { createHash } from 'node:crypto';
@@ -13,13 +13,12 @@ import { encodeFrame, createFrameDecoder, closeFrame, pingPongFrame, OPCODE, CLO
 
 // ---------------------------------------------------------------- константы протокола
 
-const ALLOWED_EVENT_TYPES = new Set(['event', 'status', 'log', 'snapshot', 'heartbeat', 'ack', 'resume', 'auth']);
+const ALLOWED_EVENT_TYPES = new Set(['event', 'snapshot', 'heartbeat']);
 
 // Business-команды, которые клиент (воркер) не должен присылать через WS поток:
 // они идут через gRPC control канал, а не через события.
 const BUSINESS_COMMANDS = new Set(['pause', 'cancel', 'retry', 'config']);
 
-const DEFAULT_MAX_EVENTS = 10000;
 const DEFAULT_HEARTBEAT_MS = 30000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 90000;
 const DEFAULT_MAX_MESSAGE_SIZE = 256 * 1024;
@@ -70,14 +69,17 @@ function validateEnvelope(obj) {
   if (schemaVersion !== 1) {
     return { ok: false, error: 'schemaVersion должен быть 1' };
   }
-  if (typeof workerId !== 'string' || !workerId) return { ok: false, error: 'workerId обязателен' };
-  if (!Number.isInteger(workerEpoch) || workerEpoch < 0) {
+  if (typeof workerId !== 'string' || !workerId || workerId.length > 256)
+    return { ok: false, error: 'workerId обязателен' };
+  if (!Number.isSafeInteger(workerEpoch) || workerEpoch < 0) {
     return { ok: false, error: 'workerEpoch должен быть целым >= 0' };
   }
-  if (typeof streamId !== 'string' || !streamId) return { ok: false, error: 'streamId обязателен' };
-  if (!Number.isInteger(seq) || seq < 0) return { ok: false, error: 'seq должен быть целым >= 0' };
-  if (typeof eventId !== 'string' || !eventId) return { ok: false, error: 'eventId обязателен' };
-  if (!Number.isInteger(occurredAt) || occurredAt <= 0) {
+  if (typeof streamId !== 'string' || !streamId || streamId.length > 256)
+    return { ok: false, error: 'streamId обязателен' };
+  if (!Number.isSafeInteger(seq) || seq < 1) return { ok: false, error: 'seq должен быть целым >= 1' };
+  if (typeof eventId !== 'string' || !eventId || eventId.length > 256)
+    return { ok: false, error: 'eventId обязателен' };
+  if (!Number.isSafeInteger(occurredAt) || occurredAt <= 0) {
     return { ok: false, error: 'occurredAt должен быть unix ms > 0' };
   }
   if (!ALLOWED_EVENT_TYPES.has(type)) {
@@ -94,7 +96,11 @@ function validateEnvelope(obj) {
       return { ok: false, error: `поле "${field}" должно быть строкой` };
     }
   }
-  if (stateVersion !== undefined && stateVersion !== null && (!Number.isInteger(stateVersion) || stateVersion < 0)) {
+  if (
+    stateVersion !== undefined &&
+    stateVersion !== null &&
+    (!Number.isSafeInteger(stateVersion) || stateVersion < 0)
+  ) {
     return { ok: false, error: 'stateVersion должен быть целым >= 0' };
   }
 
@@ -124,31 +130,19 @@ function validateEnvelope(obj) {
 
 /**
  * Один клиент (воркер) — WSS соединение.
- * Состояние: authorized, lastSeq, seen eventId (epoch/stream scoped),
- * incoming buffer, heartbeat таймеры.
+ * Хранит привязку соединения к потоку и таймеры heartbeat.
  */
 class WsSession {
   constructor(socket, config, emitEvent) {
     this.socket = socket;
     this.config = config;
-    this.emitEvent = emitEvent; // (envelope) => Promise<void>
+    this.emitEvent = emitEvent; // (envelope) => number
 
     this.id = `${config.wsHost ?? 'ws'}:${nowMs()}:${Math.random().toString(36).slice(2)}`;
     this.authorized = false;
     this.workerId = null;
     this.workerEpoch = null;
     this.streamId = null;
-
-    // Control seq: последнее подтверждённое (cursor) и ожидаемое следующее.
-    this.lastSeq = -1; // последнее применённое seq
-    this.expectedSeq = 0; // следующее ожидаемое seq (0 = ещё не было событий)
-    // eventId дедупликация: ключ "${workerEpoch}|${streamId}|${eventId}" -> seq
-    this.seenEventIds = new Map();
-
-    // Bufer событий, пришедших с gap (seq > ожидаемого), ключ seq -> envelope.
-    this.buffer = new Map();
-    this.bufferSize = 0;
-    this.bufferLimit = Math.min(4, config.maxEventsPerConnection ?? DEFAULT_MAX_EVENTS);
 
     // Heartbeat.
     this.heartbeatInterval = null;
@@ -166,7 +160,7 @@ class WsSession {
 
   // ---------------------------------------------------------------- авторизация
 
-  /** Проверить токен из query или Sec-WebSocket-Protocol. */
+  /** Проверить токен из Sec-WebSocket-Protocol. */
   authorize(token) {
     if (!token) return false;
     const valid = this.config.workerKey && token === this.config.workerKey;
@@ -212,7 +206,7 @@ class WsSession {
   }
 
   _writeFrame(frame) {
-    if (this.closed || !this.socket.writable) {
+    if (this.closed || !this.socket.writable || this.socket.writableLength > 1024 * 1024) {
       this._releaseSend();
       return Promise.reject(new Error('соединение закрыто'));
     }
@@ -281,109 +275,6 @@ class WsSession {
   }
 }
 
-// ---------------------------------------------------------------- приём событий
-
-/**
- * Обработать входящий конверт события от сессии.
- * Возвращает { ok, replayFrom?, closeCode?, closeReason? }.
- */
-function handleEnvelope(session, env) {
-  const { workerEpoch, streamId, seq, eventId, type } = env;
-
-  // Инициализируем состояние сессии от первого авторизованного события.
-  if (!session.workerId) {
-    session.workerId = env.workerId;
-    session.workerEpoch = workerEpoch;
-    session.streamId = streamId;
-    session.expectedSeq = seq; // ещё не применяли, ожидаем этот или буферизуем
-  }
-
-  // Эпоха/поток сменились — нельзя смешивать потоки в одном соединении.
-  if (session.workerEpoch !== workerEpoch || session.streamId !== streamId) {
-    return {
-      ok: false,
-      closeCode: WS_CLOSE.EPOCH_CHANGED,
-      closeReason: 'workerEpoch или streamId изменились в рамках одного соединения',
-    };
-  }
-
-  // Heartbeat от клиента — просто отвечаем pong (уже при ping/pong на уровне фрейма).
-  if (type === 'heartbeat') {
-    session.notePong();
-    return { ok: true };
-  }
-
-  // Аутентификация внутри потока (после upgrade) — подтверждаем.
-  if (type === 'auth') {
-    session.notePong();
-    return { ok: true };
-  }
-
-  // Подтверждение получения cursor (клиент шлёт последнее полученное seq).
-  if (type === 'ack') {
-    const ackSeq = Number(env.seq);
-    if (Number.isInteger(ackSeq) && ackSeq >= 0 && ackSeq > session.lastSeq) {
-      session.lastSeq = ackSeq;
-    }
-    return { ok: true };
-  }
-
-  // resume — клиент запрашивает replay с указанного seq.
-  if (type === 'resume') {
-    return { ok: true, replayFrom: Number(env.seq ?? session.lastSeq + 1) };
-  }
-
-  // Обычные события: event, status, log, snapshot.
-  // 1) Дедупликация eventId в пределах workerEpoch/streamId.
-  const dedupKey = `${workerEpoch}|${streamId}|${eventId}`;
-  if (session.seenEventIds.has(dedupKey)) {
-    if (seq !== session.seenEventIds.get(dedupKey))
-      return { closeCode: WS_CLOSE.INVALID_ENVELOPE, closeReason: 'eventId conflict' };
-    return { ok: true, buffered: seq > session.lastSeq };
-  }
-  if (session.seenEventIds.size >= (session.config.maxEventsPerConnection ?? DEFAULT_MAX_EVENTS))
-    session.seenEventIds.delete(session.seenEventIds.keys().next().value);
-  session.seenEventIds.set(dedupKey, seq);
-
-  // 2) Контроль seq.
-  if (seq < session.expectedSeq) {
-    // Старое/дублирующее seq — игнорируем.
-    return { ok: true };
-  }
-  if (seq > session.expectedSeq) {
-    // Gap — буферизуем, если есть место.
-    if (session.buffer.size >= session.bufferLimit) {
-      return { ok: false, closeCode: WS_CLOSE.GAP_DETECTED, closeReason: 'буфер событий переполнен (gap)' };
-    }
-    session.buffer.set(seq, env);
-    session.bufferSize += 1;
-    return { ok: true, buffered: true };
-  }
-
-  // seq === expectedSeq — применяем.
-  return applyEvent(session, env);
-}
-
-/** Применить событие и применить все буферизованные, которые стали доступны. */
-function applyEvent(session, env) {
-  session.emitEvent(env);
-  session.lastSeq = env.seq;
-  session.expectedSeq = env.seq + 1;
-
-  // Применяем буферизованные события по порядку.
-  while (session.buffer.has(session.expectedSeq)) {
-    const buffered = session.buffer.get(session.expectedSeq);
-    session.buffer.delete(session.expectedSeq);
-    session.bufferSize -= 1;
-    session.seenEventIds.set(`${buffered.workerEpoch}|${buffered.streamId}|${buffered.eventId}`, buffered.seq);
-    session.emitEvent(buffered);
-    session.lastSeq = buffered.seq;
-    session.expectedSeq = buffered.seq + 1;
-  }
-
-  return { ok: true };
-}
-
 // ---------------------------------------------------------------- сервер
 
 /**
@@ -417,28 +308,19 @@ function processOneFrame(session, socket, frame) {
     return false;
   }
 
+  if (!frame.masked) {
+    session.close(CLOSE_CODE.PROTOCOL_ERROR, 'masked frames required');
+    return false;
+  }
   // Только text сообщения содержат конверты событий.
-  if (!frame.isText) {
+  if (!frame.isText || !frame.fin) {
     session.close(CLOSE_CODE.UNSUPPORTED_DATA, 'ожидаются только text сообщения');
     return false;
   }
 
   const text = frame.payload.toString('utf8');
 
-  // Фрагментация (FIN=0): накапливаем в сессии, ждём финальный фрагмент.
-  if (!frame.fin) {
-    if (!session._fragChunks) session._fragChunks = [];
-    session._fragChunks.push(Buffer.from(text, 'utf8'));
-    return true;
-  }
-
-  if (session._fragChunks && session._fragChunks.length > 0) {
-    session._fragChunks.push(Buffer.from(text, 'utf8'));
-    processMessage(session, Buffer.concat(session._fragChunks).toString('utf8'));
-    session._fragChunks = null;
-  } else {
-    processMessage(session, text);
-  }
+  processMessage(session, text);
   return true;
 }
 
@@ -448,29 +330,32 @@ function processOneFrame(session, socket, frame) {
  * @param {object} opts
  * @param {http.Server|https.Server} opts.server — HTTP(S) сервер
  * @param {object} opts.config — конфиг OCW (с wsHost, wsPort, workerKey, ...)
- * @param {object} opts.store — хранилище (для durable outbox cursor — в подзадаче #13)
- * @param {Function} opts.emitEvent — (envelope) => Promise<void>, вызывается на каждое применимое событие
+ * @param {Function} opts.onConnect — выдаёт курсор и текущие подписки
+ * @param {Function} opts.emitEvent — (envelope) => number, вызывается на каждое применимое событие
  * @returns {object} { close() }
  */
 export function createWsServer({ server: httpServer, config, emitEvent = () => {}, onConnect }) {
   const wssPath = '/ocw/events';
-  const decoderPerSocket = new WeakMap();
+
   const sessions = new Set();
 
   httpServer.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    if (url.pathname !== wssPath) {
+    if (req.url !== wssPath) {
       socket.destroy();
       return;
     }
 
-    // --- Авторизация: токен в query ?token= или заголовке Sec-WebSocket-Protocol.
+    // --- Авторизация: токен в заголовке Sec-WebSocket-Protocol.
     const [protocol, token] = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((x) => x.trim());
     if (protocol !== 'ocw' || !config.workerKey || token !== config.workerKey) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       return;
     }
 
+    if ([...sessions].some((s) => !s.closed)) {
+      socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
+      return;
+    }
     // --- Handshake.
     const key = req.headers['sec-websocket-key'];
     if (!key) {
@@ -496,14 +381,14 @@ export function createWsServer({ server: httpServer, config, emitEvent = () => {
 
     const session = new WsSession(socket, config, emitEvent);
     session.authorize(token);
-    for (const old of sessions) old.close(CLOSE_CODE.GOING_AWAY, 'reconnect');
+
     sessions.add(session);
     onConnect?.(socket, (type, payload) =>
       session.send(JSON.stringify({ type, payload })).catch(() => session.close()),
     );
 
     const decoder = createFrameDecoder();
-    decoderPerSocket.set(socket, decoder);
+
     // head — уже прикупленные HTTP-парсером байты после заголовков.
     if (head && head.length > 0) {
       for (const f of decoder.feed(head)) {
@@ -532,6 +417,7 @@ export function createWsServer({ server: httpServer, config, emitEvent = () => {
     });
 
     socket.on('close', () => {
+      session.close();
       sessions.delete(session);
     });
   });
@@ -559,7 +445,6 @@ function processMessage(session, text) {
     return;
   }
 
-  // Авторизация обязательна перед любыми событиями (кроме auth самого по себе).
   let obj;
   try {
     obj = JSON.parse(text);
@@ -584,31 +469,22 @@ function processMessage(session, text) {
   if (!session.authorized) return session.close(WS_CLOSE.AUTH_FAILED, 'key required');
   if (session.workerId && env.workerId !== session.workerId)
     return session.close(WS_CLOSE.EPOCH_CHANGED, 'unexpected worker');
-  let result;
+  if (env.type === 'heartbeat') return session.notePong();
+  if (!['snapshot', 'event'].includes(env.type)) return session.close(WS_CLOSE.POLICY_VIOLATION, 'unsupported event');
+  if (session.streamId && (session.workerEpoch !== env.workerEpoch || session.streamId !== env.streamId))
+    return session.close(WS_CLOSE.EPOCH_CHANGED, 'unexpected stream');
+  session.workerId = env.workerId;
+  session.workerEpoch = env.workerEpoch;
+  session.streamId = env.streamId;
   try {
-    result = handleEnvelope(session, env);
-    if (result.ok && !result.buffered && ['event', 'snapshot', 'log', 'status'].includes(env.type)) {
-      session.send(JSON.stringify({ type: 'ack', seq: session.lastSeq })).catch(() => session.close());
-    }
+    // Только после синхронного commit. Повтор получает уже сохранённую позицию.
+    const committed = session.emitEvent(env);
+    if (committed?.then) throw new Error('Синхронный commit обязателен');
+    const seq = Number.isSafeInteger(committed) ? committed : env.seq;
+    session.send(JSON.stringify({ type: 'ack', seq })).catch(() => session.close());
   } catch (e) {
     console.error('Ошибка записи события OCW', e.message);
     session.close(WS_CLOSE.INTERNAL_ERROR, 'event failed');
-    return;
-  }
-  if (result.closeCode) {
-    session.close(result.closeCode, result.closeReason);
-    return;
-  }
-  if (result.replayFrom !== undefined) {
-    // Replay запрошен — в подзадаче #13 будет через grpc-client + snapshot.
-    // Пока подтверждаем получение и готовим к replay.
-    // Отправляем ack с последним известным seq.
-    try {
-      session.send(JSON.stringify({ type: 'ack', seq: session.lastSeq, occurredAt: nowMs() }));
-    } catch {
-      // ignore
-    }
-    return;
   }
 }
 
