@@ -74,6 +74,7 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { openDev } from './lib/dev.mjs';
+import { ADMISSION_HEADER, openAdmissionHttp } from './lib/admission-http.mjs';
 import { openScopedReconciliation, SCOPED_HEADER } from './lib/scoped-reconciliation.mjs';
 import { isExecutorControlAdmin, isExecutorControlNamespace, parseExecutorControl } from './lib/dev-worker.mjs';
 import { verifyAppCheck, verifyIdTokenClaims } from './lib/firebase-auth.mjs';
@@ -122,6 +123,13 @@ const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
+const admissionHttp = openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
+if (
+  admissionHttp &&
+  ((await keys.list()).some((k) => k.id === admissionHttp.principal.id) ||
+    (await keys.hasHash(admissionHttp.tokenSha256)))
+)
+  throw Error('Ключ допуска не должен быть общим ключом Pack');
 if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
@@ -452,6 +460,17 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  // Отдельный вход до обычной авторизации, сверки, прокси и нормализации пути.
+  if (Object.hasOwn(req.headers, ADMISSION_HEADER) || req.url?.startsWith('/task-admission/')) {
+    if (!admissionHttp) throw new HttpError(404, 'Служебный допуск выключен');
+    if (['authorization', SCOPED_HEADER, DAILY_REPORT_AUTH_HEADER].some((h) => Object.hasOwn(req.headers, h)))
+      throw new HttpError(403, 'Ключ допуска нельзя совмещать с другими ключами');
+    const parts = admissionHttp.authorize(req);
+    const body = await readJsonBody(req, 16384);
+    admissionHttp.checkBody(body);
+    const [status, result] = await dev.route('POST', parts, new URLSearchParams(), body, admissionHttp.principal);
+    return json(res, status, result);
+  }
   if (Object.hasOwn(req.headers, SCOPED_HEADER)) {
     if (Object.hasOwn(req.headers, DAILY_REPORT_AUTH_HEADER))
       throw new HttpError(403, 'Служебные ключи нельзя совмещать');
@@ -1026,7 +1045,7 @@ server.requestTimeout = 60 * 60_000; // заливка jar на сотни МБ 
 server.listen(config.port, config.host, async () => {
   const s = store.stats();
   console.log(
-    `Сервер сборки: http://${config.host}:${config.port}, данные — ${config.dataDir}, ` +
+    `Сервер сборки: http://${config.host}:${server.address().port}, данные — ${config.dataDir}, ` +
       `снимков ${s.snapshots}, файлов ${s.blobs}, текущий — ${s.current ?? 'нет'}`,
   );
   console.log(

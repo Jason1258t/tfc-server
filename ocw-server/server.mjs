@@ -77,6 +77,7 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
   taskStore = openTaskStoreTfc({
     packBase: config.packBase,
     packToken: config.packToken,
+    admissionTokenFile: process.env.OCW_PACK_ADMISSION_TOKEN_FILE,
     workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
     project: 'pack',
   });

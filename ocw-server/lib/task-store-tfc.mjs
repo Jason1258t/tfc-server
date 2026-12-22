@@ -6,13 +6,14 @@
  *   insertDoc, insertArtifact, idempotencyGet, idempotencyPut, claim,
  *   expireStaleClaims, resetClaimsOnStart, clearClaimFields, stats, backup, close
  *
- * Все мутирующие операции идут через pack-server API с service-ключом OCW (OCW_PACK_TOKEN).
+ * Обычные операции идут через pack-server API с service-ключом OCW (OCW_PACK_TOKEN).
  * Claim/heartbeat/release — атомарные операции на стороне pack-server (локальный lock в адаптере не используется).
  * TaskRef для tfc: tfc:workspace/project:externalId, где externalId — числовой id dev-задачи pack-server.
  * Mapping TaskRef ↔ devId/URL ведёт адаптером; worker core не знает о devId.
  *
  * node:*. Без npm-зависимостей. 'type':'module'. JSDoc на русском.
  */
+import { admissionHeaders } from './admission-http.mjs';
 import { HttpError } from './util.mjs';
 
 /** Состояния TFC dev tracker → состояния TaskService v1 (lossless, обратная маппинг при записи). */
@@ -102,17 +103,18 @@ export function openTaskStoreTfc(config = {}) {
   if (!packToken) throw new Error('openTaskStoreTfc: нужен packToken (OCW_PACK_TOKEN)');
 
   const base = packBase.replace(/\/$/, '');
+  const admission = admissionHeaders(config.admissionTokenFile, base, packToken);
   const authHeaders = { Authorization: `Bearer ${packToken}`, 'Content-Type': 'application/json' };
 
   /** HTTP-запрос к pack-server. Бросает SOURCE_UNAVAILABLE (503) при недоступности/сетевой ошибке. */
-  async function tfcRequest(path, { method = 'GET', body, headers = {} } = {}) {
+  async function tfcRequest(path, { method = 'GET', body, headers = {} } = {}, credentials = authHeaders) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const res = await fetch(`${base}${path}`, {
         method,
         redirect: 'error',
-        headers: { ...authHeaders, ...headers },
+        headers: { ...credentials, ...headers },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
@@ -528,6 +530,11 @@ export function openTaskStoreTfc(config = {}) {
     return { file, size: fs.statSync(file).size, at: new Date().toISOString() };
   }
 
+  function admitted(id, action, body) {
+    if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(409, 'Неверный номер задачи');
+    const prefix = admission ? '/task-admission/v1' : '/dev';
+    return tfcRequest(prefix + '/tasks/' + id + '/' + action, { method: 'POST', body }, admission ?? authHeaders);
+  }
   function close() {
     // HTTP — соединений нет, закрывать нечего.
   }
@@ -547,11 +554,11 @@ export function openTaskStoreTfc(config = {}) {
       const n = parseExternalId(parseTaskRef(ref)?.externalId);
       if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
         throw new HttpError(409, 'Неверный адрес задачи');
-      return tfcRequest(`/dev/tasks/${n}/admitted-receipt`, { method: 'POST', body });
+      return admitted(n, 'admitted-receipt', body);
     },
     async admit(ref, devId, body) {
       if (ref !== `tfc:${workspace}/${project}:${devId}`) throw new HttpError(409, 'Неверный адрес задачи');
-      return tfcRequest(`/dev/tasks/${devId}/start-admitted`, { method: 'POST', body });
+      return admitted(devId, 'start-admitted', body);
     },
     db: null,
     tx,
