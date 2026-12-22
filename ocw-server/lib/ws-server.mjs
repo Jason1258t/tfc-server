@@ -8,6 +8,7 @@
  * Курсор хранит event-store вместе с данными, изменения состояния идут через gRPC.
  */
 
+import { statisticsProtocol } from './statistics.mjs';
 import { createHash } from 'node:crypto';
 import { encodeFrame, createFrameDecoder, closeFrame, pingPongFrame, OPCODE, CLOSE_CODE } from './ws-frame.mjs';
 
@@ -334,13 +335,14 @@ function processOneFrame(session, socket, frame) {
  * @param {Function} opts.emitEvent — (envelope) => number, вызывается на каждое применимое событие
  * @returns {object} { close() }
  */
-export function createWsServer({ server: httpServer, config, emitEvent = () => {}, onConnect }) {
+export function createWsServer({ server: httpServer, config, emitEvent = () => {}, onConnect, statistics, snapshot }) {
   const wssPath = '/ocw/events';
 
   const sessions = new Set();
 
   httpServer.on('upgrade', (req, socket, head) => {
-    if (req.url !== wssPath) {
+    const secondary = Boolean(statistics && req.url === '/ocw/statistics');
+    if (!secondary && req.url !== wssPath) {
       socket.destroy();
       return;
     }
@@ -352,7 +354,17 @@ export function createWsServer({ server: httpServer, config, emitEvent = () => {
       return;
     }
 
-    if ([...sessions].some((s) => !s.closed)) {
+    const active = (s) => {
+      if (s.secondary || s.closed || !s.authorized || !s.split || !s.snapshotId || s.workerEpoch < 1) return false;
+      const saved = snapshot();
+      return (
+        saved?.statisticsProtocol === statisticsProtocol &&
+        s.snapshotId === saved.eventId &&
+        s.workerEpoch === saved.workerEpoch
+      );
+    };
+    const control = secondary && [...sessions].find(active);
+    if ((secondary && !control) || [...sessions].some((s) => !s.closed && s.secondary === secondary)) {
       socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -382,30 +394,47 @@ export function createWsServer({ server: httpServer, config, emitEvent = () => {
     const session = new WsSession(socket, config, emitEvent);
     session.authorize(token);
 
+    session.secondary = secondary;
     sessions.add(session);
-    onConnect?.(socket, (type, payload) =>
-      session.send(JSON.stringify({ type, payload })).catch(() => session.close()),
-    );
-
-    const decoder = createFrameDecoder();
-
-    // head — уже прикупленные HTTP-парсером байты после заголовков.
-    if (head && head.length > 0) {
-      for (const f of decoder.feed(head)) {
-        if (!processOneFrame(session, socket, f)) return;
+    if (secondary) {
+      session.controlFrame = (f) => processOneFrame(session, socket, { ...f, payload: Buffer.from(f.payload) });
+      try {
+        const feed = statistics.attach(session, control, active);
+        socket.on('data', feed);
+        if (head.length) feed(head);
+      } catch {
+        session.close(WS_CLOSE.INTERNAL_ERROR, 'statistics unavailable');
       }
+    } else {
+      onConnect?.(socket, (type, payload) =>
+        session
+          .send(
+            JSON.stringify({
+              type,
+              payload: type === 'hello' && statistics ? { ...payload, statisticsProtocol } : payload,
+            }),
+          )
+          .catch(() => session.close()),
+      );
+      const decoder = createFrameDecoder();
+
+      // head — уже прикупленные HTTP-парсером байты после заголовков.
+      if (head && head.length > 0) {
+        for (const f of decoder.feed(head)) {
+          if (!processOneFrame(session, socket, f)) return;
+        }
+      }
+
+      socket.on('data', (chunk) => {
+        if (session.closed) return;
+        if (decoder.remainder().length + chunk.length > (config.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE) + 65536)
+          return session.close(CLOSE_CODE.MESSAGE_TOO_BIG, 'frame too large');
+        const frames = decoder.feed(chunk);
+        for (const f of frames) {
+          if (!processOneFrame(session, socket, f)) return;
+        }
+      });
     }
-
-    socket.on('data', (chunk) => {
-      if (session.closed) return;
-      if (decoder.remainder().length + chunk.length > (config.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE) + 65536)
-        return session.close(CLOSE_CODE.MESSAGE_TOO_BIG, 'frame too large');
-      const frames = decoder.feed(chunk);
-      for (const f of frames) {
-        if (!processOneFrame(session, socket, f)) return;
-      }
-    });
-
     socket.on('end', () => {
       session.close(CLOSE_CODE.GOING_AWAY, 'client end');
       sessions.delete(session);
@@ -489,7 +518,10 @@ function processMessage(session, text) {
     // Только после синхронного commit. Повтор получает уже сохранённую позицию.
     const committed = session.emitEvent(env);
     if (committed?.then) throw new Error('Синхронный commit обязателен');
-    if (env.type === 'snapshot') session.snapshotId = env.eventId;
+    if (env.type === 'snapshot') {
+      session.snapshotId = env.eventId;
+      session.split = env.payload?.statisticsProtocol === statisticsProtocol;
+    }
     const seq = Number.isSafeInteger(committed) ? committed : env.seq;
     session.send(JSON.stringify({ type: 'ack', seq })).catch(() => session.close());
   } catch (e) {
