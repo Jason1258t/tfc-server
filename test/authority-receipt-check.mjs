@@ -1,6 +1,10 @@
+import { bootAuthorityFixture } from './authority-http-fixture.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
+import { writeFileSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { openAuthorityHttp, AUTHORITY_HEADER } from '../pack-server/lib/authority-http.mjs';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
@@ -32,6 +36,62 @@ export async function exerciseAuthorityReceipt({ dir, taskId, claimIdentity, inv
     fetch(`http://127.0.0.1:${server.address().port}${suffix}`, {
       headers: { authorization: key, 'x-test-role': role },
     });
+  const token = 'tfcu_' + randomBytes(32).toString('base64url');
+  const file = join(dir, 'authority-fixture.json');
+  const expectedProject = dev.getTask(taskId).project;
+  writeFileSync(
+    file,
+    JSON.stringify({
+      id: 'authority:fixture',
+      role: 'authority',
+      project: expectedProject,
+      tokenSha256: createHash('sha256').update(token).digest('hex'),
+    }),
+    { mode: 0o600 },
+  );
+  const transport = openAuthorityHttp(file);
+  const req = {
+    method: 'GET',
+    url: `/task-authority/v1/tasks/${taskId}/consume-receipt?claimIdentity=${claimIdentity}&invocation=${invocation}`,
+    headers: {},
+    headersDistinct: { [AUTHORITY_HEADER]: ['Bearer ' + token] },
+  };
+  const authorized = transport.authorize(req);
+  const transportDev = openDev(dir, { authorityReceiptPrincipal: transport.principal.id });
+  try {
+    const [, result] = await transportDev.route('GET', authorized.parts, authorized.params, null, transport.principal);
+    transport.checkResult(result);
+    // Настоящий server.mjs читает уже committed fixture; paired bootstrap не включается.
+    for (const project of [expectedProject, 'other']) {
+      writeFileSync(
+        file,
+        JSON.stringify({
+          id: 'authority:fixture',
+          role: 'authority',
+          project,
+          tokenSha256: createHash('sha256').update(token).digest('hex'),
+        }),
+      );
+      const child = await bootAuthorityFixture(dir, file);
+      try {
+        const response = await fetch(child.origin + req.url, { headers: { [AUTHORITY_HEADER]: 'Bearer ' + token } });
+        assert.equal(response.status, project === expectedProject ? 200 : 403);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        if (project === expectedProject) assert.deepEqual(await response.json(), result);
+        const generic = await fetch(child.origin + '/dev/worker', { headers: { authorization: 'Bearer ' + token } });
+        assert.equal(generic.status, 403);
+      } finally {
+        await child.stop();
+      }
+    }
+    assert.throws(
+      () => transport.checkResult({ ...result, startReceipt: { ...result.startReceipt, project: 'other' } }),
+      { status: 403 },
+    );
+  } finally {
+    transportDev.close();
+    unlinkSync(file);
+  }
   const db = new DatabaseSync(join(dir, 'dev.db'));
   try {
     const response = await get();

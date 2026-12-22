@@ -2,10 +2,10 @@
 
 `openDev({ authorityReceiptPrincipal })` explicitly enables
 `GET tasks/:id/authority-consume-receipt?claimIdentity=<uuid>&invocation=<uuid>`.
-The production HTTP bootstrap does not enable this option. Without it the route returns 404.
+Without an explicitly configured private transport the production HTTP bootstrap leaves this option disabled and the route returns 404.
 The caller must have `via=key`, `role=authority` and the exact dedicated principal, distinct from
 the historical admission, controller and operator. This principal cannot use other Dev routes.
-This internal role is not registered in the ordinary keys pool. A future dedicated private HTTP authenticator must independently establish this identity; request JSON is not authentication.
+This internal role is not registered in the ordinary keys pool. The dedicated private HTTP authenticator establishes this identity; request JSON is not authentication.
 
 The response describes committed consume history with launch/control openness checked at the read snapshot. Current task revision, checklist and result acceptance are not inferred by this endpoint. It is **not**
 a fresh dispatch authorization, root permit, exclusion proof, or a solution to a read-to-start race.
@@ -31,3 +31,29 @@ an untrusted endpoint. The future producer must query the authenticated canonica
 The split-role test in `ordinary-launch.test.mjs` exercises this route through an isolated HTTP
 adapter, including role rejection, repeat reads, restart/key configuration changes, committed
 tampering and closed/revoked state. It uses disposable fixture identities, not production credentials.
+
+## Dedicated private HTTP transport
+
+`TASK_AUTHORITY_HTTP_FILE` is unset by default. When explicitly configured, it names a single-link
+regular JSON file owned by the process UID, mode 0600, at most 4096 bytes; symlinks are refused.
+Its exact schema is `{id,role,project,tokenSha256}`: `id=authority:<slug>`, `role=authority`,
+project is the enrolled project slug and tokenSha256 is lowercase SHA-256 hex of a dedicated
+`tfcu_<43 base64url characters>` token. The token is not registered in keys.json or global roles.
+The configured identity/hash cannot collide with the ordinary key pool, admission token or configured queue hash.
+
+Only the exact raw path
+`GET /task-authority/v1/tasks/:id/consume-receipt?claimIdentity=<uuid>&invocation=<uuid>`
+with one `X-TFC-Task-Authority: Bearer <token>` header is accepted. Query order is fixed;
+normalization, encoded alternatives, duplicate parameters, bodies and mixed credentials are refused.
+The dedicated namespace/header is intercepted before generic authentication, queue commands and proxy forwarding;
+the token prefix is refused in generic Authorization even when this transport is disabled.
+Success and errors use Cache-Control: no-store. The returned canonical receipt must match the configured project.
+Enabling this transport does not enable paired launch, direct panel mode, TaskService producer or dispatch.
+Real-server negative tests exercise the default-off and explicitly configured fixture transport. The split-role
+fixture additionally starts the actual pack-server/server.mjs against its already committed pair database,
+checks a genuine canonical HTTP 200 response against the independently read envelope, project mismatch 403
+and generic Authorization 403, then awaits child exit before database cleanup. The module adapter separately
+checks historical key rotation. These checks do not enable production pair bootstrap or make a physical task attempt.
+
+Only one canonical store may serve these receipts. Configuring this transport together with OCW_PROXY_BASE
+is a startup error: the local database cannot attest the external proxied store, and no fallback is allowed.

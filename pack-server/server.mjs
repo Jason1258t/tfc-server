@@ -107,6 +107,7 @@ import { openReports } from './lib/reports.mjs';
 import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
+import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
@@ -129,6 +130,7 @@ const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
 if (queueAccess && (await keys.hasHash(env.PACK_PANEL_QUEUE_TOKEN_SHA256))) throw Error('Нужен отдельный ключ очереди');
+const authorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
 const admissionHttp = openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
 if (
   admissionHttp &&
@@ -136,12 +138,23 @@ if (
     (await keys.hasHash(admissionHttp.tokenSha256)))
 )
   throw Error('Ключ допуска не должен быть общим ключом Pack');
+if (
+  authorityHttp &&
+  ((await keys.list()).some((k) => k.id === authorityHttp.principal.id) ||
+    (await keys.hasHash(authorityHttp.tokenSha256)) ||
+    authorityHttp.tokenSha256 === admissionHttp?.tokenSha256 ||
+    authorityHttp.tokenSha256 === env.PACK_PANEL_QUEUE_TOKEN_SHA256)
+)
+  throw Error('Ключ чтения квитанций должен быть отдельным');
+if (authorityHttp && config.ocwProxyBase)
+  throw Error('Каноническая квитанция требует локальный TaskService без прокси');
 if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
 const dev = openDev(config.dataDir, {
   legacy,
   admissionPrincipal: env.TASK_ADMISSION_KEY_ID,
+  authorityReceiptPrincipal: authorityHttp?.principal.id,
   ...(scopedReconciliation && {
     scopedReconciliation,
     verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
@@ -480,6 +493,29 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  if (Object.hasOwn(req.headers, AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!authorityHttp) throw new HttpError(404, 'Чтение квитанций выключено');
+    if (
+      [
+        'authorization',
+        ADMISSION_HEADER,
+        SCOPED_HEADER,
+        DAILY_REPORT_AUTH_HEADER,
+        queueHeader,
+        'x-firebase-appcheck',
+      ].some((h) => Object.hasOwn(req.headers, h))
+    )
+      throw new HttpError(403, 'Смешанные полномочия');
+    const { parts, params } = authorityHttp.authorize(req);
+    const [status, result] = await dev.route('GET', parts, params, null, authorityHttp.principal);
+    authorityHttp.checkResult(result);
+    return json(res, status, result);
+  }
+  if ((req.headers.authorization ?? '').startsWith('Bearer tfcu_')) {
+    res.setHeader('Cache-Control', 'no-store');
+    throw new HttpError(403, 'Ключ чтения квитанций требует отдельного входа');
+  }
   if (queueHeader in req.headers || req.url?.startsWith('/task-queue/')) {
     if (!queueAccess) throw new HttpError(404, 'Команды очереди выключены');
     if (
