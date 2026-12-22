@@ -73,6 +73,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { legacyOcw } from './lib/legacy-ocw.mjs';
 import { openDev } from './lib/dev.mjs';
 import { openScopedReconciliation, SCOPED_HEADER } from './lib/scoped-reconciliation.mjs';
 import { isExecutorControlAdmin, isExecutorControlNamespace, parseExecutorControl } from './lib/dev-worker.mjs';
@@ -106,6 +107,7 @@ import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
+const legacy = legacyOcw(env);
 const config = {
   port: Number(env.PORT ?? 8788),
   host: env.HOST ?? '127.0.0.1',
@@ -115,7 +117,7 @@ const config = {
   minFreeBytes: Number(env.MIN_FREE_BYTES ?? 1024 ** 3),
   maxJsonBody: 32 * 1024 ** 2,
   /** Временный compatibility proxy: /dev/* перенасляются на OCW сервер (см. lib/ocw-proxy.mjs). */
-  ocwProxyBase: env.OCW_PROXY_BASE ?? '',
+  ocwProxyBase: legacy ? '' : (env.OCW_PROXY_BASE ?? ''),
 };
 
 const store = await openStore(config.dataDir, config);
@@ -126,6 +128,7 @@ if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
 const dev = openDev(config.dataDir, {
+  legacy,
   admissionPrincipal: env.TASK_ADMISSION_KEY_ID,
   ...(scopedReconciliation && {
     scopedReconciliation,
@@ -541,6 +544,7 @@ async function handle(req, res) {
     }
     const who = await authorizeDev(req);
     if (!isExecutorControlAdmin(who)) throw new HttpError(403, 'Нужен администратор для переноса в очереди');
+    legacy?.ready();
     if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? ''))
       throw new HttpError(400, 'Нужно JSON-тело команды');
     const transferBody = await readJsonBody(req, 2048).catch((error) => {
@@ -548,6 +552,7 @@ async function handle(req, res) {
       throw error;
     });
     const command = parseQueueExecutorBody(transferBody);
+    legacy?.ready();
     return json(res, 200, await relayQueueExecutor(queueId, command));
   }
 
@@ -560,6 +565,7 @@ async function handle(req, res) {
     }
     const who = await authorizeDev(req);
     if (!isExecutorControlAdmin(who)) throw new HttpError(403, 'Нужен администратор для управления исполнителем');
+    legacy?.ready();
     const [id, action] = parseExecutorControl(req);
     const [status, out] = await dev.route(req.method, ['worker', 'executors', id, action], url.searchParams, null, who);
     return json(res, status, out);
@@ -612,13 +618,14 @@ async function handle(req, res) {
 
   // --- задачи разработки
   if (parts[0] === 'dev') {
-    devCors(req, res);
+    devCors(req, res, { allowPut: !!legacy && url.pathname === '/dev/worker/maintenance' });
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       return res.end();
     }
     const who = await authorizeAttachmentRequest(req.method, parts, () => authorizeDev(req));
     const devPath = parts.slice(1).map(decodeURIComponent);
+    legacy?.check(req.method, devPath, who);
     if (await devFileRoute(req, res, devPath, who)) return;
     // Пауза/возобновление, техстатус и обновление CLI — не канал сессий, идут напрямую в dev.route.
     const skipSession =
@@ -626,7 +633,14 @@ async function handle(req, res) {
       devPath[1] &&
       ['pause', 'resume', 'maintenance', 'opencode-update'].includes(devPath[1]);
     // Канал сессий воркера держит ответ открытым (SSE) — тело читает сам и только для своих POST
-    if (!skipSession && (await dev.sessions.route(req, res, devPath, url.searchParams, who, () => readJsonBody(req))))
+    if (
+      !skipSession &&
+      (await dev.sessions.route(req, res, devPath, url.searchParams, who, async () => {
+        const body = await readJsonBody(req);
+        legacy?.check(req.method, devPath, who);
+        return body;
+      }))
+    )
       return;
     const body =
       req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' ? await readJsonBody(req) : null;
@@ -1026,7 +1040,7 @@ server.requestTimeout = 60 * 60_000; // заливка jar на сотни МБ 
 server.listen(config.port, config.host, async () => {
   const s = store.stats();
   console.log(
-    `Сервер сборки: http://${config.host}:${config.port}, данные — ${config.dataDir}, ` +
+    `Сервер сборки: http://${config.host}:${server.address().port}, данные — ${config.dataDir}, ` +
       `снимков ${s.snapshots}, файлов ${s.blobs}, текущий — ${s.current ?? 'нет'}`,
   );
   console.log(

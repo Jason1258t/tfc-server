@@ -279,6 +279,7 @@ export function openDev(
   dataDir,
   {
     backupDays = 14,
+    legacy,
     admissionPrincipal,
     verifyAdmissionExclusion,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
@@ -994,6 +995,11 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
+    if (
+      !protectedSnapshot &&
+      (b.queueClaim !== undefined || b.executorAdmission !== undefined || b.artifactOnlyAdmission !== undefined)
+    )
+      legacy?.ready();
     if (scopedReconciliation?.reserved(Number(id)) && (!protectedSnapshot || !scopedReconciliation.authorize(who)))
       throw new HttpError(409, 'Задача зарезервирована для отдельной сверки');
     if (protectedSnapshot && getTask(id).claim_id) throw new HttpError(409, 'У задачи уже есть активный исполнитель');
@@ -1351,6 +1357,7 @@ export function openDev(
    * иначе имя ключа.
    */
   async function route(method, parts, params, body, who) {
+    legacy?.check(method, parts, who);
     const b = body ?? {};
     if (parts[0] === 'daily-reports') {
       if (!who) throw new HttpError(401, 'Нужен вход в Dev');
@@ -1401,7 +1408,7 @@ export function openDev(
       if (method === 'PUT') {
         if (!isWorkerKey(who))
           throw new HttpError(403, 'Снимок публикует воркер ключом администратора или исполнителя (admin/worker)');
-        return [200, { worker: workerSnapshot.put(b, who) }];
+        return [200, { worker: legacy ? legacy.publish(b, who, workerSnapshot) : workerSnapshot.put(b, who) }];
       }
       if (method === 'GET') return [200, { worker: workerSnapshot.get() }];
     }

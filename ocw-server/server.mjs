@@ -57,6 +57,12 @@ import { createWsServer } from './lib/ws-server.mjs';
 import { createIntegration } from './lib/integration.mjs';
 
 const config = loadConfig();
+const panelWrites = process.env.OCW_PANEL_WRITES ?? 'open';
+if (!['open', 'closed'].includes(panelWrites)) throw Error('Неизвестный OCW_PANEL_WRITES');
+function requirePanelWrite() {
+  if (panelWrites === 'closed')
+    throw new HttpError(409, 'Запись через прямую панель закрыта', { code: 'OCW_DIRECT_CLOSED' });
+}
 // Валидация adapter/storage при инициализации сервера (не скрытый фоллбэк).
 validateAdapterStorage(config);
 
@@ -338,6 +344,7 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && route === '/dev/session/log') {
     await identity(req);
+    requirePanelWrite();
     return json(res, 200, { request: streams.requestLog((await readJsonBody(req))?.task) });
   }
   if (req.method === 'GET' && route === '/dev/worker/statistics') {
@@ -352,6 +359,7 @@ async function handle(req, res) {
   }
   if (req.method === 'PUT' && route === '/dev/worker/maintenance') {
     const k = requireRole(await identity(req), 'admin');
+    requirePanelWrite();
     const worker = store.snapshot.maintenance(await readJsonBody(req), k);
     streams.publish(worker);
     return json(res, 200, { worker });
@@ -359,6 +367,7 @@ async function handle(req, res) {
   const action = /^\/dev\/worker\/(?:executors\/([\w-]{1,100})\/)?(pause|resume)$/.exec(route);
   if (req.method === 'POST' && action) {
     const k = requireRole(await identity(req), 'admin');
+    requirePanelWrite();
     const row = await panelCommand(
       integration,
       config.workerId,
@@ -378,6 +387,7 @@ async function handle(req, res) {
   if (parts[0] === 'dev' && parts[1] === 'worker' && parts.length === 2) {
     if (req.method === 'PUT') {
       const k = await who(req, 'worker');
+      requirePanelWrite();
       if (config.ws.cert || config.ws.key) throw new HttpError(409, 'Источник снимков — WSS');
       const body = await readJsonBody(req);
       const worker = store.snapshot.put(body, k);
@@ -414,6 +424,7 @@ async function handle(req, res) {
   // Старые адреса принимают один и тот же контракт с теми же правами и журналом.
   if (req.method === 'POST' && ['/dev/command', '/dev/sse/command'].includes(route)) {
     const actor = await who(req, 'admin');
+    requirePanelWrite();
     const body = await readJsonBody(req);
     if (body?.workerId !== config.workerId) throw new HttpError(403, 'Чужой воркер');
     if (!['PauseExecutor', 'ResumeExecutor'].includes(body.method))
