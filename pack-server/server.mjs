@@ -507,8 +507,9 @@ async function handle(req, res) {
       ].some((h) => Object.hasOwn(req.headers, h))
     )
       throw new HttpError(403, 'Смешанные полномочия');
-    const { parts, params } = authorityHttp.authorize(req);
-    const [status, result] = await dev.route('GET', parts, params, null, authorityHttp.principal);
+    const { parts, params, post } = authorityHttp.authorize(req);
+    const body = post ? await readJsonBody(req, 16384) : null;
+    const [status, result] = await dev.route(post ? 'POST' : 'GET', parts, params, body, authorityHttp.principal);
     authorityHttp.checkResult(result);
     return json(res, status, result);
   }

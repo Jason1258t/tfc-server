@@ -389,6 +389,11 @@ test('Две роли v3 — независимые подписи, однокр
 for (const mode of ['armed', 'unarmed', 'expired'])
   test('Остановка пары — ' + mode, (t) => checkPair(t, false, null, null, true, null, true, mode));
 
+for (const note of ['', 'Неизменяемое задание'])
+  test('Полная квитанция — note ' + JSON.stringify(note), (t) =>
+    checkPair(t, false, null, null, true, null, true, null, note),
+  );
+
 async function checkPair(
   t,
   dynamic,
@@ -398,6 +403,7 @@ async function checkPair(
   missing = null,
   split = false,
   stopMode = null,
+  grantNote = undefined,
 ) {
   let excluded = false;
   let verifyLaunch;
@@ -597,6 +603,7 @@ async function checkPair(
       executorId,
       profileId,
       branch: 'feat/fixture',
+      ...(grantNote !== undefined ? { note: grantNote } : {}),
       stateVersion: 5,
       expiresAt: Date.now() + 10000,
     };
@@ -774,6 +781,7 @@ async function checkPair(
         executorId,
         profileId,
         branch: 'feat/fixture',
+        ...(grantNote !== undefined ? { note: grantNote } : {}),
       },
       taskStore: {
         admit: () => assert.fail(),
@@ -832,6 +840,19 @@ async function checkPair(
       taskId: task.id,
       claimIdentity,
       invocation,
+      frozenRequest: {
+        ...(grantNote !== undefined ? { note: grantNote } : {}),
+        queueId: queueClaim.id,
+        generation: queueClaim.generation,
+        attempt: 1,
+        project: task.project,
+        expectedRev: task.rev,
+        claimIdentity,
+        executorId,
+        profileId,
+        branch: 'feat/fixture',
+        invocation,
+      },
       rotatedOptions: {
         ...paired,
         ordinaryCheckPolicy: policy,

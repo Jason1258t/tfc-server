@@ -14,7 +14,9 @@
  * node:*. Без npm-зависимостей. 'type':'module'. JSDoc на русском.
  */
 import { tfcArtifactContent } from './task-artifact-tfc.mjs';
-import { admissionHeaders, queueHeaders } from './admission-http.mjs';
+import { createHash, createPublicKey } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { admissionHeaders, queueHeaders, authorityHeaders } from './admission-http.mjs';
 import { HttpError } from './util.mjs';
 
 /** Состояния TFC dev tracker → состояния TaskService v1 (lossless, обратная маппинг при записи). */
@@ -106,10 +108,15 @@ export function openTaskStoreTfc(config = {}) {
   const base = packBase.replace(/\/$/, '');
   const queue = queueHeaders(config.queueTokenFile, base, packToken);
   const admission = admissionHeaders(config.admissionTokenFile, base, packToken);
+  const authority = authorityHeaders(config.authorityTokenFile, base, packToken);
   const authHeaders = { Authorization: `Bearer ${packToken}`, 'Content-Type': 'application/json' };
 
   /** HTTP-запрос к pack-server. Бросает SOURCE_UNAVAILABLE (503) при недоступности/сетевой ошибке. */
-  async function tfcRequest(path, { method = 'GET', body, headers = {} } = {}, credentials = authHeaders) {
+  async function tfcRequest(
+    path,
+    { method = 'GET', body, headers = {}, responseLimit } = {},
+    credentials = authHeaders,
+  ) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
@@ -120,7 +127,20 @@ export function openTaskStoreTfc(config = {}) {
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
-      const text = await res.text();
+      let text;
+      if (responseLimit) {
+        const chunks = [];
+        let total = 0;
+        for await (const part of res.body ?? []) {
+          total += part.length;
+          if (total > responseLimit) {
+            controller.abort();
+            throw new HttpError(409, 'Слишком большой ответ квитанции');
+          }
+          chunks.push(part);
+        }
+        text = Buffer.concat(chunks).toString('utf8');
+      } else text = await res.text();
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -542,6 +562,85 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   return {
+    ...(authority && {
+      async readAuthority(ref, kind, request) {
+        if (kind !== 'consumed') throw new HttpError(422, 'Вид квитанции не поддерживается');
+        const n = parseExternalId(parseTaskRef(ref)?.externalId);
+        if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
+          throw new HttpError(409, 'Неверный адрес задачи');
+        const result = await tfcRequest(
+          `/task-authority/v1/tasks/${n}/verified-consume-receipt`,
+          { method: 'POST', body: { schema: 1, request }, responseLimit: 32768 },
+          authority,
+        );
+        try {
+          const expected = [
+            'schema',
+            'kind',
+            'taskId',
+            'verifiedRequest',
+            'stateVersion',
+            'controllerSpkiDerBase64',
+            'controllerSpkiSha256',
+            'canonicalProofSha256',
+            'canonicalReceiptSha256',
+            'verifiedReceiptSha256',
+          ];
+          if (!result || Array.isArray(result) || Object.keys(result).sort().join(',') !== expected.sort().join(','))
+            throw Error('shape');
+          const der = Buffer.from(result.controllerSpkiDerBase64, 'base64');
+          const key = createPublicKey({ key: der, type: 'spki', format: 'der' });
+          if (
+            key.asymmetricKeyType !== 'ed25519' ||
+            key.export({ type: 'spki', format: 'der' }).toString('base64') !== result.controllerSpkiDerBase64
+          )
+            throw Error('key');
+          const canonical = (x) =>
+            Array.isArray(x)
+              ? '[' + x.map(canonical).join(',') + ']'
+              : x && typeof x === 'object'
+                ? '{' +
+                  Object.keys(x)
+                    .sort()
+                    .map((k) => JSON.stringify(k) + ':' + canonical(x[k]))
+                    .join(',') +
+                  '}'
+                : JSON.stringify(x);
+          const { verifiedReceiptSha256, ...envelope } = result ?? {};
+          if (
+            result?.schema !== 1 ||
+            result.kind !== 'consumed' ||
+            result.taskId !== n ||
+            !isDeepStrictEqual(result.verifiedRequest, request) ||
+            createHash('sha256').update(canonical(envelope)).digest('hex') !== verifiedReceiptSha256 ||
+            !Number.isSafeInteger(result.stateVersion) ||
+            result.stateVersion < 1 ||
+            !['controllerSpkiSha256', 'canonicalProofSha256', 'canonicalReceiptSha256'].every((k) =>
+              /^[a-f0-9]{64}$/.test(result[k]),
+            ) ||
+            typeof result.controllerSpkiDerBase64 !== 'string' ||
+            createHash('sha256').update(Buffer.from(result.controllerSpkiDerBase64, 'base64')).digest('hex') !==
+              result.controllerSpkiSha256
+          )
+            throw new HttpError(409, 'Каноническая квитанция не подтверждена');
+          return {
+            schema: 1,
+            protocol: 'task-authority/v1',
+            kind: 'consumed',
+            taskRef: ref,
+            taskId: result.taskId,
+            verifiedRequest: result.verifiedRequest,
+            stateVersion: result.stateVersion,
+            controllerSpkiDerBase64: result.controllerSpkiDerBase64,
+            controllerSpkiSha256: result.controllerSpkiSha256,
+            canonicalProofSha256: result.canonicalProofSha256,
+            canonicalReceiptSha256: result.canonicalReceiptSha256,
+          };
+        } catch {
+          throw new HttpError(409, 'Каноническая квитанция не подтверждена');
+        }
+      },
+    }),
     async reconcile(op, body) {
       if (op.capability) return tfcRequest('/dev/worker/reconciliation-capability');
       const n = parseExternalId(parseTaskRef(op.ref)?.externalId);

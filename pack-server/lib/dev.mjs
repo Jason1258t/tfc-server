@@ -8,6 +8,7 @@
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
 import { readAuthorityConsumeReceipt } from './authority-consume-receipt.mjs';
+import { verifiedConsumeReceipt } from './verified-consume-receipt.mjs';
 import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
@@ -1567,6 +1568,20 @@ export function openDev(
    * иначе имя ключа.
    */
   async function route(method, parts, params, body, who) {
+    if (parts[0] === 'tasks' && parts[2] === 'authority-verified-consume-receipt') {
+      if (!authorityReceiptPrincipal) throw new HttpError(404, 'Маршрут не найден');
+      if (who?.via !== 'key' || who.role !== 'authority' || who.id !== authorityReceiptPrincipal)
+        throw new HttpError(403, 'Нужен отдельный ключ чтения квитанций');
+      if (
+        method !== 'POST' ||
+        parts.length !== 3 ||
+        params.size ||
+        !/^[1-9]\d*$/.test(parts[1]) ||
+        !Number.isSafeInteger(Number(parts[1]))
+      )
+        throw new HttpError(400, 'Неверный запрос проверки квитанции');
+      return [200, verifiedConsumeReceipt(db, Number(parts[1]), body, who.id)];
+    }
     if (parts[0] === 'tasks' && parts[2] === 'authority-consume-receipt') {
       if (!authorityReceiptPrincipal) throw new HttpError(404, 'Маршрут не найден');
       if (who?.via !== 'key' || who.role !== 'authority' || who.id !== authorityReceiptPrincipal)

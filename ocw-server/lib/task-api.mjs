@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { authorityReadCapability } from './task-authority.mjs';
 /**
  * TaskService v1 — HTTP API встроенного трекера задач (builtin/sqlite).
  * Маршруты: GET/POST /tasks, GET/PATCH /tasks/:id, чек-лист, журнал, docs, artifacts.
@@ -70,6 +71,7 @@ function getCapabilities(adapter, taskStore) {
     // builtin/tfc не реализуют опциональные возможности task-service/v1 на этом этапе
     may[cap] = 'unsupported';
   }
+  may.authorityRead = authorityReadCapability(taskStore);
   const hasMust = (name) => {
     switch (name) {
       case 'create':

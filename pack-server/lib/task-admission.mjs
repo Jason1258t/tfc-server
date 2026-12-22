@@ -49,6 +49,30 @@ export function requireLaunchExclusion(
   conflict();
 }
 
+// Канонический digest сохраняет порядок и представление полей принятого запроса.
+export function admissionDigest(id, request, { exclusive = false, pairOwner } = {}) {
+  const { queueId, generation, attempt, project, expectedRev, executorId, profileId, branch, note, claimIdentity } =
+    request;
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        Number(id),
+        queueId,
+        generation,
+        attempt,
+        project,
+        expectedRev,
+        executorId,
+        profileId,
+        branch,
+        note,
+        ...(exclusive ? [request.invocation] : []),
+        ...(pairOwner !== undefined ? [pairOwner, claimIdentity] : []),
+      ]),
+    )
+    .digest('hex');
+}
+
 // Только выделенная учётная запись TaskService вправе подтвердить проверку состояния воркера.
 export function admittedStart(
   {
@@ -120,24 +144,7 @@ export function admittedStart(
   if (!exclusive && b.invocation !== undefined) throw new HttpError(409, 'Режим v3 выключен');
   pair?.match(id, b);
   const controller = pair?.controller ?? who.id;
-  const hash = createHash('sha256')
-    .update(
-      JSON.stringify([
-        Number(id),
-        queueId,
-        generation,
-        attempt,
-        project,
-        expectedRev,
-        executorId,
-        profileId,
-        branch,
-        note,
-        ...(exclusive ? [b.invocation] : []),
-        ...(pair ? [pair.owner, claimIdentity] : []),
-      ]),
-    )
-    .digest('hex');
+  const hash = admissionDigest(id, b, { exclusive, pairOwner: pair?.owner });
   return tx(() => {
     const t = getTask(id);
     const prev = db.prepare('select digest,state_version from task_admissions where identity=?').get(claimIdentity);

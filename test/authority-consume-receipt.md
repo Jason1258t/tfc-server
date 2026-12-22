@@ -79,3 +79,44 @@ It does not renew TTL, rerun current pinned acceptance or require the latest tas
 retain original freshness and immutable claim/role uniqueness: an expired stored proof remains held for
 manual review under #1090; no automatic overwrite, new completion or fresh grant repairs it.
 The root producer/release API and Worker stop orchestration remain separate work.
+
+## Verified frozen request through TaskService
+
+The raw GET remains diagnostic. Dedicated private authority credentials additionally permit only
+`POST /task-authority/v1/tasks/:id/verified-consume-receipt` with `{schema:1,request}`.
+The request has exactly queueId, generation, attempt, project, expectedRev, claimIdentity, executorId,
+profileId, branch and invocation, optionally plus note. Absence and empty note are distinct, without
+trim/coalescing. A bounded execution profile may separately require nonempty frozen note.
+The read helper recomputes the original admission digest through the same extracted pure function
+used by admission writes, with the authenticated historical pair owner. No new ledger is created.
+POST here is a bounded read, not general write permission. It verifies consumed only; stopped and
+terminal authority receipts are unsupported by this interface.
+
+OCW exposes the backend-neutral path
+`POST /task-authority/v1/tasks/<encodeURIComponent(TaskRef)>/verified-consume-receipt`.
+`OCW_TASK_AUTHORITY_HTTP_FILE` is an explicit private JSON enrollment with exact
+`{id,role,project,tokenSha256}` (`authority:<slug>`, role authority), owned by the process UID, mode0600,
+single-link, bounded4096 bytes. `X-OCW-Task-Authority: Bearer ocwu_<43 base64url>` is separate from all
+ordinary OCW credentials. Encoded TaskRef must round-trip exactly; queries, mixed credentials and
+normalization alternatives are refused before normal auth. The prefix is refused in generic Authorization.
+No role is added to the global pool. Default-off returns404; unsupported stores return422.
+
+The TFC adapter alone maps TaskRef to the private Pack endpoint. Its optional
+`OCW_PACK_AUTHORITY_TOKEN_FILE` holds the separate upstream tfcu_ credential (UID ownership,0600,
+single-link, at most64 bytes). The adapter requires HTTPS origin or loopback, refuses redirects,
+bounds the upstream response, validates exact request equality and canonical response hashes, then
+returns `{schema:1,protocol:'task-authority/v1',kind:'consumed',taskRef,taskId,verifiedRequest,stateVersion,
+controllerSpkiDerBase64,controllerSpkiSha256,canonicalProofSha256,canonicalReceiptSha256}`.
+Producer code does not interpret Pack scope arrays or construct devId URLs. It trusts its explicitly
+selected authenticated TaskService authority. No fallback to ordinary Pack credentials or another store exists.
+
+Optional `may.authorityRead` advertises the configured adapter implementation with consumed kind only;
+it is not an upstream readiness or installed-version claim. Builtin SQLite/Supabase/compatible remain
+unsupported without changing storage. Actual upstream refusal/unavailability remains a refusal.
+The integration fixture runs real OCW gateway → real Pack → committed paired database, covering absent,
+empty and nonempty note grants and digest mismatches. No execution, permit producer or root release is enabled.
+
+The generic `taskId` is obtained from the canonical stored start receipt, never supplied by the request.
+The TFC adapter requires it to equal its canonical TaskRef mapping before normalizing the response.
+Root enrollment compares this TaskService identity explicitly; Worker core does not parse a numeric suffix.
+The upstream response has exactly ten fields. verifiedReceiptSha256 covers canonical JSON of the other nine, including taskId; the hash never includes itself.

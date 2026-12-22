@@ -48,6 +48,10 @@ export function openAuth(dataDir, { roles = ROLES } = {}) {
       return k ? { id: k.id, name: k.name, role: k.role } : null;
     },
 
+    async hasHash(hash) {
+      await load();
+      return byHash.has(hash);
+    },
     async list() {
       await load();
       return list.map(view);

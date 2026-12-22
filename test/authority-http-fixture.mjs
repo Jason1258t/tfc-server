@@ -3,18 +3,32 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 export async function bootAuthorityFixture(dir, file, proxyBase) {
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../pack-server/server.mjs', import.meta.url))], {
-    env: {
-      PATH: process.env.PATH,
-      HOST: '127.0.0.1',
-      PORT: '0',
-      DATA_DIR: dir,
-      REPO_DIR: dir,
-      REPO_MANAGED: '0',
-      AUTO_BUILD: 'off',
-      ...(file ? { TASK_AUTHORITY_HTTP_FILE: file } : {}),
-      ...(proxyBase ? { OCW_PROXY_BASE: proxyBase } : {}),
-    },
+  return bootPrivateFixture('../pack-server/server.mjs', {
+    HOST: '127.0.0.1',
+    PORT: '0',
+    DATA_DIR: dir,
+    REPO_DIR: dir,
+    REPO_MANAGED: '0',
+    AUTO_BUILD: 'off',
+    ...(file ? { TASK_AUTHORITY_HTTP_FILE: file } : {}),
+    ...(proxyBase ? { OCW_PROXY_BASE: proxyBase } : {}),
+  });
+}
+export async function bootTaskAuthorityFixture(dir, file, packBase, tokenFile, adapter = 'tfc') {
+  return bootPrivateFixture('../ocw-server/server.mjs', {
+    OCW_HOST: '127.0.0.1',
+    OCW_PORT: '0',
+    OCW_DATA_DIR: dir,
+    OCW_TASKS_ADAPTER: adapter,
+    OCW_PACK_BASE: packBase,
+    OCW_PACK_TOKEN: 'fixture-unused-ordinary',
+    ...(file ? { OCW_TASK_AUTHORITY_HTTP_FILE: file } : {}),
+    ...(tokenFile ? { OCW_PACK_AUTHORITY_TOKEN_FILE: tokenFile } : {}),
+  });
+}
+async function bootPrivateFixture(script, env) {
+  const child = spawn(process.execPath, [fileURLToPath(new URL(script, import.meta.url))], {
+    env: { PATH: process.env.PATH, ...env },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   const stop = async () => {
