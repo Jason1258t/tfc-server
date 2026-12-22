@@ -532,6 +532,10 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   return {
+    async admit(ref, devId, body) {
+      if (ref !== `tfc:${workspace}/${project}:${devId}`) throw new HttpError(409, 'Неверный адрес задачи');
+      return tfcRequest(`/dev/tasks/${devId}/start-admitted`, { method: 'POST', body });
+    },
     db: null,
     tx,
     getTask,

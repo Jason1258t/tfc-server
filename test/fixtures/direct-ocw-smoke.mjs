@@ -1,0 +1,158 @@
+// Изолированный запуск с явно выбранной копией opencode-worker и временным тестовым сертификатом.
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openAuth } from '../../ocw-server/lib/auth.mjs';
+import { openDev } from '../../pack-server/lib/dev.mjs';
+const { Store } = await import(join(process.env.OCW_WORKER_DIR, 'store.mjs'));
+const { createControl, controlServer } = await import(join(process.env.OCW_WORKER_DIR, 'worker-control.mjs'));
+const { DirectChannel } = await import(join(process.env.OCW_WORKER_DIR, 'direct-channel.mjs'));
+const { createTaskServiceClient } = await import(join(process.env.OCW_WORKER_DIR, 'task-service-client.mjs'));
+import { mkdtempSync, readFileSync as file, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+const dir = mkdtempSync('/tmp/ocw1055-run-'),
+  auth = openAuth(dir),
+  daemon = await auth.add('daemon', 'worker', 'test'),
+  admin = (await auth.add('admin', 'admin', 'test')).key;
+const dev = openDev(dir + '/pack', { admissionPrincipal: 'trusted' });
+const who = { via: 'key', role: 'worker', id: 'trusted', name: 'Service' };
+const [, { task }] = await dev.route(
+  'POST',
+  ['tasks'],
+  new URLSearchParams(),
+  { status: 'queued', project: 'example', title: 'Проверка' },
+  { ...who, role: 'admin' },
+);
+const paths = [];
+const pack = createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, 'http://local');
+    paths.push(u.pathname);
+    let raw = '';
+    for await (const b of req) raw += b;
+    const [code, result] = await dev.route(
+      req.method,
+      u.pathname.split('/').slice(2),
+      u.searchParams,
+      raw ? JSON.parse(raw) : {},
+      who,
+    );
+    res.writeHead(code);
+    res.end(JSON.stringify(result));
+  } catch (e) {
+    console.error(e.message);
+    res.writeHead(e.status || 500);
+    res.end('{}');
+  }
+});
+const listen = async (s, host = '127.0.0.1') => {
+  s.listen(0, host);
+  await once(s, 'listening');
+  return String(s.address().port);
+};
+const free = async () => {
+  const s = createServer();
+  const p = await listen(s);
+  s.close();
+  return p;
+};
+const c = process.env.NODE_EXTRA_CA_CERTS,
+  k = process.env.OCW_TEST_KEY,
+  store = new Store(':memory:'),
+  opened = Promise.withResolvers();
+const worker = { store, model: {}, publishSnapshot: async () => opened.resolve() };
+const control = createControl(worker, 'main'),
+  grpc = controlServer(control, { cert: file(c), ca: file(c), key: file(k) });
+const port = await free(),
+  ws = await free();
+const child = spawn(process.execPath, ['server.mjs'], {
+  cwd: fileURLToPath(new URL('../../ocw-server/', import.meta.url)),
+  env: {
+    OCW_PORT: port,
+    OCW_DATA_DIR: dir,
+    WORKER_GRPC_HOST: 'localhost',
+    WORKER_GRPC_PORT: await listen(grpc, 'localhost'),
+    WORKER_GRPC_CA: c,
+    WORKER_GRPC_KEY: k,
+    WORKER_GRPC_CERT: c,
+    OCW_WS_HOST: '127.0.0.1',
+    OCW_WS_PORT: ws,
+    OCW_WS_WORKER_KEY: 'test',
+    OCW_WS_CERT: c,
+    OCW_WS_KEY: k,
+    OCW_ADMISSION_KEY_ID: daemon.id,
+    OCW_TASKS_ADAPTER: 'tfc',
+    OCW_PACK_BASE: 'http://127.0.0.1:' + (await listen(pack)),
+    OCW_PACK_TOKEN: 'test',
+  },
+  stdio: ['ignore', 'pipe', 'inherit'],
+});
+const abort = new AbortController();
+try {
+  await once(child.stdout, 'data');
+  const url = 'http://127.0.0.1:' + port,
+    client = createTaskServiceClient({ url, token: daemon.key, project: 'example', instanceId: 'main' });
+  const current = await client.get('tfc:pack/pack:' + task.id);
+  const channel = new DirectChannel({ url: 'wss://127.0.0.1:' + ws + '/ocw/events', token: 'test' });
+  channel.worker = worker;
+  channel.control = control;
+  const done = channel.stream('', () => {}, abort.signal);
+  await Promise.race([opened.promise, done]);
+  const queueId = randomUUID(),
+    claimIdentity = randomUUID(),
+    executorId = 'main',
+    profileId = 'ordinary-free',
+    generation = task.queueGeneration,
+    expectedRev = task.rev;
+  await channel.publish({
+    stateVersion: control.version(),
+    paused: false,
+    instances: [
+      { id: 'main', paused: false, role: 'primary', provider: 'fixture', name: 'main', status: 'busy', queueLen: 0 },
+    ],
+    currentByExecutor: {
+      main: {
+        queueId,
+        devId: task.id,
+        project: 'example',
+        attempts: 1,
+        queueGeneration: generation,
+        executorId,
+        executionProfileId: profileId,
+        trackerRev: expectedRev,
+      },
+    },
+  });
+  const start = () =>
+    client.start(current, { queueId, claimIdentity, executorId, profileId, attempt: 1, generation, expectedRev });
+  const result = await start();
+  assert.equal(result.task.status, 'doing');
+  assert.deepEqual(await start(), result);
+  const command = async (action, v) => {
+    const r = await fetch(url + '/dev/worker/' + action, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + admin },
+      body: JSON.stringify({ commandId: randomUUID(), expectedStateVersion: v }),
+    });
+    const data = await r.json();
+    assert.equal(data.state, 'applied');
+    return data;
+  };
+  assert.equal((await command('pause', 1)).result.manualPaused, true);
+  await assert.rejects(start(), { statusCode: 409 });
+  assert.equal((await command('resume', 2)).result.manualPaused, false);
+  assert(paths.every((p) => p.startsWith('/dev/tasks')));
+  console.log('PASS', paths);
+} finally {
+  abort.abort();
+  child.kill();
+  await once(child, 'exit');
+  grpc.stop();
+  pack.close();
+  store.db.close();
+  dev.close();
+  rmSync(dir, { recursive: true, force: true });
+}

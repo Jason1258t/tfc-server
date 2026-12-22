@@ -126,6 +126,7 @@ if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
 const dev = openDev(config.dataDir, {
+  admissionPrincipal: env.TASK_ADMISSION_KEY_ID,
   ...(scopedReconciliation && {
     scopedReconciliation,
     verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,

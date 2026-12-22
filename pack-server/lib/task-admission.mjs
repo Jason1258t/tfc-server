@@ -1,0 +1,101 @@
+import { HttpError } from './util.mjs';
+import { createHash } from 'node:crypto';
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const positive = (n) => Number.isSafeInteger(n) && n > 0;
+
+// Только выделенная учётная запись TaskService вправе подтвердить проверку состояния воркера.
+export function admittedStart(
+  { db, tx, getTask, readStartReceipt, blockedReasonFor, checks, setStatus, q, isWorker, principal },
+  id,
+  b,
+  who,
+) {
+  if (!principal || who.via !== 'key' || who.role !== 'worker' || who.id !== principal)
+    throw new HttpError(403, 'Нужен ключ допуска TaskService');
+  const {
+    queueId,
+    generation,
+    attempt,
+    claimIdentity,
+    project,
+    expectedRev,
+    executorId,
+    profileId,
+    branch,
+    note,
+    expiresAt,
+    stateVersion,
+  } = b;
+  if (
+    !uuid.test(queueId) ||
+    !uuid.test(claimIdentity) ||
+    typeof queueId !== 'string' ||
+    typeof claimIdentity !== 'string' ||
+    ![generation, attempt, expectedRev, stateVersion, expiresAt].every(positive) ||
+    !['main', 'freellmapi'].includes(executorId) ||
+    typeof profileId !== 'string' ||
+    !/^[a-z][a-z0-9-]{0,47}$/.test(profileId) ||
+    typeof project !== 'string' ||
+    !project ||
+    project.length > 40 ||
+    (branch !== undefined && (typeof branch !== 'string' || branch.length > 120)) ||
+    (note !== undefined && (typeof note !== 'string' || note.length > 2400))
+  )
+    throw new HttpError(400, 'Неверная привязка запуска');
+  const hash = createHash('sha256')
+    .update(
+      JSON.stringify([
+        Number(id),
+        queueId,
+        generation,
+        attempt,
+        project,
+        expectedRev,
+        executorId,
+        profileId,
+        branch,
+        note,
+      ]),
+    )
+    .digest('hex');
+  return tx(() => {
+    const t = getTask(id);
+    const prev = db.prepare('select digest from task_admissions where identity=?').get(claimIdentity);
+    if (prev) {
+      if (prev.digest !== hash) throw new HttpError(409, 'Повтор с другими параметрами');
+      return readStartReceipt(id, claimIdentity, who);
+    }
+    const now = Date.now();
+    if (
+      expiresAt <= now ||
+      expiresAt > now + 15000 ||
+      t.project !== project ||
+      t.status !== 'queued' ||
+      t.rev !== expectedRev ||
+      t.queue_generation !== generation ||
+      !t.worker_may_take ||
+      t.claim_id ||
+      !(isWorker(t.assignee) || t.assignee?.toLowerCase() === 'opencode') ||
+      blockedReasonFor(t.id)
+    )
+      throw new HttpError(409, 'Допуск истёк или постановка изменилась');
+    const by = 'OCWorker';
+    checks.migrate(t);
+    setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
+    if (note) q.addNote.run(t.id, by, 'note', note, now);
+    const after = getTask(t.id);
+    db.prepare('insert or replace into worker_start_receipt values (?,?,?,?,?,?,?,?,?)').run(
+      t.id,
+      who.id,
+      queueId,
+      generation,
+      attempt,
+      claimIdentity,
+      project,
+      by,
+      after.rev,
+    );
+    db.prepare('insert into task_admissions values(?,?,?,?)').run(claimIdentity, t.id, hash, stateVersion);
+    return readStartReceipt(t.id, claimIdentity, who);
+  }, true);
+}

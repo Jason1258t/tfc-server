@@ -27,6 +27,7 @@ jobs:
           node --test
           test/executor-control.test.mjs
           test/ocw-safe-start.test.mjs
+          test/task-admission.test.mjs
           test/ocw-panel.test.mjs
           test/attachment-write-policy.test.mjs
           test/artifact-only-admission.test.mjs

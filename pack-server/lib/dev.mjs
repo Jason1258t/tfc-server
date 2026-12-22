@@ -7,6 +7,7 @@
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
+import { admittedStart } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -65,6 +66,10 @@ create table if not exists tasks (
   rev integer not null default 1,
   legacy text unique,
   report_gaps integer not null default 0
+);
+create table if not exists task_admissions (
+ identity text primary key, task_id integer not null references tasks(id) on delete cascade,
+ digest text not null, state_version integer not null
 );
 create table if not exists worker_start_receipt (
   task_id integer primary key references tasks(id) on delete cascade,
@@ -274,6 +279,7 @@ export function openDev(
   dataDir,
   {
     backupDays = 14,
+    admissionPrincipal,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
     verifyReconciliationAuthority,
     authorizeReconciliationController,
@@ -1545,6 +1551,29 @@ export function openDev(
           return r;
         });
         return [200, { ...taskFull(t.id, 20), applied }];
+      }
+      if (id && sub === 'start-admitted' && method === 'POST' && parts.length === 3) {
+        if (scopedReconciliation?.reserved(Number(id))) throw new HttpError(409, 'Задача зарезервирована для сверки');
+        return [
+          200,
+          admittedStart(
+            {
+              db,
+              tx,
+              getTask,
+              readStartReceipt,
+              blockedReasonFor,
+              checks,
+              setStatus,
+              q,
+              isWorker,
+              principal: admissionPrincipal,
+            },
+            id,
+            b,
+            who,
+          ),
+        ];
       }
       if (id && sub === 'start-receipt' && method === 'GET')
         return [200, readStartReceipt(id, params.get('claimIdentity'), who)];

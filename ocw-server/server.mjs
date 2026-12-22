@@ -29,6 +29,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { createStreams } from './lib/streams.mjs';
+import { startAdmission } from './lib/start-admission.mjs';
 import { panelIdentity, materialize, panelCommand, commandView } from './lib/panel.mjs';
 import fs from 'node:fs';
 import { loadConfig } from './lib/config.mjs';
@@ -231,6 +232,32 @@ async function handle(req, res) {
     let reqBody = null;
     if (method === 'POST' || method === 'PATCH') {
       reqBody = await readJsonBody(req);
+    }
+    if (method === 'POST' && parts.length === 3 && parts[2] === 'start') {
+      const principal = process.env.OCW_ADMISSION_KEY_ID;
+      if (!principal || k.role !== 'worker' || principal !== k.id)
+        throw new HttpError(403, 'Нужен ключ запуска TaskService');
+      if (!config.ws.cert || !config.ws.key) throw new HttpError(409, 'Нужен приватный поток WSS');
+      const live = await integration.getWorkerState(config.workerId);
+      const snapshot = store.snapshot.get();
+      if (
+        !snapshot ||
+        !live.workerEpoch ||
+        live.workerEpoch !== snapshot.workerEpoch ||
+        live.stateVersion !== snapshot.stateVersion
+      )
+        throw new HttpError(409, 'Состояние воркера изменилось');
+      const result = await startAdmission({
+        principal,
+        workerId: config.workerId,
+        who: k,
+        taskStore,
+        ref: decodeURIComponent(parts[1]),
+        request: reqBody,
+        snapshot,
+      });
+      res.setHeader('Task-Service-Version', 'v1');
+      return json(res, 200, result);
     }
     const result = await taskApi.handle(method, parts, Object.fromEntries(url.searchParams), reqBody, k, req.headers);
     if (result !== null) {
