@@ -317,6 +317,69 @@ for (const mismatch of ['done', 'different', 'accepted-result', 'wrong-commit'])
 test('Адресная попытка v3 без снимка Pack', (t) => checkPair(t, false, null, null, true));
 async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
   let excluded = false;
+  let verifyLaunch;
+  let previousProof;
+  const fresh = (binding) => ({ binding, exclusive: true, validUntil: Date.now() + 5000 });
+  async function rejectInvalidProofs(action, phase) {
+    const reader = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
+    const tables = [
+      'tasks',
+      'notes',
+      'task_admissions',
+      'worker_start_receipt',
+      'worker_reconcile_control',
+      'ordinary_launch',
+    ];
+    const state = () => tables.map((table) => reader.prepare('select * from ' + table).all());
+    try {
+      const before = state();
+      for (const invalid of [
+        () => undefined,
+        () => false,
+        () => true,
+        () => {
+          throw Error('Источник недоступен');
+        },
+        async (binding) => fresh(binding),
+        async () => {
+          throw Error('Сбой проверки');
+        },
+        (binding) => ({ ...fresh(binding), exclusive: false }),
+        (binding) => ({ ...fresh(binding), validUntil: Date.now() - 1 }),
+        (binding) => ({ ...fresh(binding), validUntil: Date.now() + 60000 }),
+        (binding) => fresh({ ...binding }),
+        () => previousProof,
+      ]) {
+        let called = false;
+        verifyLaunch = (binding) => {
+          called = true;
+          return invalid(binding);
+        };
+        await assert.rejects(action(), conflict);
+        assert.equal(called, true);
+        assert.deepEqual(state(), before);
+      }
+    } finally {
+      reader.close();
+    }
+    verifyLaunch = (binding) => {
+      if (
+        binding.phase !== phase ||
+        binding.principal !== controller.id ||
+        binding.start.claimIdentity !== claimIdentity ||
+        binding.invocation !== invocation ||
+        binding.stateVersion !== 5 ||
+        binding.start.generation !== task.queueGeneration ||
+        !Object.isFrozen(binding) ||
+        !Object.isFrozen(binding.start) ||
+        !/^[a-f0-9]{64}$/.test(binding.admissionDigest)
+      )
+        return false;
+      if (phase === 'consume' && previousProof.binding.admissionDigest !== binding.admissionDigest) return false;
+      previousProof = fresh(binding);
+      return previousProof;
+    };
+  }
   const operator = generateKeyPairSync('ed25519');
   const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
   const a = generateKeyPairSync('ed25519'),
@@ -325,7 +388,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
     ...options,
     ...(direct && {
       admissionPrincipal: controller.id,
-      verifyAdmissionExclusion: (x) => excluded && x.stateVersion === 5,
+      verifyAdmissionExclusion: (x) => (x.phase ? verifyLaunch(x) : excluded && x.stateVersion === 5),
     }),
     verifyReconciliationAuthority: undefined,
     ordinaryEvidenceKeys: { controller: a.publicKey, witness: b.publicKey },
@@ -424,6 +487,7 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
       expiresAt: Date.now() + 10000,
     };
     await assert.rejects(post(path + 'start-admitted', { ...body, invocation: undefined }), conflict);
+    await rejectInvalidProofs(() => post(path + 'start-admitted', body), 'start');
     ({ startReceipt: start } = await post(path + 'start-admitted', body));
     assert.deepEqual((await post(path + 'admitted-receipt', body)).startReceipt, start);
     await assert.rejects(post(path + 'admitted-receipt', { ...body, invocation: randomUUID() }), conflict);
@@ -448,6 +512,16 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
       ).action,
       'reconciliation-evidence',
     );
+    const identity = { devId: task.id, queueId: queueClaim.id };
+    const running = {
+      ...slot,
+      attempts: 1,
+      status: 'running',
+      provider: executorId,
+      attempt: { number: 1, branch: 'feat/fixture' },
+    };
+    const provider = { ...identity, provider: executorId, slot: 1, status: 'running', attempt: running.attempt };
+    const instance = { id: executorId, paused: false, current: identity };
     const args = {
       consume: true,
       principal: 'daemon',
@@ -458,8 +532,12 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
         publishedAt: Date.now(),
         publishedBy: 'main',
         paused: false,
-        instances: [{ id: executorId, paused: false }],
-        currentByExecutor: { freellmapi: { ...slot, attempts: 1 } },
+        stateVersion: 5,
+        instances: [instance, { id: 'main', paused: false, current: null }],
+        current: running,
+        waiting: [{ devId: task.id + 1, queueId: randomUUID() }],
+        activeByProvider: { nvidia: null, freellmapi: provider },
+        currentByExecutor: { main: null, freellmapi: running },
       },
       request: {
         invocation,
@@ -479,7 +557,41 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
         reconcile: (op, body) => post(path + op.action, body),
       },
     };
-    await assert.rejects(startAdmission({ ...args, snapshot: { ...args.snapshot, paused: true } }), conflict);
+    const other = { ...identity, queueId: randomUUID() };
+    const unreachable = () => assert.fail('Противоречивый снимок не должен попадать в Pack');
+    for (const patch of [
+      { paused: true },
+      { publishedAt: Date.now() - 16000 },
+      { current: other },
+      { current: { ...running, queueGeneration: task.queueGeneration + 1 } },
+      { waiting: [other] },
+      { waiting: [{ ...identity, devId: task.id + 1 }] },
+      { waiting: Array(100).fill(null) },
+      { currentByExecutor: { freellmapi: running, main: other } },
+      { currentByExecutor: { freellmapi: { ...running, attempt: { number: 2 } } } },
+      { activeByProvider: { nvidia: other } },
+      { activeByProvider: { freellmapi: { ...provider, attempt: { number: 2 } } } },
+      { instances: [instance, { id: 'main', current: identity }] },
+      { instances: [{ ...instance, current: other }] },
+      { instances: [instance, instance] },
+    ]) {
+      for (const consume of [false, true])
+        await assert.rejects(
+          startAdmission({
+            ...args,
+            consume,
+            taskStore: { ...args.taskStore, admit: unreachable, lookupAdmission: unreachable },
+            snapshot: { ...args.snapshot, ...patch },
+          }),
+          conflict,
+        );
+    }
+    verifyLaunch = fresh;
+    await assert.rejects(startAdmission({ ...args, snapshot: { ...args.snapshot, stateVersion: 6 } }), conflict);
+    const grant = { claimIdentity, invocation, stateVersion: 5, expiresAt: Date.now() + 10000 };
+    for (const patch of [{ expiresAt: Date.now() - 1 }, { stateVersion: undefined }, { expiresAt: undefined }])
+      await assert.rejects(post(path + 'reconcile-launch', { ...grant, ...patch }), conflict);
+    await rejectInvalidProofs(() => startAdmission(args), 'consume');
     assert.deepEqual((await startAdmission(args)).launch, { invocation, claimIdentity });
     await assert.rejects(startAdmission(args), conflict);
   } else await post(path + 'reconcile-launch', { invocation, claimIdentity });

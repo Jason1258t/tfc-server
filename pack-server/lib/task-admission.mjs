@@ -3,6 +3,52 @@ import { createHash } from 'node:crypto';
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 
+// Источник удерживает исключение до COMMIT. Ссылка на новый объект исключает повтор
+// результата предыдущей проверки, даже для той же попытки и фазы.
+export function requireLaunchExclusion(
+  verify,
+  { phase, principal, start, invocation, admissionDigest, stateVersion, expiresAt },
+) {
+  const binding = Object.freeze({
+    phase,
+    principal,
+    start: Object.freeze({ ...start }),
+    invocation,
+    admissionDigest,
+    stateVersion,
+  });
+  const conflict = () => {
+    throw new HttpError(409, 'Нет свежего подтверждения исключительного запуска');
+  };
+  const now = Date.now();
+  if (
+    typeof verify !== 'function' ||
+    !positive(stateVersion) ||
+    !positive(expiresAt) ||
+    expiresAt <= now ||
+    expiresAt > now + 15000
+  )
+    conflict();
+  try {
+    const proof = verify(binding);
+    // Даже отклонённый Promise не должен остановить сервер после отказа.
+    if (proof instanceof Promise) proof.catch(() => {});
+    const validUntil = proof?.validUntil;
+    if (
+      proof?.then === undefined &&
+      proof?.binding === binding &&
+      proof.exclusive === true &&
+      positive(validUntil) &&
+      validUntil <= now + 15000 &&
+      Math.min(expiresAt, validUntil) > Date.now()
+    )
+      return;
+  } catch {
+    // Ошибка независимого источника равнозначна отсутствию подтверждения.
+  }
+  conflict();
+}
+
 // Только выделенная учётная запись TaskService вправе подтвердить проверку состояния воркера.
 export function admittedStart(
   {
@@ -20,6 +66,7 @@ export function admittedStart(
     launch,
     exclusive,
     signed,
+    verifyAdmissionExclusion,
   },
   id,
   b,
@@ -129,7 +176,18 @@ export function admittedStart(
     db.prepare('insert into task_admissions values(?,?,?,?)').run(claimIdentity, t.id, hash, stateVersion);
     const result = readStartReceipt(t.id, claimIdentity, who);
     enroll?.(t.id, who, result.startReceipt);
-    if (exclusive) launch.enroll(result.startReceipt, who.id, b.invocation);
+    if (exclusive) {
+      launch.enroll(result.startReceipt, who.id, b.invocation);
+      requireLaunchExclusion(verifyAdmissionExclusion, {
+        phase: 'start',
+        principal: who.id,
+        start: result.startReceipt,
+        invocation: b.invocation,
+        admissionDigest: hash,
+        stateVersion,
+        expiresAt,
+      });
+    }
     return result;
   }, true);
 }

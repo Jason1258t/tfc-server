@@ -107,8 +107,30 @@ signed-pair-v1 and consume-once-v1 before requesting this mode. Use the same
 invocation UUID in start-admitted and admitted-receipt for freellmapi /
 ordinary-local-code-v1. Neither response grants execution. Serialize the single
 reconcile-launch call (claimIdentity, invocation) with pause and dispatch.
+On the OCW → Pack hop only, OCW also supplies the fresh snapshot's stateVersion
+and expiresAt (publishedAt + 15000 ms). The version must match start-admitted.
+A Worker test adapter that bypasses OCW must provide both fields on consume
+and establish the independent reservation before calling start-admitted.
 Never execute after an ambiguous response. Use reconciliation-evidence and
 ordered completion as above. The admission and launch reservation share a
 transaction. The terminal transaction still requires independent synchronous
 exclusion through commit. Without it retain doing. This opt-in composition
 does not install a controller or switch production routes.
+
+
+For addressed v3, Pack calls verifyAdmissionExclusion synchronously inside
+each immediate transaction. The frozen binding contains phase (start or
+consume), principal, start (frozen receipt), invocation, admissionDigest and
+stateVersion. The trusted local source must independently validate the exact
+assignment and hold the queue lock through commit. Only then return
+`{ binding, exclusive: true, validUntil }` with the original binding object
+and a future Unix timestamp in milliseconds at most 15 seconds away.
+The object identity prevents replay of a previous callback result. It cannot
+replace the source's check of its own lease. A boolean, an asynchronous
+answer or a stale result fails closed. Receipt lookup grants no execution.
+For terminal reconciliation (no phase), keep the strict boolean contract.
+
+The #1096 direct-ordinary fixture must model the two launch phases separately
+from completion. Use a test-only source tied to its queue, claim, invocation
+and generation. Keep the Worker-facing HTTP payload unchanged. Verify the
+default, v3 and v3-lost smoke modes after combining the branches.
