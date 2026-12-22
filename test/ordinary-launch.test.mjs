@@ -376,7 +376,10 @@ for (const mismatch of ['done', 'different', 'accepted-result', 'wrong-commit'])
   test('Остаток запрещён до снятия снимка — ' + mismatch, (t) => checkPair(t, false, 'partial', mismatch));
 
 test('Адресная попытка v3 без снимка Pack', (t) => checkPair(t, false, null, null, true));
-async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
+for (const missing of ['controller', 'control', 'both'])
+  test('Раздельный допуск v3 без полномочий ' + missing, (t) => checkPair(t, false, null, null, true, missing));
+
+async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing = null) {
   let excluded = false;
   let verifyLaunch;
   let previousProof;
@@ -445,10 +448,15 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
   const dir = await mkdtemp(join(tmpdir(), 'pack-pair-'));
   const a = generateKeyPairSync('ed25519'),
     b = generateKeyPairSync('ed25519');
+  const admission = missing ? { ...controller, id: 'local-admission' } : controller;
   const paired = {
     ...options,
+    ...(missing && {
+      authorizeReconciliationController: (who) => authorized(who) || (who.id === admission.id && missing === 'control'),
+      authorizeReconciliationControl: (who) => authorized(who) || (who.id === admission.id && missing === 'controller'),
+    }),
     ...(direct && {
-      admissionPrincipal: controller.id,
+      admissionPrincipal: admission.id,
       verifyAdmissionExclusion: (x) => (x.phase ? verifyLaunch(x) : excluded && x.stateVersion === 5),
     }),
     verifyReconciliationAuthority: undefined,
@@ -531,10 +539,8 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
   };
   let start;
   if (direct) {
-    assert.equal(
-      (await send('GET', 'worker/reconciliation-capability')).reconciliation.admittedLaunch,
-      'invocation-v1',
-    );
+    const capability = await send('GET', 'worker/reconciliation-capability');
+    assert.equal(capability.reconciliation.admittedLaunch, missing ? undefined : 'invocation-v1');
     const body = {
       invocation,
       queueId: queueClaim.id,
@@ -549,6 +555,27 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false) {
       stateVersion: 5,
       expiresAt: Date.now() + 10000,
     };
+    if (missing) {
+      await assert.rejects(send('GET', 'worker/reconciliation-capability', {}, admission), { status: 403 });
+      const reader = new DatabaseSync(join(dir, 'dev.db'), { readOnly: true });
+      try {
+        const version = () => reader.prepare('pragma data_version').get().data_version;
+        const before = version();
+        for (const action of ['start-admitted', 'admitted-receipt']) {
+          await assert.rejects(post(path + action, body, controller), {
+            status: 403,
+          });
+          await assert.rejects(post(path + action, body, admission), {
+            status: 409,
+            message: 'Не подтверждён адресный контроллер v3',
+          });
+          assert.equal(version(), before);
+        }
+      } finally {
+        reader.close();
+      }
+      return;
+    }
     await assert.rejects(post(path + 'start-admitted', { ...body, invocation: undefined }), conflict);
     await rejectInvalidProofs(() => post(path + 'start-admitted', body), 'start');
     ({ startReceipt: start } = await post(path + 'start-admitted', body));
