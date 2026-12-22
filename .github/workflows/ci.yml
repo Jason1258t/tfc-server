@@ -20,10 +20,18 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 5cd311c3ef1ce7a30ed6acc3640e6741f106652c
+          path: legacy-pack
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
-      - run: >-
+      - name: Проверки с предыдущим Pack
+        env:
+          OCW_LEGACY_PACK: ${{ github.workspace }}/legacy-pack/pack-server/lib/dev.mjs
+        run: >-
           node --test
           test/executor-control.test.mjs
           test/ocw-safe-start.test.mjs
@@ -40,4 +48,5 @@ jobs:
           test/attempt-reconciliation.test.mjs
           test/ordinary-evidence-ledger.test.mjs
           test/ordinary-launch.test.mjs
+          test/ordinary-legacy-writer.test.mjs
           test/scoped-reconciliation.test.mjs
