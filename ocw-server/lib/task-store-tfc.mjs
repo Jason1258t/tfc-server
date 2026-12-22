@@ -181,7 +181,7 @@ export function openTaskStoreTfc(config = {}) {
         task.artifacts = full.files.map((f) => ({
           file_id: f.id ?? f.sha256,
           name: f.name,
-          mime: f.mime ?? f.type ?? null,
+          mime: f.mime ?? (config.transferArtifacts ? f.type : null) ?? null,
           sha256: f.sha256 ?? null,
           size: f.size ?? null,
           uploadedAt: f.createdAt ?? null,

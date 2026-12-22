@@ -86,7 +86,7 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
   taskStore = openTaskStoreTfc({
     packBase: config.packBase,
     packToken: config.packToken,
-    transferArtifacts: Boolean(process.env.OCW_ARTIFACT_KEY_ID),
+    transferArtifacts: Boolean(process.env.OCW_ARTIFACT_TOKEN_SHA256),
     admissionTokenFile: process.env.OCW_PACK_ADMISSION_TOKEN_FILE,
     workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
     project: 'pack',
@@ -225,10 +225,14 @@ function cors(req, res) {
 
 // ---------------------------------------------------------------- маршруты
 
-const transfer = artifactTransfer(taskStore, process.env.OCW_ARTIFACT_KEY_ID, config.maxBlobSize);
+const transfer = artifactTransfer(taskStore, process.env.OCW_ARTIFACT_TOKEN_SHA256, config.maxBlobSize);
 async function handle(req, res) {
   const url = new URL(req.url ?? '/', 'http://x');
   const parts = url.pathname.split('/').filter(Boolean);
+  // Служебный ключ не поступает в обычную проверку ключей или Firebase.
+  if (parts[0] === 'tasks' && parts[2] === 'artifacts' && parts.length > 3) return transfer(req, res, parts);
+  if ('x-ocw-artifact' in req.headers || req.headersDistinct.authorization?.some((v) => /^Bearer ocwa_/i.test(v)))
+    throw new HttpError(403, 'Ключ передачи вложений недопустим на этом маршруте');
 
   if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, health());
   if (req.method === 'GET' && url.pathname === '/ready') return json(res, 200, await readiness());
@@ -240,7 +244,6 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
-    if (parts[2] === 'artifacts' && parts.length > 3) return transfer(req, res, parts, who);
     const k = req.method === 'GET' ? { ...(await identity(req)), role: 'site' } : await who(req, 'site'); // аутентификация; роли проверяются внутри taskApi (чтение — любая, запись — admin/worker)
     const method = req.method;
     let reqBody = null;

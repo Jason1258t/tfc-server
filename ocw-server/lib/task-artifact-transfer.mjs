@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { HttpError } from './util.mjs';
 
 export const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -17,16 +17,25 @@ export async function boundedBytes(stream, size, max) {
   return Buffer.concat(chunks, total);
 }
 
-export function artifactTransfer(store, keyId, limit) {
+export function artifactTransfer(store, hash, limit) {
   const max = Math.min(limit, 8 * 1024 ** 2);
-  if (keyId && (!store.artifactContent || !Number.isSafeInteger(max) || max < 1))
+  if (hash !== undefined && !/^[a-f0-9]{64}$/.test(hash)) throw Error('Неверный хеш ключа передачи вложений');
+  const expected = hash && Buffer.from(hash, 'hex');
+  if (expected && (!store.artifactContent || !Number.isSafeInteger(max) || max < 1))
     throw Error('Нужны адаптер передачи файлов и лимит');
   let active = 0;
-  return async function transfer(req, res, parts, authenticate) {
-    if (!keyId || !store.artifactContent) throw new HttpError(404, 'Передача вложений отключена');
-    const who = await authenticate(req, 'admin');
-    if (who.role !== 'admin' || who.id !== keyId || req.headersDistinct.authorization?.length !== 1)
-      throw new HttpError(403, 'Нужен ключ передачи вложений');
+  return async function transfer(req, res, parts) {
+    if (!expected || !store.artifactContent) throw new HttpError(404, 'Передача вложений отключена');
+    const headers = req.headersDistinct['x-ocw-artifact'];
+    const token = /^Bearer (ocwa_[A-Za-z0-9_-]{43})$/.exec(headers?.[0])?.[1];
+    if (
+      !token ||
+      headers.length !== 1 ||
+      'authorization' in req.headers ||
+      'x-firebase-appcheck' in req.headers ||
+      !timingSafeEqual(expected, Buffer.from(digest(token), 'hex'))
+    )
+      throw new HttpError(403, 'Нужен отдельный ключ передачи вложений');
     const upload = parts.length === 4;
     if (
       req.url !== '/' + parts.join('/') ||
