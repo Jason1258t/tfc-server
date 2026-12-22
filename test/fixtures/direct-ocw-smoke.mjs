@@ -3,6 +3,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openAuth } from '../../ocw-server/lib/auth.mjs';
 import { openDev } from '../../pack-server/lib/dev.mjs';
+const { createTaskServiceReconciliation } = await import(
+  join(process.env.OCW_WORKER_DIR, 'task-service-reconciliation.mjs')
+);
+const { terminalIntent } = await import(join(process.env.OCW_WORKER_DIR, 'terminal-reconciliation.mjs'));
 const { Store } = await import(join(process.env.OCW_WORKER_DIR, 'store.mjs'));
 const { createControl, controlServer } = await import(join(process.env.OCW_WORKER_DIR, 'worker-control.mjs'));
 const { DirectChannel } = await import(join(process.env.OCW_WORKER_DIR, 'direct-channel.mjs'));
@@ -15,9 +19,23 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 const dir = mkdtempSync('/tmp/ocw1055-run-'),
   auth = openAuth(dir),
+  controller = await auth.add('controller', 'site', 'test'),
   daemon = await auth.add('daemon', 'worker', 'test'),
   admin = (await auth.add('admin', 'admin', 'test')).key;
-const dev = openDev(dir + '/pack', { admissionPrincipal: 'trusted' });
+// Только для стенда: имитируем два независимых источника. До их согласия менять статус запрещено.
+const claimIdentity = randomUUID();
+let locked = false,
+  verified = false;
+const dev = openDev(dir + '/pack', {
+  admissionPrincipal: 'trusted',
+  authorizeReconciliationController: (key) => key.id === 'trusted',
+  authorizeReconciliationControl: (key) => key.id === 'trusted',
+  verifyAdmissionExclusion: (binding) => locked && binding.start.claimIdentity === claimIdentity,
+  verifyReconciliationAuthority: (binding) =>
+    verified && binding.start.claimIdentity === claimIdentity
+      ? { kind: 'releasable', safeTerminal: true, noCompetingClaim: true, safeToReturn: true }
+      : null,
+});
 const who = { via: 'key', role: 'worker', id: 'trusted', name: 'Service' };
 const [, { task }] = await dev.route(
   'POST',
@@ -27,6 +45,7 @@ const [, { task }] = await dev.route(
   { ...who, role: 'admin' },
 );
 const paths = [];
+let beforeReply;
 const pack = createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://local');
@@ -40,6 +59,16 @@ const pack = createServer(async (req, res) => {
       raw ? JSON.parse(raw) : {},
       who,
     );
+    if (
+      u.pathname.endsWith('/reconcile-attempt-ordered') ||
+      (u.pathname.endsWith('/start-admitted') && paths.filter((x) => x === u.pathname).length === 1)
+    )
+      return res.destroy();
+    if (beforeReply && u.pathname.endsWith('/admitted-receipt')) {
+      const action = beforeReply;
+      beforeReply = null;
+      await action();
+    }
     res.writeHead(code);
     res.end(JSON.stringify(result));
   } catch (e) {
@@ -84,6 +113,7 @@ const child = spawn(process.execPath, ['server.mjs'], {
     OCW_WS_CERT: c,
     OCW_WS_KEY: k,
     OCW_ADMISSION_KEY_ID: daemon.id,
+    OCW_RECONCILIATION_KEY_ID: controller.id,
     OCW_TASKS_ADAPTER: 'tfc',
     OCW_PACK_BASE: 'http://127.0.0.1:' + (await listen(pack)),
     OCW_PACK_TOKEN: 'test',
@@ -102,7 +132,6 @@ try {
   const done = channel.stream('', () => {}, abort.signal);
   await Promise.race([opened.promise, done]);
   const queueId = randomUUID(),
-    claimIdentity = randomUUID(),
     executorId = 'main',
     profileId = 'ordinary-free',
     generation = task.queueGeneration,
@@ -160,7 +189,9 @@ try {
     assert.equal(data.state, 'applied');
     return data;
   };
-  assert.equal((await command('pause', 1)).result.manualPaused, true);
+  beforeReply = async () => assert.equal((await command('pause', 1)).result.manualPaused, true);
+  assert.equal((await lookup('start-receipt')).status, 409);
+  assert.equal(beforeReply, null);
   await assert.rejects(start(), { statusCode: 409 });
   assert.equal((await command('resume', 2)).result.manualPaused, false);
   await publish();
@@ -170,7 +201,42 @@ try {
   assert.equal((await lookup('start-receipt')).status, 409);
   assert.deepEqual(await (await lookup('inspect-start')).json(), { ...result, recoveryOnly: true });
   await assert.rejects(start(), { statusCode: 409 });
-  assert(paths.every((p) => p.startsWith('/dev/tasks')));
+  const request = {
+    queueId,
+    claimIdentity,
+    executorId,
+    profileId,
+    attempt: 1,
+    generation,
+    expectedRev,
+    project: task.project,
+  };
+  const terminal = createTaskServiceReconciliation({
+    url,
+    token: controller.key,
+    ref: current.id,
+    devId: task.id,
+    request,
+  });
+  for (const key of [admin, daemon.key]) {
+    assert.equal(
+      (await fetch(url + '/tasks/reconciliation-capability', { headers: { authorization: 'Bearer ' + key } })).status,
+      403,
+    );
+  }
+  assert.deepEqual((await terminal.inspectStart(current.id, task.id, request)).startReceipt, result.startReceipt);
+  const intent = terminalIntent(result.startReceipt, await terminal.readFence(result.startReceipt));
+  assert.equal((await terminal.deliver(intent)).state, 'conflict');
+  locked = true;
+  assert.equal((await terminal.deliver(intent)).state, 'conflict');
+  assert.equal(dev.getTask(task.id).status, 'doing');
+  verified = true;
+  const settled = await terminal.deliver(intent);
+  assert.equal(settled.state, 'committed');
+  assert.equal(settled.receipt.status, 'todo');
+  assert.deepEqual(await terminal.deliver(intent), settled);
+  assert.equal(dev.getTask(task.id).rev, expectedRev + 2);
+  assert(paths.every((p) => p.startsWith('/dev/tasks') || p === '/dev/worker/reconciliation-capability'));
   console.log('PASS', paths);
 } finally {
   abort.abort();

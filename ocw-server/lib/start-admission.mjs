@@ -17,6 +17,31 @@ export async function startAdmission({
   if (!taskStore.admit) throw new HttpError(422, 'Источник задач не поддерживает адресный допуск');
   const { queueId, generation, attempt, claimIdentity, project, expectedRev, executorId, profileId, branch, note } =
     request ?? {};
+  const row = validateAdmission(snapshot, workerId, request, now);
+  const binding = {
+    queueId,
+    generation,
+    attempt,
+    claimIdentity,
+    project,
+    expectedRev,
+    executorId,
+    profileId,
+    branch,
+    note,
+  };
+  const result = lookupOnly
+    ? await taskStore.lookupAdmission(ref, binding)
+    : await taskStore.admit(ref, row.devId, {
+        ...binding,
+        stateVersion: snapshot.stateVersion,
+        expiresAt: snapshot.publishedAt + 15000,
+      });
+  return { ...result, apiVersion: 'task-service/v1' };
+}
+
+export function validateAdmission(snapshot, workerId, request, now = Date.now()) {
+  const { queueId, generation, attempt, project, expectedRev, executorId, profileId } = request ?? {};
   const row = snapshot?.currentByExecutor?.[executorId];
   const instances = snapshot?.instances;
   if (
@@ -42,24 +67,5 @@ export async function startAdmission({
     )
   )
     throw new HttpError(409, 'Нет свежего подтверждения запуска');
-  const binding = {
-    queueId,
-    generation,
-    attempt,
-    claimIdentity,
-    project,
-    expectedRev,
-    executorId,
-    profileId,
-    branch,
-    note,
-  };
-  const result = lookupOnly
-    ? await taskStore.lookupAdmission(ref, binding)
-    : await taskStore.admit(ref, row.devId, {
-        ...binding,
-        stateVersion: snapshot.stateVersion,
-        expiresAt: snapshot.publishedAt + 15000,
-      });
-  return { ...result, apiVersion: 'task-service/v1' };
+  return row;
 }

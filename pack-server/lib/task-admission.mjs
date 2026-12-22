@@ -5,7 +5,7 @@ const positive = (n) => Number.isSafeInteger(n) && n > 0;
 
 // Только выделенная учётная запись TaskService вправе подтвердить проверку состояния воркера.
 export function admittedStart(
-  { db, tx, getTask, readStartReceipt, blockedReasonFor, checks, setStatus, q, isWorker, principal },
+  { db, tx, getTask, readStartReceipt, blockedReasonFor, checks, setStatus, q, isWorker, principal, enroll },
   id,
   b,
   who,
@@ -99,6 +99,8 @@ export function admittedStart(
       after.rev,
     );
     db.prepare('insert into task_admissions values(?,?,?,?)').run(claimIdentity, t.id, hash, stateVersion);
-    return readStartReceipt(t.id, claimIdentity, who);
+    const result = readStartReceipt(t.id, claimIdentity, who);
+    enroll?.(t.id, who, result.startReceipt);
+    return result;
   }, true);
 }

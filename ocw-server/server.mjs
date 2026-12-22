@@ -29,7 +29,8 @@
 import http from 'node:http';
 import https from 'node:https';
 import { createStreams } from './lib/streams.mjs';
-import { startAdmission } from './lib/start-admission.mjs';
+import { isController, reconciliationOperation } from './lib/task-reconciliation.mjs';
+import { startAdmission, validateAdmission } from './lib/start-admission.mjs';
 import { panelIdentity, materialize, panelCommand, commandView } from './lib/panel.mjs';
 import fs from 'node:fs';
 import { loadConfig } from './lib/config.mjs';
@@ -233,9 +234,21 @@ async function handle(req, res) {
     if (method === 'POST' || method === 'PATCH') {
       reqBody = await readJsonBody(req);
     }
+    const op = reconciliationOperation(parts, method, url.searchParams);
+    if (op) {
+      const operator = await who(req, 'site');
+      if (!isController(operator)) throw new HttpError(403, 'Нужен отдельный ключ контроллера');
+      if (!taskStore.reconcile) throw new HttpError(422, 'Источник задач не поддерживает сверку');
+      const result = await taskStore.reconcile(op, reqBody);
+      res.setHeader('Task-Service-Version', 'v1');
+      return json(res, 200, result);
+    }
     if (method === 'POST' && parts.length === 3 && ['start', 'start-receipt', 'inspect-start'].includes(parts[2])) {
       const principal = process.env.OCW_ADMISSION_KEY_ID;
-      if (!principal || k.role !== 'worker' || principal !== k.id)
+      if (
+        !(parts[2] === 'inspect-start' && isController(k)) &&
+        (!principal || k.role !== 'worker' || principal !== k.id)
+      )
         throw new HttpError(403, 'Нужен ключ запуска TaskService');
       if (parts[2] === 'inspect-start') {
         if (!taskStore.lookupAdmission) throw new HttpError(422, 'Источник задач не поддерживает сверку');
@@ -263,6 +276,20 @@ async function handle(req, res) {
         lookupOnly: parts[2] === 'start-receipt',
         snapshot,
       });
+      // Пока трекер фиксировал назначение, могла прийти пауза. После записи новую
+      // попытку не создаём, а право исполнения выдаём только на актуальной версии.
+      const after = await integration.getWorkerState(config.workerId);
+      const latest = store.snapshot.get();
+      if (
+        !wsServer?.hasSnapshot(latest) ||
+        after.workerEpoch !== live.workerEpoch ||
+        after.stateVersion !== live.stateVersion ||
+        latest.workerEpoch !== live.workerEpoch ||
+        latest.stateVersion !== live.stateVersion ||
+        validateAdmission(latest, config.workerId, reqBody).devId !== result.startReceipt?.devId
+      )
+        throw new HttpError(409, 'Состояние изменилось при подтверждении назначения');
+
       res.setHeader('Task-Service-Version', 'v1');
       return json(res, 200, result);
     }

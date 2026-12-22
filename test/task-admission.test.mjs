@@ -109,3 +109,82 @@ test('Адресный старт TaskService без публикации в Pac
   await assert.rejects(post(route, { ...b, profileId: 'changed' }), { status: 409 });
   await assert.rejects(post(route, { ...b, claimIdentity: randomUUID() }), { status: 409 });
 });
+
+for (const scenario of ['review', 'revoke', 'changed', 'restart', 'missing'])
+  test('Завершение адресного запуска без снимка Pack — ' + scenario, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'terminal-'));
+    const who = { via: 'key', role: 'worker', id: 'trusted', name: 'ocworker' };
+    let proof = false;
+    const options = {
+      admissionPrincipal: who.id,
+      authorizeReconciliationControl: (k) => k.id === who.id,
+      authorizeReconciliationController: (k) => k.id === who.id,
+      verifyAdmissionExclusion:
+        scenario === 'missing'
+          ? undefined
+          : (binding) => binding.stateVersion === 5 && binding.start.claimIdentity === claimIdentity,
+      verifyReconciliationAuthority: (b) =>
+        proof && {
+          kind: 'accepted',
+          safeTerminal: true,
+          noCompetingClaim: true,
+          deliverySatisfied: true,
+          reportId: b.reportId,
+        },
+    };
+    let dev = openDev(dir, options);
+    t.after(() => {
+      dev.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const post = async (path, b, key = who) =>
+      (await dev.route('POST', path.split('/'), new URLSearchParams(), b, key))[1];
+    const { task } = await post(
+      'tasks',
+      { status: 'queued', project: 'example', title: 'Проверка' },
+      { ...who, role: 'admin' },
+    );
+    const { id, project, queueGeneration: generation, rev: expectedRev } = task;
+    const queueId = randomUUID(),
+      claimIdentity = randomUUID(),
+      attempt = 1,
+      baseRev = expectedRev + 1;
+    const claim = { queueId, claimIdentity, generation, attempt };
+    const path = 'tasks/' + id + '/';
+    await post(path + 'start-admitted', {
+      ...claim,
+      project,
+      executorId: 'main',
+      profileId: 'ordinary-free',
+      stateVersion: 5,
+      expectedRev,
+      expiresAt: Date.now() + 10000,
+    });
+    await post(path + 'notes', { kind: 'report', text: 'Отчёт стенда' });
+    const fence = dev.attemptReconciliation.fence(id, who, claimIdentity);
+    const intent = { ...claim, baseRev, completionId: randomUUID(), fence };
+    const arm = () => post(path + 'reconciliation-arm', intent);
+    const finish = () => post(path + 'reconcile-attempt-ordered', intent);
+    if (scenario === 'missing') {
+      await assert.rejects(arm(), { status: 409 });
+    } else {
+      assert.equal((await arm()).control.state, 'armed');
+      await assert.rejects(finish(), { status: 409 });
+      if (scenario === 'revoke') await post(path + 'reconciliation-revoke', { ...claim, baseRev });
+      if (scenario === 'changed') await post(path + 'notes', { text: 'Внешнее изменение' });
+      if (scenario === 'restart') {
+        dev.close();
+        dev = openDev(dir, options);
+      }
+    }
+    proof = true;
+    if (['review', 'restart'].includes(scenario)) {
+      const final = await finish();
+      assert.equal(final.receipt.status, 'review');
+      assert.deepEqual(await finish(), final);
+      assert.equal(dev.getTask(id).rev, baseRev + 1);
+    } else {
+      await assert.rejects(finish(), { status: 409 });
+      assert.equal(dev.getTask(id).status, 'doing');
+    }
+  });

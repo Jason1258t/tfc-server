@@ -72,6 +72,7 @@ export function openAttemptReconciliation({
   setStatus,
   getFreshSnapshot,
   verifyAuthority,
+  verifyAdmissionExclusion,
   orderedControl = false,
 }) {
   // An explicit server-side authority implementation is required even in a fixture.
@@ -238,18 +239,41 @@ export function openAttemptReconciliation({
       if (getAttemptReceipt.get(id, b.claimIdentity)) throw conflict();
       requireGuard(id, who, b, payloadDigest);
       const { task, startReceipt } = matchCurrent(id, who, b);
-      // A fresh worker publication can veto the mutation, never authorize one.
-      const snapshot = getFreshSnapshot(who, Date.now(), { task, startReceipt });
-      const slots = snapshot?.currentByExecutor;
-      const competes = (entry) => entry?.devId === id || entry?.queueId === b.queueId;
-      if (
-        !slots ||
-        !Object.hasOwn(slots, 'main') ||
-        !Object.hasOwn(slots, 'freellmapi') ||
-        !Array.isArray(snapshot.waiting) ||
-        [snapshot.current, ...Object.values(slots), ...snapshot.waiting].some(competes)
-      )
-        throw conflict();
+      // Адресный запуск не зависит от снимка Pack. Независимая блокировка очереди должна
+      // сохраняться до конца транзакции. Сетевая проверка и пользовательский флаг недопустимы.
+      const admission = db
+        .prepare('select digest,state_version from task_admissions where task_id=? and identity=?')
+        .get(id, b.claimIdentity);
+      if (admission) {
+        if (
+          !orderedControl ||
+          typeof verifyAdmissionExclusion !== 'function' ||
+          verifyAdmissionExclusion(
+            Object.freeze({
+              principal: who.id,
+              start: Object.freeze({ ...startReceipt }),
+              completionId: b.completionId,
+              fence: b.fence,
+              admissionDigest: admission.digest,
+              stateVersion: admission.state_version,
+            }),
+          ) !== true
+        )
+          throw conflict();
+      } else {
+        // A fresh worker publication can veto the mutation, never authorize one.
+        const snapshot = getFreshSnapshot(who, Date.now(), { task, startReceipt });
+        const slots = snapshot?.currentByExecutor;
+        const competes = (entry) => entry?.devId === id || entry?.queueId === b.queueId;
+        if (
+          !slots ||
+          !Object.hasOwn(slots, 'main') ||
+          !Object.hasOwn(slots, 'freellmapi') ||
+          !Array.isArray(snapshot.waiting) ||
+          [snapshot.current, ...Object.values(slots), ...snapshot.waiting].some(competes)
+        )
+          throw conflict();
+      }
       const state = postClaimState(task);
       if (b.fence !== state.fence) throw conflict();
       // This synchronous verifier is intentionally not wired in production. It must read

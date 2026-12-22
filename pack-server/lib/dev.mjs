@@ -280,6 +280,7 @@ export function openDev(
   {
     backupDays = 14,
     admissionPrincipal,
+    verifyAdmissionExclusion,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
     verifyReconciliationAuthority,
     authorizeReconciliationController,
@@ -876,6 +877,7 @@ export function openDev(
       ? (who, now, { task }) => scopedSnapshot(who, now, 'terminal', task.updated_at)
       : workerSnapshot.getForExecutorAdmission,
     verifyAuthority: verifyReconciliationAuthority,
+    verifyAdmissionExclusion,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
 
@@ -1568,6 +1570,12 @@ export function openDev(
               q,
               isWorker,
               principal: admissionPrincipal,
+              enroll:
+                typeof verifyAdmissionExclusion === 'function' &&
+                authorizeReconciliationController?.(who) === true &&
+                authorizeReconciliationControl?.(who) === true
+                  ? attemptReconciliation?.orderedControl?.enroll
+                  : undefined,
             },
             id,
             b,

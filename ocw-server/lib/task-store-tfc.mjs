@@ -111,6 +111,7 @@ export function openTaskStoreTfc(config = {}) {
     try {
       const res = await fetch(`${base}${path}`, {
         method,
+        redirect: 'error',
         headers: { ...authHeaders, ...headers },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
@@ -532,6 +533,16 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   return {
+    async reconcile(op, body) {
+      if (op.capability) return tfcRequest('/dev/worker/reconciliation-capability');
+      const n = parseExternalId(parseTaskRef(op.ref)?.externalId);
+      if (!Number.isSafeInteger(n) || n < 1 || op.ref !== `tfc:${workspace}/${project}:${n}`)
+        throw new HttpError(409, 'Неверный адрес задачи');
+      return tfcRequest(`/dev/tasks/${n}/${op.action}${op.suffix}`, {
+        method: op.method,
+        ...(op.method === 'POST' && { body }),
+      });
+    },
     async lookupAdmission(ref, body) {
       const n = parseExternalId(parseTaskRef(ref)?.externalId);
       if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
