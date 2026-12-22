@@ -16,6 +16,7 @@ import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
+import { executeQueueCommand } from './panel-queue.mjs';
 import { openDailyReports, inputFields } from './daily-reports.mjs';
 import { summarizeDailyReport, describeDailyReport } from './daily-report-contract.mjs';
 import { DAILY_REPORT_WRITER } from './daily-report-keys.mjs';
@@ -1455,6 +1456,49 @@ export function openDev(
     checkTexts: (t) => checks.view(t).checklist.map((c) => c.text),
   });
 
+  /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
+  function reorderQueue(b) {
+    rejectUnknown(b, ['ids', 'by']);
+    const ids = b.ids;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 200 || !ids.every(Number.isInteger))
+      throw bad('ids — номера задач по порядку очереди');
+    if (new Set(ids).size !== ids.length) throw bad('ids — без повторов');
+    const rows = ids.map(getTask);
+    const outside = rows.find((t) => t.status !== 'queued');
+    if (outside) throw new HttpError(409, `Задача #${outside.id} не в очереди (${outside.status})`);
+    const queuedCount = db.prepare(`select count(*) c from tasks where status = 'queued'`).get().c;
+    if (queuedCount !== ids.length)
+      throw new HttpError(409, `В очереди ${queuedCount} задач, а в списке ${ids.length} — нужен полный порядок`);
+    // Порядок не должен нарушать зависимости: предшественник (blocks) должен быть done или стоять ранее в списке
+    const pos = new Map();
+    ids.forEach((id, i) => pos.set(id, i));
+    for (const id of ids) {
+      const preds = db.prepare("select source from links where target = ? and kind = 'blocks'").all(`#${id}`);
+      for (const { source } of preds) {
+        const predId = Number(source.slice(1));
+        const pred = q.task.get(predId);
+        if (!pred) continue;
+        if (pred.status === 'done') continue;
+        const ppos = pos.get(predId);
+        if (ppos === undefined || ppos >= pos.get(id))
+          throw new HttpError(
+            409,
+            `Задача #${predId} «${pred.title}» должна быть выполнена до #${id}, но стоит после или не в очереди`,
+          );
+      }
+    }
+    const now = Date.now();
+    tx(() => {
+      // Позиция — время постановки: чем раньше в списке, тем раньше штамп, новые в очереди встают в конец
+      ids.forEach((id, i) =>
+        db
+          .prepare('update tasks set queued_at = ?, updated_at = ?, rev = rev + 1 where id = ?')
+          .run(now - (ids.length - i), now, id),
+      );
+    });
+    return ids.map((id) => taskView(getTask(id)));
+  }
+
   // ---------------------------------------------------------------- маршруты /dev/…
 
   /**
@@ -1571,49 +1615,7 @@ export function openDev(
       return [200, { model: sub, stat: stat ?? null }];
     }
 
-    /** Порядок очереди воркера: панель на сайте пересортировывает, воркер забирает по списку */
-    function reorderQueue() {
-      rejectUnknown(b, ['ids', 'by']);
-      const ids = b.ids;
-      if (!Array.isArray(ids) || !ids.length || ids.length > 200 || !ids.every(Number.isInteger))
-        throw bad('ids — номера задач по порядку очереди');
-      if (new Set(ids).size !== ids.length) throw bad('ids — без повторов');
-      const rows = ids.map(getTask);
-      const outside = rows.find((t) => t.status !== 'queued');
-      if (outside) throw new HttpError(409, `Задача #${outside.id} не в очереди (${outside.status})`);
-      const queuedCount = db.prepare(`select count(*) c from tasks where status = 'queued'`).get().c;
-      if (queuedCount !== ids.length)
-        throw new HttpError(409, `В очереди ${queuedCount} задач, а в списке ${ids.length} — нужен полный порядок`);
-      // Порядок не должен нарушать зависимости: предшественник (blocks) должен быть done или стоять ранее в списке
-      const pos = new Map();
-      ids.forEach((id, i) => pos.set(id, i));
-      for (const id of ids) {
-        const preds = db.prepare("select source from links where target = ? and kind = 'blocks'").all(`#${id}`);
-        for (const { source } of preds) {
-          const predId = Number(source.slice(1));
-          const pred = q.task.get(predId);
-          if (!pred) continue;
-          if (pred.status === 'done') continue;
-          const ppos = pos.get(predId);
-          if (ppos === undefined || ppos >= pos.get(id))
-            throw new HttpError(
-              409,
-              `Задача #${predId} «${pred.title}» должна быть выполнена до #${id}, но стоит после или не в очереди`,
-            );
-        }
-      }
-      const now = Date.now();
-      tx(() => {
-        // Позиция — время постановки: чем раньше в списке, тем раньше штамп, новые в очереди встают в конец
-        ids.forEach((id, i) =>
-          db
-            .prepare('update tasks set queued_at = ?, updated_at = ?, rev = rev + 1 where id = ?')
-            .run(now - (ids.length - i), now, id),
-        );
-      });
-      return ids.map((id) => taskView(getTask(id)));
-    }
-    if (res === 'queue' && !id && method === 'POST') return [200, { tasks: reorderQueue() }];
+    if (res === 'queue' && !id && method === 'POST') return [200, { tasks: reorderQueue(b) }];
 
     if (res === 'tasks') {
       if (!id && method === 'GET') {
@@ -1912,6 +1914,19 @@ export function openDev(
   }
 
   return {
+    queueCommand(command, policy) {
+      return executeQueueCommand(command, policy, {
+        db,
+        tx,
+        getTask,
+        launch,
+        scopedReconciliation,
+        updateTask,
+        reorderQueue,
+        isWorker,
+        addNote: q.addNote,
+      });
+    },
     async route(...args) {
       try {
         return await route(...args);

@@ -38,6 +38,7 @@ import { openAuth, requireRole } from './lib/auth.mjs';
 import { openStore } from './lib/store.mjs';
 import { openTaskStore } from './lib/task-store.mjs';
 import { openTaskStoreSupabase } from './lib/task-store-supabase.mjs';
+import { panelQueue } from './lib/panel-queue.mjs';
 import { artifactTransfer } from './lib/task-artifact-transfer.mjs';
 import { openTaskStoreTfc } from './lib/task-store-tfc.mjs';
 import { openTaskStoreCompatible } from './lib/task-store-compatible.mjs';
@@ -87,6 +88,7 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
   taskStore = openTaskStoreTfc({
     packBase: config.packBase,
     packToken: config.packToken,
+    queueTokenFile: process.env.OCW_PACK_QUEUE_TOKEN_FILE,
     transferArtifacts: Boolean(process.env.OCW_ARTIFACT_TOKEN_SHA256),
     admissionTokenFile: process.env.OCW_PACK_ADMISSION_TOKEN_FILE,
     workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
@@ -195,9 +197,9 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, limit = config.maxBlobSize) {
   const len = Number(req.headers['content-length']);
-  const max = config.maxBlobSize;
+  const max = Math.min(config.maxBlobSize, limit);
   if (Number.isFinite(len) && len > max) throw new HttpError(413, 'Слишком большой запрос');
   const chunks = [];
   let size = 0;
@@ -245,6 +247,11 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
+    if (parts[1] === 'queue' && parts[2] === 'commands') {
+      const result = await panelQueue(req, config, taskStore, requirePanelWrite, readJsonBody);
+      res.setHeader('Task-Service-Version', 'v1');
+      return json(res, 200, result);
+    }
     if (parts[2] === 'withdraw') {
       if (!withdrawKeyId || !/^\/tasks\/[a-f0-9]{32}\/withdraw$/.test(req.url))
         throw new HttpError(404, 'Снятие с очереди недоступно');

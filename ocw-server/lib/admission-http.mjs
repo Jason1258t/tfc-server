@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 
 export function admissionHeaders(filename, base, packToken) {
+  return serviceHeaders(filename, base, packToken, /^tfca_[A-Za-z0-9_-]{43}$/, 'X-TFC-Task-Admission');
+}
+
+export function queueHeaders(filename, base, packToken) {
+  return serviceHeaders(filename, base, packToken, /^tfcq_[A-Za-z0-9_-]{43}$/, 'X-TFC-Panel-Queue');
+}
+
+function serviceHeaders(filename, base, packToken, pattern, header) {
   if (filename === undefined) return null;
   const url = new URL(base);
   if (
@@ -25,9 +33,8 @@ export function admissionHeaders(filename, base, packToken) {
     const buf = Buffer.alloc(65);
     const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
     const token = buf.toString('utf8', 0, bytes).trimEnd();
-    if (!/^tfca_[A-Za-z0-9_-]{43}$/.test(token) || token === packToken)
-      throw Error('Неверный ключ допуска TaskService');
-    return { 'X-TFC-Task-Admission': 'Bearer ' + token, 'Content-Type': 'application/json' };
+    if (!pattern.test(token) || token === packToken) throw Error('Неверный ключ допуска TaskService');
+    return { [header]: 'Bearer ' + token, 'Content-Type': 'application/json' };
   } finally {
     fs.closeSync(fd);
   }

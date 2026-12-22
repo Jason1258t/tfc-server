@@ -73,6 +73,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { queueHeader, queuePolicy } from './lib/panel-queue.mjs';
 import { legacyOcw } from './lib/legacy-ocw.mjs';
 import { openDev } from './lib/dev.mjs';
 import { ADMISSION_HEADER, openAdmissionHttp } from './lib/admission-http.mjs';
@@ -109,6 +110,7 @@ import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
 const legacy = legacyOcw(env);
+const queueAccess = queuePolicy(env);
 const config = {
   port: Number(env.PORT ?? 8788),
   host: env.HOST ?? '127.0.0.1',
@@ -125,6 +127,7 @@ const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
+if (queueAccess && (await keys.hasHash(env.PACK_PANEL_QUEUE_TOKEN_SHA256))) throw Error('Нужен отдельный ключ очереди');
 const admissionHttp = openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
 if (
   admissionHttp &&
@@ -463,6 +466,17 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  if (queueHeader in req.headers || req.url?.startsWith('/task-queue/')) {
+    if (!queueAccess) throw new HttpError(404, 'Команды очереди выключены');
+    if (
+      ['authorization', ADMISSION_HEADER, SCOPED_HEADER, DAILY_REPORT_AUTH_HEADER, 'x-firebase-appcheck'].some(
+        (h) => h in req.headers,
+      )
+    )
+      throw new HttpError(403, 'Смешанные полномочия');
+    queueAccess.authorize(req);
+    return json(res, 200, dev.queueCommand(await readJsonBody(req, 65536), queueAccess));
+  }
   // Отдельный вход до обычной авторизации, сверки, прокси и нормализации пути.
   if (Object.hasOwn(req.headers, ADMISSION_HEADER) || req.url?.startsWith('/task-admission/')) {
     if (!admissionHttp) throw new HttpError(404, 'Служебный допуск выключен');

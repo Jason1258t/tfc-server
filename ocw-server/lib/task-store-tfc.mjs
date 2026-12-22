@@ -14,7 +14,7 @@
  * node:*. Без npm-зависимостей. 'type':'module'. JSDoc на русском.
  */
 import { tfcArtifactContent } from './task-artifact-tfc.mjs';
-import { admissionHeaders } from './admission-http.mjs';
+import { admissionHeaders, queueHeaders } from './admission-http.mjs';
 import { HttpError } from './util.mjs';
 
 /** Состояния TFC dev tracker → состояния TaskService v1 (lossless, обратная маппинг при записи). */
@@ -104,6 +104,7 @@ export function openTaskStoreTfc(config = {}) {
   if (!packToken) throw new Error('openTaskStoreTfc: нужен packToken (OCW_PACK_TOKEN)');
 
   const base = packBase.replace(/\/$/, '');
+  const queue = queueHeaders(config.queueTokenFile, base, packToken);
   const admission = admissionHeaders(config.admissionTokenFile, base, packToken);
   const authHeaders = { Authorization: `Bearer ${packToken}`, 'Content-Type': 'application/json' };
 
@@ -561,6 +562,41 @@ export function openTaskStoreTfc(config = {}) {
       if (ref !== `tfc:${workspace}/${project}:${devId}`) throw new HttpError(409, 'Неверный адрес задачи');
       return admitted(devId, 'start-admitted', body);
     },
+    ...(queue && {
+      async queueCommand(command) {
+        const tasks = command.tasks.map((row) => {
+          if (
+            !row ||
+            Object.keys(row).sort().join(',') !== 'expectedGeneration,expectedRev,id' ||
+            typeof row.id !== 'string'
+          )
+            throw new HttpError(400, 'Неверные поля задачи');
+          const id = Number(row.id.split(':').at(-1));
+          if (!Number.isSafeInteger(id) || id < 1 || row.id !== `tfc:${workspace}/${project}:${id}`)
+            throw new HttpError(400, 'Неверная ссылка задачи');
+          return { ...row, id };
+        });
+        let result;
+        try {
+          result = await tfcRequest('/task-queue/v1/commands', { method: 'POST', body: { ...command, tasks } }, queue);
+        } catch (e) {
+          throw new HttpError(
+            [400, 403, 404, 409, 422].includes(e.status) ? e.status : 503,
+            'Команда не подтверждена источником очереди',
+          );
+        }
+        if (
+          !result ||
+          !['commandId', 'actor', 'project', 'action'].every((k) => result[k] === command[k]) ||
+          typeof result.replayed !== 'boolean' ||
+          !Array.isArray(result.tasks) ||
+          result.tasks.length !== tasks.length ||
+          !result.tasks.every((t, i) => t?.id === tasks[i].id && t.rev === tasks[i].expectedRev + 1)
+        )
+          throw new HttpError(502, 'Квитанция не соответствует команде');
+        return { ...result, tasks: result.tasks.map((t, i) => ({ ...t, id: command.tasks[i].id })) };
+      },
+    }),
     ...(config.transferArtifacts && { artifactContent: tfcArtifactContent(base, packToken, workspace, project) }),
     db: null,
     tx,

@@ -39,6 +39,7 @@ jobs:
           test/task-admission-http.test.mjs
           test/task-lease-response.test.mjs
           test/task-withdraw.test.mjs
+          test/panel-queue.test.mjs
           test/task-artifact-transfer.test.mjs
           test/ocw-panel.test.mjs
           test/legacy-ocw.test.mjs
