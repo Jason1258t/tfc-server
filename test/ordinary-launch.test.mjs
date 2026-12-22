@@ -1,3 +1,4 @@
+import { exerciseAuthorityReceipt } from './authority-receipt-check.mjs';
 import { observer } from './admission-observer.mjs';
 import { startAdmission } from '../ocw-server/lib/start-admission.mjs';
 import { reconciliationOperation } from '../ocw-server/lib/task-reconciliation.mjs';
@@ -813,6 +814,27 @@ async function checkPair(t, dynamic, outcome, mismatch, direct = false, missing 
     assert.deepEqual((await startAdmission(args)).launch, { invocation, claimIdentity });
     await assert.rejects(startAdmission(args), conflict);
   } else await post(path + 'reconcile-launch', { invocation, claimIdentity });
+  if (split)
+    await exerciseAuthorityReceipt({
+      dir,
+      taskId: task.id,
+      claimIdentity,
+      invocation,
+      rotatedOptions: {
+        ...paired,
+        ordinaryCheckPolicy: policy,
+        ordinaryEvidenceKeys: {
+          controller: generateKeyPairSync('ed25519').publicKey,
+          witness: generateKeyPairSync('ed25519').publicKey,
+        },
+        attestAdmissionPair: {
+          key: generateKeyPairSync('ed25519').publicKey,
+          read() {
+            throw Error('Историческое чтение не запрашивает новые подписи');
+          },
+        },
+      },
+    });
   const { notes } = await post(
     path + 'notes',
     {

@@ -7,6 +7,7 @@
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
+import { readAuthorityConsumeReceipt } from './authority-consume-receipt.mjs';
 import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
@@ -286,6 +287,7 @@ export function openDev(
     backupDays = 14,
     legacy,
     admissionPrincipal,
+    authorityReceiptPrincipal,
     attestAdmissionPair,
     verifyAdmissionExclusion: exclusionSource,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
@@ -1546,6 +1548,36 @@ export function openDev(
    * иначе имя ключа.
    */
   async function route(method, parts, params, body, who) {
+    if (parts[0] === 'tasks' && parts[2] === 'authority-consume-receipt') {
+      if (!authorityReceiptPrincipal) throw new HttpError(404, 'Маршрут не найден');
+      if (who?.via !== 'key' || who.role !== 'authority' || who.id !== authorityReceiptPrincipal)
+        throw new HttpError(403, 'Нужен отдельный ключ чтения квитанций');
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+      if (
+        method !== 'GET' ||
+        parts.length !== 3 ||
+        !/^[1-9]\d*$/.test(parts[1]) ||
+        !Number.isSafeInteger(Number(parts[1])) ||
+        [...params].length !== 2 ||
+        params.getAll('claimIdentity').length !== 1 ||
+        params.getAll('invocation').length !== 1 ||
+        !uuid.test(params.get('claimIdentity')) ||
+        !uuid.test(params.get('invocation'))
+      )
+        throw new HttpError(400, 'Нужны точные идентичности квитанции');
+      return [
+        200,
+        readAuthorityConsumeReceipt(
+          db,
+          Number(parts[1]),
+          params.get('claimIdentity'),
+          params.get('invocation'),
+          who.id,
+        ),
+      ];
+    }
+    if (who?.role === 'authority' || (authorityReceiptPrincipal && who?.id === authorityReceiptPrincipal))
+      throw new HttpError(403, 'Ключ предназначен только для чтения квитанции');
     legacy?.check(method, parts, who);
     if (
       pair &&
