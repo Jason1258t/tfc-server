@@ -124,7 +124,7 @@ const free = async () => {
 };
 const c = process.env.NODE_EXTRA_CA_CERTS,
   k = process.env.OCW_TEST_KEY,
-  store = new Store(':memory:'),
+  store = new Store(process.env.OCW_TEST_STATISTICS === '1' ? join(dir, 'worker.db') : ':memory:'),
   opened = Promise.withResolvers();
 const worker = {
   store,
@@ -185,8 +185,28 @@ try {
     profileId = v3 ? 'ordinary-local-code-v1' : 'ordinary-free',
     generation = task.queueGeneration,
     expectedRev = task.rev;
-  const publish = () =>
-    channel.publish({
+  async function checkStatistics() {
+    assert.equal(channel.statisticsProtocol, 'statistics-v1');
+    const headers = { authorization: 'Bearer ' + admin };
+    const endpoint = url + '/dev/worker/statistics?workerEpoch=';
+    assert.equal((await fetch(endpoint + control.workerEpoch)).status, 401);
+    assert.equal((await fetch(endpoint + (control.workerEpoch + 1), { headers })).status, 409);
+    let response;
+    const until = Date.now() + 6000;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      response = await fetch(endpoint + control.workerEpoch, { headers });
+    } while (response.status === 204 && Date.now() < until);
+    assert.equal(response.status, 200);
+    const sample = await response.json();
+    assert.equal(sample.workerEpoch, control.workerEpoch);
+    assert.equal(sample.cursor.seq, 1);
+    assert.deepEqual(await (await fetch(url + '/dev/stats', { headers })).json(), { stats: sample.stats });
+  }
+  let verifyStatistics = process.env.OCW_TEST_STATISTICS === '1';
+  const publish = async () => {
+    await channel.publish({
+      statisticsProtocol: channel.statisticsProtocol,
       stateVersion: control.version(),
       paused: false,
       instances: [
@@ -213,6 +233,11 @@ try {
         },
       },
     });
+    if (verifyStatistics) {
+      verifyStatistics = false;
+      await checkStatistics();
+    }
+  };
   await publish();
   if (v3) {
     await scenario.run({

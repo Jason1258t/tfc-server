@@ -44,8 +44,9 @@ async function boot(t, dir, env) {
   throw Error('Pack не запустился');
 }
 
-for (const enabled of [false, true])
-  test('HTTP Pack — адресный допуск ' + (enabled ? 'включён' : 'выключен'), async (t) => {
+for (const mode of ['off', 'legacy', 'closed', 'rollback'])
+  test('HTTP Pack — адресный допуск ' + mode, async (t) => {
+    const enabled = mode !== 'off';
     const dir = mkdtempSync(join(tmpdir(), 'pack-http-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const file = join(dir, 'service.json'),
@@ -66,7 +67,9 @@ for (const enabled of [false, true])
       join(dir, 'keys.json'),
       JSON.stringify(roles.map((role) => ({ id: role, name: role, role, hash: hash(keys[role]) }))),
     );
-    const env = enabled ? { TASK_ADMISSION_HTTP_FILE: file } : {};
+    const env = enabled
+      ? { TASK_ADMISSION_HTTP_FILE: file, PACK_OCW_LEGACY_MODE: mode, PACK_OCW_ROLLBACK_KEY_ID: 'worker' }
+      : {};
     const { origin, stop } = await boot(t, dir, env);
     const ordinary = (role) => ({ Authorization: 'Bearer ' + keys[role] });
     const auth = { 'X-TFC-Task-Admission': 'Bearer ' + token };
@@ -124,11 +127,41 @@ for (const enabled of [false, true])
       (await send(path, { ...auth, 'X-TFC-Reconciliation-Authorization': 'Bearer test' }, body)).status,
       403,
     );
+    if (mode === 'closed' || mode === 'rollback') {
+      for (const [method, url] of [
+        ['GET', 'worker'],
+        ['POST', 'worker/pause'],
+        ['POST', 'queue'],
+        ['POST', 'worker/opencode-update'],
+        ['PUT', 'worker'],
+      ]) {
+        const result = await send('/dev/' + url, ordinary('admin'), {}, method);
+        if (mode === 'rollback' && method === 'PUT') {
+          assert.equal(result.status, 403);
+          continue;
+        }
+        assert.equal(result.status, 409, url);
+        assert.equal((await result.json()).code, mode === 'closed' ? 'OCW_LEGACY_CLOSED' : 'OCW_LEGACY_NOT_READY');
+      }
+    }
     const first = await store.admit(ref, id, body);
     assert.equal(first.task.rev, expectedRev + 1);
     assert.ok(first.startReceipt);
     assert.deepEqual((await store.admit(ref, id, body)).startReceipt, first.startReceipt);
     await assert.rejects(store.admit(ref, id, { ...body, expectedRev: expectedRev + 1 }), { status: 409 });
+    if (mode === 'rollback') {
+      const snap = {
+        updatedAt: Date.now(),
+        paused: true,
+        currentByExecutor: { main: null, freellmapi: null },
+        instances: [],
+        waiting: [],
+        history: [],
+      };
+      assert.equal((await send('/dev/worker', ordinary('worker'), snap, 'PUT')).status, 200);
+      assert.equal((await send('/dev/worker', ordinary('admin'), {}, 'GET')).status, 200);
+      assert.deepEqual((await store.lookupAdmission(ref, body)).startReceipt, first.startReceipt);
+    }
     await stop();
     const next = await boot(t, dir, env);
     assert.deepEqual((await adapter(next.origin).lookupAdmission(ref, body)).startReceipt, first.startReceipt);

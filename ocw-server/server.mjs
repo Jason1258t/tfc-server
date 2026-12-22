@@ -52,15 +52,23 @@ import { assessTask } from './lib/assessment.mjs';
 import { matrixEntry } from './lib/availability.mjs';
 import { health, readiness, setStore, setTaskStore } from './lib/health.mjs';
 import { HttpError } from './lib/util.mjs';
+import { createStatistics, statisticsProtocol } from './lib/statistics.mjs';
 import { createWsServer } from './lib/ws-server.mjs';
 import { createIntegration } from './lib/integration.mjs';
 
 const config = loadConfig();
+const panelWrites = process.env.OCW_PANEL_WRITES ?? 'open';
+if (!['open', 'closed'].includes(panelWrites)) throw Error('Неизвестный OCW_PANEL_WRITES');
+function requirePanelWrite() {
+  if (panelWrites === 'closed')
+    throw new HttpError(409, 'Запись через прямую панель закрыта', { code: 'OCW_DIRECT_CLOSED' });
+}
 // Валидация adapter/storage при инициализации сервера (не скрытый фоллбэк).
 validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
 const store = openStore(config.dataDir);
+const statistics = createStatistics(config.dataDir);
 const streams = createStreams(store);
 const identity = (req) => panelIdentity(req, config, auth);
 setStore(store);
@@ -342,14 +350,22 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && route === '/dev/session/log') {
     await identity(req);
+    requirePanelWrite();
     return json(res, 200, { request: streams.requestLog((await readJsonBody(req))?.task) });
+  }
+  if (req.method === 'GET' && route === '/dev/worker/statistics') {
+    await identity(req);
+    return statistics.respond(res, store.snapshot.get(), url.searchParams.get('workerEpoch'));
   }
   if (req.method === 'GET' && route === '/dev/stats') {
     await identity(req);
-    return json(res, 200, { stats: store.snapshot.get()?.stats ?? [] });
+    const snapshot = store.snapshot.get();
+    if (snapshot?.statisticsProtocol === statisticsProtocol) return statistics.respond(res, snapshot, null, true);
+    return json(res, 200, { stats: snapshot?.stats ?? [] });
   }
   if (req.method === 'PUT' && route === '/dev/worker/maintenance') {
     const k = requireRole(await identity(req), 'admin');
+    requirePanelWrite();
     const worker = store.snapshot.maintenance(await readJsonBody(req), k);
     streams.publish(worker);
     return json(res, 200, { worker });
@@ -357,6 +373,7 @@ async function handle(req, res) {
   const action = /^\/dev\/worker\/(?:executors\/([\w-]{1,100})\/)?(pause|resume)$/.exec(route);
   if (req.method === 'POST' && action) {
     const k = requireRole(await identity(req), 'admin');
+    requirePanelWrite();
     const row = await panelCommand(
       integration,
       config.workerId,
@@ -376,6 +393,7 @@ async function handle(req, res) {
   if (parts[0] === 'dev' && parts[1] === 'worker' && parts.length === 2) {
     if (req.method === 'PUT') {
       const k = await who(req, 'worker');
+      requirePanelWrite();
       if (config.ws.cert || config.ws.key) throw new HttpError(409, 'Источник снимков — WSS');
       const body = await readJsonBody(req);
       const worker = store.snapshot.put(body, k);
@@ -412,6 +430,7 @@ async function handle(req, res) {
   // Старые адреса принимают один и тот же контракт с теми же правами и журналом.
   if (req.method === 'POST' && ['/dev/command', '/dev/sse/command'].includes(route)) {
     const actor = await who(req, 'admin');
+    requirePanelWrite();
     const body = await readJsonBody(req);
     if (body?.workerId !== config.workerId) throw new HttpError(403, 'Чужой воркер');
     if (!['PauseExecutor', 'ResumeExecutor'].includes(body.method))
@@ -1128,6 +1147,8 @@ if (config.ws.cert && config.ws.key) {
         maxMessageSize: config.ws.maxMessageSize,
       },
       store,
+      statistics,
+      snapshot: () => store.snapshot.get(),
       onConnect: streams.workerStream,
       emitEvent: (env) => materialize(env, store, streams, config.workerId),
     });

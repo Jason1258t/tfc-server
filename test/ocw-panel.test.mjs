@@ -85,6 +85,18 @@ test('Команда с квитанцией, повтором, конфликт
   );
   assert.equal(lost.state, 'reconciling');
   integration.channels.grpc.getCommandResult = async () => ({ ...receipt, found: true });
+  integration.channels.grpc.getCapabilities = async () => {
+    throw Error('Канал недоступен');
+  };
+  const retry = await panelCommand(
+    integration,
+    'main',
+    { commandId: 'two', expectedWorkerEpoch: 9, expectedStateVersion: 2 },
+    'u',
+    '',
+    'resume',
+  );
+  assert.equal(retry.state, 'applied');
   assert.equal((await integration.reconcileCommand('main', 'two')).state, 'applied');
 });
 
@@ -373,3 +385,63 @@ test('Миграция журнала сохраняет старую квита
   assert.equal(row.result.paused, true);
   assert.throws(() => commandView(row), { status: 409 });
 });
+
+test(
+  'Два POST через разные соединения SQLite, сверка и поздняя ошибка первого вызова',
+  { timeout: 5000 },
+  async (t) => {
+    const config = { dataDir: dir(t), workerGrpc: {} };
+    const servers = [createIntegration({ config }), createIntegration({ config })];
+    let mutations = 0,
+      reads = 0,
+      preflight = 0;
+    const started = Promise.withResolvers(),
+      delayed = Promise.withResolvers();
+    for (const api of servers) {
+      const grpc = api.channels.grpc;
+      grpc.getCapabilities = async () => {
+        if (++preflight > 1) throw Error('Канал недоступен');
+        return { methods: ['WorkerEpochV1'] };
+      };
+      grpc.getState = async () => ({ workerEpoch: 9, stateVersion: 1 });
+      grpc.pauseExecutor = async () => {
+        mutations++;
+        started.resolve();
+        return delayed.promise;
+      };
+      grpc.getCommandResult = async () => {
+        reads++;
+        return { found: true, state: 'APPLIED', result: { workerEpoch: 9, paused: true }, stateVersion: 2 };
+      };
+    }
+    let index = 0;
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const part of req) body += part;
+      const row = await panelCommand(servers[index++], 'main', JSON.parse(body), 'admin', '', 'pause');
+      res.end(JSON.stringify(commandView(row)));
+    });
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+      for (const api of servers) api.close();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const post = () =>
+      fetch('http://127.0.0.1:' + server.address().port + '/dev/worker/pause', {
+        method: 'POST',
+        body: JSON.stringify({ commandId: 'race', expectedStateVersion: 1, expectedWorkerEpoch: 9 }),
+      }).then((r) => r.json());
+    const first = post();
+    await started.promise;
+    const duplicate = await post();
+    delayed.reject(Error('Поздний таймаут'));
+    const original = await first;
+    assert.equal(duplicate.state, 'applied');
+    assert.deepEqual(original, duplicate);
+    assert.deepEqual([mutations, preflight, reads], [1, 1, 1]);
+    servers[0].journal.expireCommands(Date.now() + 60000);
+    assert.equal(servers[1].journal.getCommand('main', 'race').state, 'applied');
+  },
+);
