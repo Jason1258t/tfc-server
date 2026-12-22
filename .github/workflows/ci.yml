@@ -30,6 +30,7 @@ jobs:
           test/task-admission.test.mjs
           test/task-admission-http.test.mjs
           test/task-lease-response.test.mjs
+          test/task-artifact-transfer.test.mjs
           test/ocw-panel.test.mjs
           test/legacy-ocw.test.mjs
           test/ocw-statistics.test.mjs

@@ -38,6 +38,7 @@ import { openAuth, requireRole } from './lib/auth.mjs';
 import { openStore } from './lib/store.mjs';
 import { openTaskStore } from './lib/task-store.mjs';
 import { openTaskStoreSupabase } from './lib/task-store-supabase.mjs';
+import { artifactTransfer } from './lib/task-artifact-transfer.mjs';
 import { openTaskStoreTfc } from './lib/task-store-tfc.mjs';
 import { openTaskStoreCompatible } from './lib/task-store-compatible.mjs';
 import { createTaskApi } from './lib/task-api.mjs';
@@ -85,6 +86,7 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
   taskStore = openTaskStoreTfc({
     packBase: config.packBase,
     packToken: config.packToken,
+    transferArtifacts: Boolean(process.env.OCW_ARTIFACT_KEY_ID),
     admissionTokenFile: process.env.OCW_PACK_ADMISSION_TOKEN_FILE,
     workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
     project: 'pack',
@@ -223,6 +225,7 @@ function cors(req, res) {
 
 // ---------------------------------------------------------------- маршруты
 
+const transfer = artifactTransfer(taskStore, process.env.OCW_ARTIFACT_KEY_ID, config.maxBlobSize);
 async function handle(req, res) {
   const url = new URL(req.url ?? '/', 'http://x');
   const parts = url.pathname.split('/').filter(Boolean);
@@ -237,6 +240,7 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
+    if (parts[2] === 'artifacts' && parts.length > 3) return transfer(req, res, parts, who);
     const k = req.method === 'GET' ? { ...(await identity(req)), role: 'site' } : await who(req, 'site'); // аутентификация; роли проверяются внутри taskApi (чтение — любая, запись — admin/worker)
     const method = req.method;
     let reqBody = null;

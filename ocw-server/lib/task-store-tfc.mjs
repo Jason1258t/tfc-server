@@ -13,6 +13,7 @@
  *
  * node:*. Без npm-зависимостей. 'type':'module'. JSDoc на русском.
  */
+import { tfcArtifactContent } from './task-artifact-tfc.mjs';
 import { admissionHeaders } from './admission-http.mjs';
 import { HttpError } from './util.mjs';
 
@@ -180,7 +181,7 @@ export function openTaskStoreTfc(config = {}) {
         task.artifacts = full.files.map((f) => ({
           file_id: f.id ?? f.sha256,
           name: f.name,
-          mime: f.mime ?? null,
+          mime: f.mime ?? f.type ?? null,
           sha256: f.sha256 ?? null,
           size: f.size ?? null,
           uploadedAt: f.createdAt ?? null,
@@ -560,6 +561,7 @@ export function openTaskStoreTfc(config = {}) {
       if (ref !== `tfc:${workspace}/${project}:${devId}`) throw new HttpError(409, 'Неверный адрес задачи');
       return admitted(devId, 'start-admitted', body);
     },
+    ...(config.transferArtifacts && { artifactContent: tfcArtifactContent(base, packToken, workspace, project) }),
     db: null,
     tx,
     getTask,
