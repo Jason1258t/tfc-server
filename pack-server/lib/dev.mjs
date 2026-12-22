@@ -1753,7 +1753,7 @@ export function openDev(
         if (!Number.isInteger(claimTtl) || claimTtl <= 0)
           throw new HttpError(400, 'claimTtl должен быть положительным целым числом мс');
         const now = Date.now();
-        tx(() => {
+        return tx(() => {
           const cur = getTask(id);
           launch.available(cur.id);
           if (cur.status === 'doing' || cur.status === 'claimed')
@@ -1764,8 +1764,8 @@ export function openDev(
             `update tasks set status = 'doing', assignee = ?, claim_id = ?, claim_ttl = ?, claim_expires_at = ?, updated_at = ?, rev = rev + 1 where id = ?`,
           ).run(by, claimId, claimTtl, now + claimTtl, now, t.id);
           q.addNote.run(t.id, by, 'system', `claim задачи: claimId=${claimId}, ttl=${claimTtl}мс`, now);
+          return [201, taskFull(t.id, 20)];
         });
-        return [201, taskFull(getTask(id), 20)];
       }
       /** Heartbeat: продлить аренду claim только у текущего claim-холдера. */
       if (id && sub === 'heartbeat' && method === 'POST') {
@@ -1783,7 +1783,7 @@ export function openDev(
         if (!Number.isInteger(claimTtl) || claimTtl <= 0)
           throw new HttpError(400, 'claimTtl должен быть положительным целым числом мс');
         const now = Date.now();
-        tx(() => {
+        return tx(() => {
           const cur = getTask(id);
           if (cur.claim_id !== b.claimId)
             throw new HttpError(403, 'INSUFFICIENT_RIGHTS: аренда claim истекла или task изменилась');
@@ -1797,8 +1797,8 @@ export function openDev(
             `heartbeat задачи: аренда продлена (claimId=${b.claimId}, ttl=${claimTtl}мс)`,
             now,
           );
+          return [200, taskFull(t.id, 20)];
         });
-        return [200, taskFull(getTask(id), 20)];
       }
       /** Release: освободить задачу из claim только у текущего claim-холдера. */
       if (id && sub === 'release' && method === 'POST') {
@@ -1813,15 +1813,15 @@ export function openDev(
           throw new HttpError(403, 'INSUFFICIENT_RIGHTS: только claim-холдер может освободить задачу');
         if (b.baseRev !== undefined) checkRev(t, b.baseRev, `Задача #${t.id}`);
         const now = Date.now();
-        tx(() => {
+        return tx(() => {
           const cur = getTask(id);
           if (cur.claim_id !== b.claimId) throw new HttpError(403, 'INSUFFICIENT_RIGHTS: аренда claim истекла');
           db.prepare(
             `update tasks set status = 'todo', claim_id = null, claim_ttl = null, claim_expires_at = null, assignee = null, updated_at = ?, rev = rev + 1 where id = ?`,
           ).run(now, t.id);
           q.addNote.run(t.id, by, 'system', `release задачи: освобождена из claim (claimId=${b.claimId})`, now);
+          return [200, taskFull(t.id, 20)];
         });
-        return [200, taskFull(getTask(id), 20)];
       }
       if (id && !sub && method === 'DELETE') {
         const cur = getTask(id);
