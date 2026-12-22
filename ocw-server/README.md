@@ -100,7 +100,7 @@ multiwriter (одновременную запись нескольких про
 
 | Запрос                   | Кто             | Что делает                                                                           |
 | ------------------------ | --------------- | ------------------------------------------------------------------------------------ |
-| `POST /dev/command`      | admin           | команда через gRPC + command-journal (commandId, payload hash, expectedStateVersion) |
+| `POST /dev/command`      | admin           | команда через gRPC + command-journal (commandId, payload hash, expectedWorkerEpoch, expectedStateVersion) |
 | `GET /dev/command/:w/:c` | admin           | результат команды из journal (без WS уведомления, GetCommandResult)                  |
 | `GET /dev/state/:w`      | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor)    |
 
@@ -150,7 +150,16 @@ multiwriter (одновременную запись нескольких про
   `{task: N}` запрашивает журнал через этот канал. Для истории используйте
   `GET /dev/sessions/:task/:attempt?v=2`, кодируя символ `#` как `%23`.
 - `POST /dev/worker/pause`, `POST /dev/worker/resume` и варианты `/dev/worker/executors/:id/{pause,resume}`
-  принимают `commandId` и `expectedStateVersion` из снимка. OCW вызывает WorkerControl через mTLS
+  принимают `commandId`, `expectedWorkerEpoch` и `expectedStateVersion`. Обе величины из одного
+  снимка SSE должны быть положительными безопасными целыми. Это требование действует и для
+  `/dev/command` и `/dev/sse/command`. Устанавливать сначала Worker, затем API, затем панель.
+  Перед отправкой API проверяет `WorkerEpochV1` в GetCapabilities.methods и эпоху GetState.
+  Без поддержки возвращается `unsupported_worker_epoch`, при смене эпохи — `stale_epoch`.
+  Ожидаемая эпоха входит в JSON payload и хеш команды. Журнал хранит её отдельно.
+  Учитывать `applied` только при совпадении `result.workerEpoch` с эпохой команды и текущего
+  снимка. Квитанция прежней эпохи историческая. При потере подтверждения API читает
+  GetCommandResult без повторной отправки команды, несовпадающий результат оставляет
+  команду в `reconciling`. OCW вызывает WorkerControl через mTLS
   (`WORKER_GRPC_HOST/PORT/CA/KEY/CERT`). Только `applied` подтверждает применение. При потере ответа
   `GET /dev/worker/commands/:commandId` сверяет журнал с GetCommandResult. Повтор того же запроса
   возвращает квитанцию без повторного вызова. Изменение тела при том же идентификаторе даёт 409.

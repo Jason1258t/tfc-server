@@ -179,16 +179,31 @@ try {
   assert.deepEqual(await (await lookup('start-receipt')).json(), result);
   assert.equal(result.task.status, 'doing');
   assert.deepEqual(await start(), result);
-  const command = async (action, v) => {
+  const command = async (action, v, stale = false) => {
+    const { worker } = await (
+      await fetch(url + '/dev/worker', { headers: { authorization: 'Bearer ' + admin } })
+    ).json();
     const r = await fetch(url + '/dev/worker/' + action, {
       method: 'POST',
       headers: { authorization: 'Bearer ' + admin },
-      body: JSON.stringify({ commandId: randomUUID(), expectedStateVersion: v }),
+      body: JSON.stringify({
+        commandId: randomUUID(),
+        expectedStateVersion: v,
+        expectedWorkerEpoch: worker.workerEpoch + Number(stale),
+      }),
     });
     const data = await r.json();
+    if (stale) {
+      assert.equal(data.state, 'rejected');
+      assert.equal(data.error, 'stale_epoch');
+      return;
+    }
     assert.equal(data.state, 'applied');
+    assert.equal(data.result.workerEpoch, worker.workerEpoch);
     return data;
   };
+  await command('pause', 1, true);
+  assert.equal(control.version(), 1);
   beforeReply = async () => assert.equal((await command('pause', 1)).result.manualPaused, true);
   assert.equal((await lookup('start-receipt')).status, 409);
   assert.equal(beforeReply, null);

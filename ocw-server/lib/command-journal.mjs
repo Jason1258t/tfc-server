@@ -38,6 +38,7 @@ create table if not exists command_journal (
   issuedAt integer,
   expiresAt integer,
   expectedStateVersion integer,
+  expectedWorkerEpoch integer,
   createdAt integer not null,
   updatedAt integer not null,
   primary key (workerId, commandId)
@@ -61,6 +62,7 @@ function rowToCommand(r) {
     stateVersion: r.stateVersion ?? null,
     issuedAt: r.issuedAt ?? null,
     expiresAt: r.expiresAt ?? null,
+    expectedWorkerEpoch: r.expectedWorkerEpoch ?? null,
     expectedStateVersion: r.expectedStateVersion ?? null,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
@@ -73,11 +75,18 @@ export function openCommandJournal(dataDir) {
   db.exec('pragma journal_mode = wal');
   db.exec('pragma foreign_keys = off');
   db.exec(SCHEMA);
+  if (
+    !db
+      .prepare('pragma table_info(command_journal)')
+      .all()
+      .some((c) => c.name === 'expectedWorkerEpoch')
+  )
+    db.exec('alter table command_journal add column expectedWorkerEpoch integer');
 
   const insertRow = db.prepare(
     `insert into command_journal (commandId, workerId, payloadHash, method, target, state,
-      operationId, result, stateVersion, issuedAt, expiresAt, expectedStateVersion, createdAt, updatedAt)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      operationId, result, stateVersion, issuedAt, expiresAt, expectedStateVersion, expectedWorkerEpoch, createdAt, updatedAt)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
   const selectRow = db.prepare(`select * from command_journal where workerId = ? and commandId = ?`);
@@ -108,7 +117,16 @@ export function openCommandJournal(dataDir) {
   return {
     /** Создать команду. Дедупликация по workerId+commandId: тот же payloadHash → существующая запись,
      *  другой payloadHash → 409. */
-    createCommand({ workerId, commandId, payloadHash, method, target, expiresAt, expectedStateVersion }) {
+    createCommand({
+      workerId,
+      commandId,
+      payloadHash,
+      method,
+      target,
+      expiresAt,
+      expectedStateVersion,
+      expectedWorkerEpoch,
+    }) {
       if (!workerId || !commandId) throw new HttpError(400, 'Нужны workerId и commandId');
       if (!METHODS.has(method)) throw new HttpError(400, `method — одно из: ${[...METHODS].join(', ')}`);
       if (!SHA256_RE.test(payloadHash ?? '')) throw new HttpError(400, 'payloadHash — sha256 hex (64 символа)');
@@ -134,6 +152,7 @@ export function openCommandJournal(dataDir) {
           now,
           expiresAt,
           expectedStateVersion ?? null,
+          expectedWorkerEpoch ?? null,
           now,
           now,
         );
