@@ -98,11 +98,11 @@ multiwriter (одновременную запись нескольких про
 
 ### Канал управления работником (gRPC + WebSocket)
 
-| Запрос                   | Кто             | Что делает                                                                           |
-| ------------------------ | --------------- | ------------------------------------------------------------------------------------ |
+| Запрос                   | Кто             | Что делает                                                                                                |
+| ------------------------ | --------------- | --------------------------------------------------------------------------------------------------------- |
 | `POST /dev/command`      | admin           | команда через gRPC + command-journal (commandId, payload hash, expectedWorkerEpoch, expectedStateVersion) |
-| `GET /dev/command/:w/:c` | admin           | результат команды из journal (без WS уведомления, GetCommandResult)                  |
-| `GET /dev/state/:w`      | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor)    |
+| `GET /dev/command/:w/:c` | admin           | результат команды из journal (без WS уведомления, GetCommandResult)                                       |
+| `GET /dev/state/:w`      | ключ любой роли | состояние работника через gRPC GetState (stateVersion, workerEpoch, streamCursor)                         |
 
 ### Старые HTTP/SSE обёртки (только миграция)
 
