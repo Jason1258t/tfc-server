@@ -428,7 +428,16 @@ export function createWsServer({ server: httpServer, config, emitEvent = () => {
       for (const s of sessions) s.close(CLOSE_CODE.GOING_AWAY, 'server shutdown');
       sessions.clear();
     },
-    /** Количество активных сессий (для health). */
+    /** После обрыва требуется снимок из актуального соединения. */
+    hasSnapshot(snapshot) {
+      return (
+        !!snapshot?.eventId &&
+        [...sessions].some(
+          (s) =>
+            !s.closed && s.authorized && s.workerEpoch === snapshot.workerEpoch && s.snapshotId === snapshot.eventId,
+        )
+      );
+    },
     sessionCount() {
       return sessions.size;
     },
@@ -480,6 +489,7 @@ function processMessage(session, text) {
     // Только после синхронного commit. Повтор получает уже сохранённую позицию.
     const committed = session.emitEvent(env);
     if (committed?.then) throw new Error('Синхронный commit обязателен');
+    if (env.type === 'snapshot') session.snapshotId = env.eventId;
     const seq = Number.isSafeInteger(committed) ? committed : env.seq;
     session.send(JSON.stringify({ type: 'ack', seq })).catch(() => session.close());
   } catch (e) {

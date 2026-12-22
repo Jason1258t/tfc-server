@@ -107,25 +107,27 @@ try {
     profileId = 'ordinary-free',
     generation = task.queueGeneration,
     expectedRev = task.rev;
-  await channel.publish({
-    stateVersion: control.version(),
-    paused: false,
-    instances: [
-      { id: 'main', paused: false, role: 'primary', provider: 'fixture', name: 'main', status: 'busy', queueLen: 0 },
-    ],
-    currentByExecutor: {
-      main: {
-        queueId,
-        devId: task.id,
-        project: 'example',
-        attempts: 1,
-        queueGeneration: generation,
-        executorId,
-        executionProfileId: profileId,
-        trackerRev: expectedRev,
+  const publish = () =>
+    channel.publish({
+      stateVersion: control.version(),
+      paused: false,
+      instances: [
+        { id: 'main', paused: false, role: 'primary', provider: 'fixture', name: 'main', status: 'busy', queueLen: 0 },
+      ],
+      currentByExecutor: {
+        main: {
+          queueId,
+          devId: task.id,
+          project: 'example',
+          attempts: 1,
+          queueGeneration: generation,
+          executorId,
+          executionProfileId: profileId,
+          trackerRev: expectedRev,
+        },
       },
-    },
-  });
+    });
+  await publish();
   const start = () =>
     client.start(current, { queueId, claimIdentity, executorId, profileId, attempt: 1, generation, expectedRev });
   const result = await start();
@@ -144,6 +146,11 @@ try {
   assert.equal((await command('pause', 1)).result.manualPaused, true);
   await assert.rejects(start(), { statusCode: 409 });
   assert.equal((await command('resume', 2)).result.manualPaused, false);
+  await publish();
+  await start();
+  abort.abort();
+  await done;
+  await assert.rejects(start(), { statusCode: 409 });
   assert(paths.every((p) => p.startsWith('/dev/tasks')));
   console.log('PASS', paths);
 } finally {

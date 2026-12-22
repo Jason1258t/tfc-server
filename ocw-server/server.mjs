@@ -241,7 +241,7 @@ async function handle(req, res) {
       const live = await integration.getWorkerState(config.workerId);
       const snapshot = store.snapshot.get();
       if (
-        !snapshot ||
+        !wsServer?.hasSnapshot(snapshot) ||
         !live.workerEpoch ||
         live.workerEpoch !== snapshot.workerEpoch ||
         live.stateVersion !== snapshot.stateVersion
