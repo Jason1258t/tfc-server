@@ -136,3 +136,7 @@ from pairedExecutionPins contains only verification material for the execution h
 The slot identity remains main or freellmapi even if both use NVIDIA. In a scoped
 snapshot, activeByExecutor binds the slot, model, task, queue and provider. A shared
 provider has a null legacy summary. The earlier unscoped shape retains its checks.
+
+Each member of the pair must have a distinct bridge origin. The exported
+pairedMatrix test runs the same Pack and OCW adapter with a Worker driver for
+lost responses, restart and cancellation. The bridge roles remain test doubles.

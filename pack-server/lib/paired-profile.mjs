@@ -269,6 +269,7 @@ export function checkPairedPool(a, b) {
     a.raw.admissionFile !== b.raw.admissionFile ||
     a.raw.packUid !== b.raw.packUid ||
     a.raw.bridge.boot !== b.raw.bridge.boot ||
+    a.raw.bridge.origin === b.raw.bridge.origin ||
     a.request.project !== b.request.project ||
     a.raw.scope.taskId === b.raw.scope.taskId ||
     ['claimIdentity', 'invocation', 'queueId', 'executorId'].some((k) => a.request[k] === b.request[k]) ||

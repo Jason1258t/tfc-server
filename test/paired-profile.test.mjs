@@ -20,13 +20,19 @@ import { openDev } from '../pack-server/lib/dev.mjs';
 import { admissionDigest } from '../pack-server/lib/task-admission.mjs';
 const hash = (x) => createHash('sha256').update(x).digest('hex');
 
-for (const [selectedExecutor, cancel] of [
-  ['main', false],
-  ['freellmapi', false],
-  ['main', true],
-])
+pairedMatrix();
+export function pairedMatrix(driver) {
+  for (const [selectedExecutor, cancel] of [
+    ['main', false],
+    ['freellmapi', false],
+    ['main', true],
+    ['freellmapi', true],
+  ])
+    registerCase(selectedExecutor, cancel, driver);
+}
+function registerCase(selectedExecutor, cancel, driver) {
   test(
-    'Парный профиль ' +
+    (driver ? 'Worker ABI ' : 'Парный профиль ') +
       selectedExecutor +
       (cancel ? ' — отмена до подтверждения' : ' — проверка транспорта с имитацией ролей'),
     async (t) => {
@@ -485,6 +491,15 @@ for (const [selectedExecutor, cancel] of [
           taskStore: openTaskStoreTfc({ ...transport, admissionTokenFile, pairedTokenFile: undefined }),
         }),
       );
+      if (driver) {
+        const restart = async () => {
+          await stop();
+          const again = await bootPairedProfileFixture(dataDir, file, authorityFile);
+          t.after(again.stop);
+          return openTaskStoreTfc({ ...transport, packBase: again.origin, admissionTokenFile });
+        };
+        return driver({ dir, input, cancel, restart, startAdmission });
+      }
       const admitted = await startAdmission(input);
       if (cancel) {
         const readUnused = (store) => store.readAuthority(input.ref, 'unused', request, request.invocation);
@@ -653,7 +668,7 @@ for (const [selectedExecutor, cancel] of [
       assert.equal(fs.existsSync(data), false);
     },
   );
-
+}
 test('Две линии NVIDIA подтверждаются раздельно, конфликт проекций удерживает допуск', () => {
   const snapshot = {
     publishedAt: Date.now(),
@@ -730,7 +745,13 @@ test('Два допуска требуют разные UID исполнител
       packUid: 100,
       scope: { taskId: i },
       admissionFile: 'same',
-      bridge: { runnerUid: i, admissionId: 'id' + i, rootScopeHash: 'scope' + i, boot: 'boot' },
+      bridge: {
+        origin: 'https://bridge' + i,
+        runnerUid: i,
+        admissionId: 'id' + i,
+        rootScopeHash: 'scope' + i,
+        boot: 'boot',
+      },
     },
     request: {
       claimIdentity: 'claim' + i,
@@ -745,6 +766,7 @@ test('Два допуска требуют разные UID исполнител
   assert.equal(checkPairedPool(a, b), b);
   for (const edit of [
     (x) => (x.raw.bridge.runnerUid = 1),
+    (x) => (x.raw.bridge.origin = a.raw.bridge.origin),
     (x) => (x.request.executorId = 'main'),
     (x) => (x.raw.scope.taskId = 1),
     (x) => (x.rolePinsSha256 = 'other'),
