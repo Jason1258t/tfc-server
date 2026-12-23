@@ -14,7 +14,8 @@
  * node:*. Без npm-зависимостей. 'type':'module'. JSDoc на русском.
  */
 import { tfcArtifactContent } from './task-artifact-tfc.mjs';
-import { admissionHeaders, queueHeaders } from './admission-http.mjs';
+import { verifyAuthorityResponse, verifyClosureReceiptStructure } from './task-authority-response.mjs';
+import { admissionHeaders, pairedHeaders, queueHeaders, authorityHeaders } from './admission-http.mjs';
 import { HttpError } from './util.mjs';
 
 /** Состояния TFC dev tracker → состояния TaskService v1 (lossless, обратная маппинг при записи). */
@@ -106,10 +107,18 @@ export function openTaskStoreTfc(config = {}) {
   const base = packBase.replace(/\/$/, '');
   const queue = queueHeaders(config.queueTokenFile, base, packToken);
   const admission = admissionHeaders(config.admissionTokenFile, base, packToken);
+  const paired = pairedHeaders(config.pairedTokenFile, base, packToken);
+  if (paired && !admission) throw Error('Для парного контроллера нужен отдельный канал допуска');
+  const authority = authorityHeaders(config.authorityTokenFile, base, packToken);
+  if (paired && !authority) throw Error('Для парного контроллера нужен канал квитанций');
   const authHeaders = { Authorization: `Bearer ${packToken}`, 'Content-Type': 'application/json' };
 
   /** HTTP-запрос к pack-server. Бросает SOURCE_UNAVAILABLE (503) при недоступности/сетевой ошибке. */
-  async function tfcRequest(path, { method = 'GET', body, headers = {} } = {}, credentials = authHeaders) {
+  async function tfcRequest(
+    path,
+    { method = 'GET', body, headers = {}, responseLimit } = {},
+    credentials = authHeaders,
+  ) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
@@ -120,7 +129,20 @@ export function openTaskStoreTfc(config = {}) {
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
-      const text = await res.text();
+      let text;
+      if (responseLimit) {
+        const chunks = [];
+        let total = 0;
+        for await (const part of res.body ?? []) {
+          total += part.length;
+          if (total > responseLimit) {
+            controller.abort();
+            throw new HttpError(409, 'Слишком большой ответ квитанции');
+          }
+          chunks.push(part);
+        }
+        text = Buffer.concat(chunks).toString('utf8');
+      } else text = await res.text();
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -542,15 +564,93 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   return {
+    pairedController: Boolean(paired),
+    ...(authority && {
+      authorityReadKinds: Object.freeze(['consumed', 'stopped', 'terminal', 'unused']),
+      async readAuthority(ref, kind, request, completionId) {
+        if (!['consumed', 'stopped', 'terminal', 'unused'].includes(kind))
+          throw new HttpError(422, 'Вид квитанции не поддерживается');
+        const n = parseExternalId(parseTaskRef(ref)?.externalId);
+        if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
+          throw new HttpError(409, 'Неверный адрес задачи');
+        const closure = kind !== 'consumed';
+        const result = await tfcRequest(
+          `/task-authority/v1/tasks/${n}/verified-${closure ? 'closure' : 'consume'}-receipt`,
+          {
+            method: 'POST',
+            body: closure ? { schema: 1, kind, request, completionId } : { schema: 1, request },
+            responseLimit: 32768,
+          },
+          authority,
+        );
+        const common = [
+          'schema',
+          'kind',
+          'taskId',
+          'verifiedRequest',
+          'stateVersion',
+          'controllerSpkiDerBase64',
+          'controllerSpkiSha256',
+        ];
+        verifyAuthorityResponse(result, {
+          keys: [
+            ...common,
+            ...(closure
+              ? ['startReceipt', 'completionId', 'closureProofSha256', 'terminalReceipt', 'closureReceiptSha256']
+              : ['canonicalProofSha256', 'canonicalReceiptSha256', 'verifiedReceiptSha256']),
+          ],
+          hashField: closure ? 'closureReceiptSha256' : 'verifiedReceiptSha256',
+          hashes: closure ? ['closureProofSha256'] : ['canonicalProofSha256', 'canonicalReceiptSha256'],
+          taskId: n,
+          kind,
+          request,
+        });
+        const normalized = {
+          schema: 1,
+          protocol: 'task-authority/v1',
+          kind,
+          taskRef: ref,
+          taskId: result.taskId,
+          verifiedRequest: result.verifiedRequest,
+          stateVersion: result.stateVersion,
+          controllerSpkiDerBase64: result.controllerSpkiDerBase64,
+          controllerSpkiSha256: result.controllerSpkiSha256,
+        };
+        if (closure) {
+          verifyClosureReceiptStructure(result, { taskId: n, completionId, request });
+          return {
+            ...normalized,
+            completionId,
+            closureProofSha256: result.closureProofSha256,
+            canonicalClosureReceiptSha256: result.closureReceiptSha256,
+          };
+        }
+        return {
+          ...normalized,
+          canonicalProofSha256: result.canonicalProofSha256,
+          canonicalReceiptSha256: result.canonicalReceiptSha256,
+        };
+      },
+    }),
     async reconcile(op, body) {
-      if (op.capability) return tfcRequest('/dev/worker/reconciliation-capability');
+      if (!paired && op.action === 'reconciliation-stop-evidence') throw new HttpError(403, 'Нужен парный контроллер');
+      const prefix = paired ? '/task-paired/v1' : '/dev';
+      const credentials = paired ?? authHeaders;
+      const responseLimit = paired ? 16384 : undefined;
+      if (op.capability)
+        return tfcRequest(prefix + '/worker/reconciliation-capability', { responseLimit }, credentials);
       const n = parseExternalId(parseTaskRef(op.ref)?.externalId);
       if (!Number.isSafeInteger(n) || n < 1 || op.ref !== `tfc:${workspace}/${project}:${n}`)
         throw new HttpError(409, 'Неверный адрес задачи');
-      return tfcRequest(`/dev/tasks/${n}/${op.action}${op.suffix}`, {
-        method: op.method,
-        ...(op.method === 'POST' && { body }),
-      });
+      return tfcRequest(
+        `${prefix}/tasks/${n}/${op.action}${op.suffix}`,
+        {
+          responseLimit,
+          method: op.method,
+          ...(op.method === 'POST' && { body }),
+        },
+        credentials,
+      );
     },
     async lookupAdmission(ref, body) {
       const n = parseExternalId(parseTaskRef(ref)?.externalId);

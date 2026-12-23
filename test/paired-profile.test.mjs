@@ -1,0 +1,833 @@
+import { openTaskStoreTfc } from '../ocw-server/lib/task-store-tfc.mjs';
+import { startAdmission, validateAdmission } from '../ocw-server/lib/start-admission.mjs';
+import { bootPairedProfileFixture, bootAuthorityFixture } from './authority-http-fixture.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync, fork, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { generateKeyPairSync, randomUUID, randomBytes, createHash, X509Certificate } from 'node:crypto';
+import {
+  checkPairedPool,
+  parsePairedProfile,
+  loadPairedProfile,
+  pairedExecutionPins,
+} from '../pack-server/lib/paired-profile.mjs';
+import { openPairedHttp, PAIRED_HEADER } from '../pack-server/lib/paired-http.mjs';
+import { openDev } from '../pack-server/lib/dev.mjs';
+import { admissionDigest } from '../pack-server/lib/task-admission.mjs';
+const hash = (x) => createHash('sha256').update(x).digest('hex');
+
+pairedMatrix();
+registerCase('main', false, null, true);
+export function pairedMatrix(driver) {
+  for (const [selectedExecutor, cancel] of [
+    ['main', false],
+    ['freellmapi', false],
+    ['main', true],
+    ['freellmapi', true],
+  ])
+    registerCase(selectedExecutor, cancel, driver);
+}
+function registerCase(selectedExecutor, cancel, driver, dual = false) {
+  test(
+    (dual ? 'Общий Pack NVIDIA ' : driver ? 'Worker ABI ' : 'Парный профиль ') +
+      selectedExecutor +
+      (cancel ? ' — отмена до подтверждения' : ' — проверка транспорта с имитацией ролей'),
+    async (t) => {
+      const dir = fs.mkdtempSync(join(tmpdir(), 'paired-profile-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const ca = join(dir, 'tls.crt'),
+        key = join(dir, 'tls.key');
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'rsa:2048',
+          '-nodes',
+          '-days',
+          '1',
+          '-subj',
+          '/CN=fixture-only',
+          '-addext',
+          'subjectAltName=IP:127.0.0.1',
+          '-keyout',
+          key,
+          '-out',
+          ca,
+        ],
+        { stdio: 'ignore' },
+      );
+      fs.chmodSync(key, 0o600);
+      const roleKeys = Object.fromEntries(
+        ['controller', 'operator', 'processWitness', 'effectAuthority'].map((name) => [
+          name,
+          generateKeyPairSync('ed25519'),
+        ]),
+      );
+      const secrets = {
+        admission: 'tfca_' + randomBytes(32).toString('base64url'),
+        controller: 'tfcp_' + randomBytes(32).toString('base64url'),
+        operator: 'tfcp_' + randomBytes(32).toString('base64url'),
+      };
+      const roles = {};
+      let uid = process.getuid() + 100;
+      for (const name of ['admission', 'controller', 'operator', 'processWitness', 'effectAuthority'])
+        roles[name] = {
+          id:
+            (name === 'processWitness' ? 'process-witness' : name === 'effectAuthority' ? 'effect-authority' : name) +
+            ':fixture',
+          uid: ++uid,
+          ...(secrets[name] ? { tokenSha256: hash(secrets[name]) } : {}),
+          ...(roleKeys[name] ? { publicKey: roleKeys[name].publicKey.export({ type: 'spki', format: 'pem' }) } : {}),
+        };
+      const admissionFile = join(dir, 'admission.json');
+      fs.writeFileSync(
+        admissionFile,
+        JSON.stringify({
+          id: roles.admission.id,
+          role: 'worker',
+          project: 'fixture-docs',
+          tokenSha256: roles.admission.tokenSha256,
+        }),
+        { mode: 0o600 },
+      );
+      const config = {
+        schema: 1,
+        protocol: 'signed-pair-v1',
+        packUid: process.getuid(),
+        scope: {
+          taskId: 1,
+          stateVersion: 5,
+          request: {
+            queueId: randomUUID(),
+            generation: 1,
+            attempt: 1,
+            project: 'fixture-docs',
+            expectedRev: 1,
+            claimIdentity: randomUUID(),
+            executorId: selectedExecutor,
+            profileId: 'bounded-docs-review-v1',
+            branch: 'feat/fixture',
+            invocation: randomUUID(),
+            note: 'Проверить документацию',
+          },
+        },
+        policy: { commit: 'a'.repeat(40), artifact: null, criterion: 'Проверить правку' },
+        roles,
+        admissionFile,
+        bridge: {
+          origin: 'https://127.0.0.1:1',
+          serverSpkiSha256: hash(
+            new X509Certificate(fs.readFileSync(ca)).publicKey.export({ type: 'spki', format: 'der' }),
+          ),
+          caFile: ca,
+          clientCertFile: ca,
+          clientKeyFile: key,
+          authorityId: 'fixture',
+          admissionId: 'a'.repeat(32),
+          rootScopeHash: 'b'.repeat(64),
+          boot: randomUUID(),
+          runnerUid: ++uid,
+        },
+      };
+      const file = join(dir, 'profile.json'),
+        faultFile = join(dir, 'fault.json'),
+        signersFile = join(dir, 'signers.json');
+      const save = (value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+      save(config);
+      fs.writeFileSync(faultFile, '{}');
+      fs.writeFileSync(
+        signersFile,
+        JSON.stringify({
+          controller: roleKeys.controller.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+          observer: roleKeys.processWitness.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+        }),
+        { mode: 0o600 },
+      );
+      assert.equal(loadPairedProfile({}), null);
+      for (const change of [
+        (c) => (c.policy.artifact = 'b'.repeat(64)),
+        (c) => delete c.roles.effectAuthority,
+        (c) => (c.roles.operator.uid = c.roles.controller.uid),
+        (c) => (c.roles.operator.publicKey = c.roles.controller.publicKey),
+        (c) => (c.roles.operator.publicKey = roleKeys.operator.privateKey.export({ type: 'pkcs8', format: 'pem' })),
+        (c) => (c.scope.request.note = ''),
+        (c) => (c.bridge.origin = 'http://127.0.0.1:1'),
+      ]) {
+        const broken = structuredClone(config);
+        change(broken);
+        save(broken);
+        assert.throws(() => parsePairedProfile(file));
+      }
+      save(config);
+      const listen = async (file, config) => {
+        const bridge = fork(
+          new URL('./paired-role-bridge-fixture.mjs', import.meta.url),
+          [file, signersFile, faultFile],
+          {
+            stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+            execArgv: [],
+          },
+        );
+        t.after(async () => {
+          if (bridge.exitCode === null) {
+            const exit = once(bridge, 'exit');
+            bridge.kill();
+            await exit;
+          }
+        });
+        bridge.stderr.resume();
+        const [{ port }] = await once(bridge, 'message', { signal: AbortSignal.timeout(10000) });
+        config.bridge.origin = 'https://127.0.0.1:' + port;
+        fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+      };
+      await listen(file, config);
+      const peerFile = dual ? join(dir, 'peer.json') : null,
+        peer = structuredClone(config);
+      if (dual) {
+        peer.scope.taskId = 2;
+        Object.assign(peer.scope.request, {
+          executorId: 'freellmapi',
+          queueId: randomUUID(),
+          claimIdentity: randomUUID(),
+          invocation: randomUUID(),
+        });
+        Object.assign(peer.bridge, { admissionId: 'c'.repeat(32), rootScopeHash: 'd'.repeat(64), runnerUid: ++uid });
+        fs.writeFileSync(peerFile, JSON.stringify(peer), { mode: 0o600 });
+        await listen(peerFile, peer);
+      }
+      const loaded = loadPairedProfile({ TASK_PAIRED_PROFILE_FILE: file });
+      assert.equal(loaded.options.ordinaryLaunchControl, true);
+      assert.ok(Object.isFrozen(loaded.policy));
+      for (const fault of [
+        { notReady: true },
+        { wrongTarget: true },
+        { badPins: true },
+        { oldHandshake: true },
+        { redirect: true },
+      ]) {
+        fs.writeFileSync(faultFile, JSON.stringify(fault));
+        assert.throws(() => loadPairedProfile({ TASK_PAIRED_PROFILE_FILE: file }));
+      }
+      fs.writeFileSync(faultFile, '{}');
+      const badPin = structuredClone(config);
+      badPin.bridge.serverSpkiSha256 = 'f'.repeat(64);
+      save(badPin);
+      assert.throws(() => loadPairedProfile({ TASK_PAIRED_PROFILE_FILE: file }));
+      save(config);
+      for (const env of [
+        { PACK_OCW_LEGACY_MODE: 'legacy' },
+        { PACK_OCW_LEGACY_MODE: 'rollback' },
+        { PACK_OCW_ROLLBACK_KEY_ID: 'legacy' },
+        { DEV_RECONCILIATION_SCOPE_FILE: 'conflict' },
+        { OCW_PROXY_BASE: 'https://example.invalid' },
+        { TASK_ADMISSION_KEY_ID: 'foreign' },
+      ])
+        assert.throws(() => loadPairedProfile({ TASK_PAIRED_PROFILE_FILE: file, ...env }));
+      const start = {
+        schema: 1,
+        state: 'current',
+        devId: 1,
+        project: config.scope.request.project,
+        queueId: config.scope.request.queueId,
+        generation: 1,
+        attempt: 1,
+        claimIdentity: config.scope.request.claimIdentity,
+        holder: 'ocworker',
+        committedRev: 2,
+      };
+      const binding = Object.freeze({
+        phase: 'start',
+        principal: roles.controller.id,
+        start: Object.freeze(start),
+        invocation: config.scope.request.invocation,
+        admissionDigest: admissionDigest(1, config.scope.request, { exclusive: true, pairOwner: loaded.pairOwner }),
+        stateVersion: 5,
+      });
+      const pins = pairedExecutionPins(file);
+      assert.equal(pins.digest, binding.admissionDigest);
+      assert.deepEqual(pins.pairScope, loaded.pairScope);
+      assert.equal(pins.roles.controller, roles.controller.uid);
+      assert.doesNotMatch(JSON.stringify(pins), /PRIVATE KEY|tokenSha256|clientKeyFile/);
+      const message = JSON.stringify([
+        'ocw-admission-pair-v1',
+        loaded.pairScope,
+        'start',
+        binding,
+        Date.now(),
+        randomUUID(),
+      ]);
+      assert.equal(loaded.options.attestAdmissionPair.read(message).controller.length, 64);
+      assert.equal(loaded.options.verifyAdmissionExclusion(binding).binding, binding);
+      const terminalBinding = Object.freeze({
+        principal: roles.controller.id,
+        start: binding.start,
+        completionId: randomUUID(),
+        fence: 'a'.repeat(64),
+        admissionDigest: binding.admissionDigest,
+        stateVersion: 5,
+      });
+      assert.throws(() => loaded.options.verifyAdmissionExclusion(terminalBinding));
+      fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
+      assert.equal(loaded.options.verifyAdmissionExclusion(terminalBinding), true);
+      fs.writeFileSync(faultFile, '{}');
+
+      for (const fault of [
+        { noLane: true },
+        { state: 'dispatch-unknown' },
+        { state: 'dispatched' },
+        { state: 'stop-intent' },
+        { state: 'stop-acked' },
+        { drained: true },
+        { mode: 'hold' },
+        { state: 'released' },
+      ]) {
+        fs.writeFileSync(faultFile, JSON.stringify(fault));
+        const restarted = loadPairedProfile({ TASK_PAIRED_PROFILE_FILE: file });
+        for (const phase of ['start', 'consume']) {
+          const current = Object.freeze({ ...binding, phase });
+          assert.throws(() => restarted.options.verifyAdmissionExclusion(current));
+          assert.throws(() =>
+            restarted.options.attestAdmissionPair.read(
+              JSON.stringify(['ocw-admission-pair-v1', loaded.pairScope, phase, current, Date.now(), randomUUID()]),
+            ),
+          );
+        }
+        if (fault.drained) assert.equal(restarted.options.verifyAdmissionExclusion(terminalBinding), true);
+        else assert.throws(() => restarted.options.verifyAdmissionExclusion(terminalBinding));
+      }
+      fs.writeFileSync(faultFile, '{}');
+      const http = openPairedHttp(loaded),
+        req = (url, name = 'controller', method = 'GET') => ({
+          url,
+          method,
+          headers: { 'content-type': 'application/json' },
+          headersDistinct: { [PAIRED_HEADER]: ['Bearer ' + secrets[name]] },
+        });
+      assert.equal(http.authorize(req('/task-paired/v1/worker/reconciliation-capability')).who.id, roles.controller.id);
+      assert.throws(() => http.authorize(req('/task-paired/v1/tasks/1/reconcile-launch', 'operator', 'POST')), {
+        status: 403,
+      });
+      assert.throws(() => http.authorize(req('/task-paired/v1/tasks/2/reconciliation-check', 'operator', 'POST')), {
+        status: 404,
+      });
+      assert.throws(() => http.authorize(req('/task-paired/v1/tasks/%31/reconciliation-check', 'operator', 'POST')), {
+        status: 404,
+      });
+      // Свежий startup без DATA_DIR/БД: существующий protocol schema создаётся обычным init.
+      const freshDir = join(dir, 'fresh-entrypoint');
+      assert.equal(fs.existsSync(freshDir), false);
+      const authorityFile = join(dir, 'reader.json'),
+        authorityTokenFile = join(dir, 'reader.token');
+      const reader = 'tfcu_' + randomBytes(32).toString('base64url');
+      fs.writeFileSync(authorityTokenFile, reader, { mode: 0o600 });
+      fs.writeFileSync(
+        authorityFile,
+        JSON.stringify({
+          id: 'authority:fixture',
+          role: 'authority',
+          project: config.scope.request.project,
+          tokenSha256: hash(reader),
+        }),
+        { mode: 0o600 },
+      );
+      const fresh = await bootPairedProfileFixture(freshDir, file, authorityFile);
+      try {
+        const response = await fetch(fresh.origin + '/task-paired/v1/worker/reconciliation-capability', {
+          headers: { [PAIRED_HEADER]: 'Bearer ' + secrets.controller },
+        });
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).reconciliation.version, 3);
+      } finally {
+        await fresh.stop();
+      }
+      fs.writeFileSync(faultFile, JSON.stringify({ notReady: true }));
+      const off = await bootAuthorityFixture(join(dir, 'off-entrypoint'));
+      try {
+        assert.equal(
+          (
+            await fetch(off.origin + '/task-paired/v1/worker/reconciliation-capability', {
+              headers: { [PAIRED_HEADER]: 'Bearer ' + secrets.controller },
+            })
+          ).status,
+          404,
+        );
+        assert.equal(
+          (await fetch(off.origin + '/dev/worker', { headers: { authorization: 'Bearer ' + secrets.controller } }))
+            .status,
+          403,
+        );
+      } finally {
+        await off.stop();
+      }
+      fs.writeFileSync(faultFile, '{}');
+      // Actual Pack HTTP с fixture bridge: нет separate-UID/genuine Root acceptance.
+      const dataDir = join(dir, 'actual-pack');
+      const seed = openDev(dataDir);
+      const [, created] = await seed.route(
+        'POST',
+        ['tasks'],
+        new URLSearchParams(),
+        {
+          title: 'fixture',
+          project: config.scope.request.project,
+          status: 'queued',
+          checklist: [config.policy.criterion],
+        },
+        { id: 'fixture-admin', via: 'key', role: 'admin', name: 'Оператор' },
+      );
+      if (dual)
+        await seed.route(
+          'POST',
+          ['tasks'],
+          new URLSearchParams(),
+          { title: 'Пара', project: peer.scope.request.project, status: 'queued', checklist: [peer.policy.criterion] },
+          { id: 'fixture-admin', via: 'key', role: 'admin', name: 'Оператор' },
+        );
+      seed.close();
+      const admin = { id: 'fixture-admin', via: 'key', role: 'admin', name: 'Оператор' };
+      const manual = openDev(dataDir, { ...loaded.options, admissionPrincipal: roles.admission.id });
+      try {
+        const post = (parts, body) => manual.route('POST', parts, new URLSearchParams(), body, admin);
+        const [, other] = await post(['tasks'], { title: 'Другая задача', project: 'fixture-docs' });
+        await assert.rejects(async () => post(['tasks', '1', 'start'], {}), { status: 409 });
+        assert.equal((await post(['tasks', String(other.task.id), 'start'], {}))[0], 200);
+      } finally {
+        manual.close();
+      }
+      assert.equal(created.task.id, 1);
+      fs.writeFileSync(
+        join(dataDir, 'keys.json'),
+        JSON.stringify([{ id: 'sender', role: 'worker', name: 'OCWorker', hash: hash('fixture-sender') }]),
+      );
+      const { origin, stop } = await bootPairedProfileFixture(dataDir, file, authorityFile, peerFile);
+      t.after(stop);
+      const legacyWrite = await fetch(origin + '/dev/worker', {
+        method: 'PUT',
+        headers: { authorization: 'Bearer fixture-sender', 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(legacyWrite.status, 409);
+      assert.equal((await legacyWrite.json()).code, 'OCW_LEGACY_CLOSED');
+      const call = (path, name = 'controller', body, extra = {}) =>
+        fetch(origin + path, {
+          method: body === undefined ? 'GET' : 'POST',
+          headers: {
+            [PAIRED_HEADER]: 'Bearer ' + secrets[name],
+            ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+            ...extra,
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+      const capability = await call('/task-paired/v1/worker/reconciliation-capability');
+      assert.equal(capability.status, 200);
+      assert.equal((await capability.json()).reconciliation.version, 3);
+      const admissionTokenFile = join(dir, 'admission.token'),
+        pairedTokenFile = join(dir, 'controller.token');
+      for (const [path, value] of [
+        [admissionTokenFile, secrets.admission],
+        [pairedTokenFile, secrets.controller],
+      ])
+        fs.writeFileSync(path, value, { mode: 0o600 });
+      const transport = { packBase: origin, packToken: 'invalid-default', pairedTokenFile, authorityTokenFile };
+      assert.throws(() => openTaskStoreTfc(transport));
+      const taskStore = openTaskStoreTfc({ ...transport, admissionTokenFile });
+      assert.equal((await taskStore.reconcile({ capability: true })).reconciliation.version, 3);
+      const request = config.scope.request;
+      const snapshotFor = (executorId) => {
+        const provider = executorId === 'main' ? 'nvidia' : 'freellmapi',
+          slot = executorId === 'main' ? 0 : 1;
+        const current = { devId: 1, queueId: request.queueId };
+        return {
+          stateVersion: 5,
+          publishedBy: 'worker',
+          publishedAt: Date.now(),
+          paused: false,
+          instances: [
+            {
+              id: executorId,
+              current,
+              paused: false,
+              provider,
+              role: executorId === 'main' ? 'primary' : 'test',
+              status: 'busy',
+            },
+          ],
+          currentByExecutor: {
+            [executorId]: {
+              ...current,
+              provider,
+              executorId,
+              project: request.project,
+              executionProfileId: request.profileId,
+              trackerRev: 1,
+              queueGeneration: 1,
+              status: 'running',
+              attempt: { number: 1, branch: request.branch },
+              attempts: 1,
+            },
+          },
+          activeByProvider: {
+            [provider]: {
+              ...current,
+              status: 'running',
+              slot,
+              provider,
+              attempt: { number: 1, branch: request.branch },
+            },
+          },
+        };
+      };
+      for (const executorId of ['main', 'freellmapi']) {
+        const selected = { ...request, executorId },
+          snapshot = snapshotFor(executorId);
+        assert.equal(validateAdmission(snapshot, 'worker', selected).executorId, executorId);
+        assert.throws(() => validateAdmission(snapshot, 'worker', { ...selected, note: '' }));
+        assert.throws(() => validateAdmission({ ...snapshot, activeByProvider: {} }, 'worker', selected));
+        for (const mutate of [
+          (s) => (s.instances[0].status = 'offline'),
+          (s) => (s.instances[0].role = 'other'),
+          (s) => delete s.currentByExecutor[executorId].attempt,
+          (s) => delete Object.values(s.activeByProvider)[0].attempt.branch,
+        ]) {
+          const invalid = structuredClone(snapshot);
+          mutate(invalid);
+          assert.throws(() => validateAdmission(invalid, 'worker', selected));
+        }
+        Object.values(snapshot.activeByProvider)[0].slot ^= 1;
+        assert.throws(() => validateAdmission(snapshot, 'worker', selected));
+      }
+      const input = {
+        taskStore,
+        principal: 'launcher',
+        workerId: 'worker',
+        who: { role: 'worker', id: 'launcher' },
+        ref: 'tfc:pack/pack:1',
+        request,
+        snapshot: snapshotFor(selectedExecutor),
+      };
+      await assert.rejects(
+        startAdmission({
+          ...input,
+          taskStore: openTaskStoreTfc({ ...transport, admissionTokenFile, pairedTokenFile: undefined }),
+        }),
+      );
+      if (dual) {
+        const snapshot = input.snapshot,
+          second = snapshotFor('freellmapi');
+        const other = peer.scope.request;
+        const identity = { queueId: other.queueId, devId: 2 };
+        const route = { provider: 'nvidia', model: 'nvidia/fixture' };
+        Object.assign(second.instances[0], { provider: 'nvidia', current: identity });
+        snapshot.instances.push(...second.instances);
+        Object.assign(snapshot.currentByExecutor.main, route);
+        snapshot.currentByExecutor.freellmapi = { ...second.currentByExecutor.freellmapi, ...identity, ...route };
+        snapshot.activeByExecutor = {
+          main: { ...snapshot.activeByProvider.nvidia, ...route },
+          freellmapi: { ...second.activeByProvider.freellmapi, ...identity, ...route },
+        };
+        snapshot.activeByProvider = { nvidia: null };
+        const pair = [input, { ...input, request: other, ref: 'tfc:pack/pack:2' }];
+        for (const consume of [false, true]) {
+          const result = await Promise.all(pair.map((x) => startAdmission({ ...x, consume })));
+          assert.deepEqual(
+            result.map((x) => x.startReceipt.devId),
+            [1, 2],
+          );
+        }
+        for (const x of pair)
+          assert.deepEqual((await taskStore.readAuthority(x.ref, 'consumed', x.request)).verifiedRequest, x.request);
+        return;
+      }
+      if (driver) {
+        const restart = async () => {
+          await stop();
+          const again = await bootPairedProfileFixture(dataDir, file, authorityFile);
+          t.after(again.stop);
+          return openTaskStoreTfc({ ...transport, packBase: again.origin, admissionTokenFile });
+        };
+        return driver({ dir, input, cancel, restart, startAdmission });
+      }
+      const admitted = await startAdmission(input);
+      if (cancel) {
+        const readUnused = (store) => store.readAuthority(input.ref, 'unused', request, request.invocation);
+        await assert.rejects(readUnused(taskStore));
+        const { fence } = await taskStore.reconcile({
+          method: 'GET',
+          ref: input.ref,
+          action: 'reconciliation-fence',
+          suffix: '?claimIdentity=' + request.claimIdentity,
+        });
+        assert.match(fence, /^[a-f0-9]{64}$/);
+        await assert.rejects(
+          taskStore.reconcile(
+            { method: 'POST', ref: input.ref, action: 'reconciliation-arm', suffix: '' },
+            {
+              claimIdentity: request.claimIdentity,
+              baseRev: 2,
+              attempt: 1,
+              generation: 1,
+              queueId: request.queueId,
+              fence,
+              completionId: randomUUID(),
+            },
+          ),
+          { status: 409 },
+        );
+        const revoke = await taskStore.reconcile(
+          { method: 'POST', ref: input.ref, action: 'reconciliation-revoke', suffix: '' },
+          {
+            claimIdentity: request.claimIdentity,
+            baseRev: 2,
+            attempt: 1,
+            generation: 1,
+            queueId: request.queueId,
+          },
+        );
+        assert.equal(revoke.control.launch.state, 'unused');
+        const proof = await readUnused(taskStore);
+        assert.equal(proof.kind, 'unused');
+        await assert.rejects(taskStore.readAuthority(input.ref, 'unused', request, randomUUID()));
+        await assert.rejects(taskStore.readAuthority(input.ref, 'stopped', request, request.invocation));
+        await assert.rejects(startAdmission({ ...input, consume: true }));
+        await stop();
+        const again = await bootPairedProfileFixture(dataDir, file, authorityFile);
+        try {
+          assert.deepEqual(
+            await readUnused(openTaskStoreTfc({ ...transport, packBase: again.origin, admissionTokenFile })),
+            proof,
+          );
+        } finally {
+          await again.stop();
+        }
+        return;
+      }
+      const granted = await startAdmission({ ...input, consume: true });
+      assert.deepEqual(granted.startReceipt, admitted.startReceipt);
+      await assert.rejects(taskStore.readAuthority(input.ref, 'unused', request, request.invocation));
+      const canonical = await taskStore.readAuthority(input.ref, 'consumed', request);
+      assert.deepEqual(canonical.verifiedRequest, request);
+      assert.equal(canonical.stateVersion, 5);
+      await assert.rejects(taskStore.readAuthority(input.ref, 'consumed', { ...request, note: 'Подмена' }));
+      await assert.rejects(startAdmission({ ...input, consume: true }), { status: 409 });
+      const consume = {
+        claimIdentity: request.claimIdentity,
+        invocation: request.invocation,
+        stateVersion: 5,
+        expiresAt: Date.now() + 10000,
+      };
+      assert.equal((await call('/task-paired/v1/tasks/1/reconcile-launch', 'operator', consume)).status, 403);
+      assert.equal(
+        (
+          await call('/task-paired/v1/worker/reconciliation-capability', 'controller', undefined, {
+            'x-tfc-task-admission': 'Bearer ' + secrets.admission,
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (await fetch(origin + '/dev/worker', { headers: { authorization: 'Bearer ' + secrets.controller } })).status,
+        403,
+      );
+      await stop();
+      for (const fault of [{ state: 'dispatched' }, { drained: true }, { mode: 'hold' }, { state: 'released' }]) {
+        fs.writeFileSync(faultFile, JSON.stringify(fault));
+        const restarted = await bootPairedProfileFixture(dataDir, file, authorityFile);
+        try {
+          const recoveredStore = openTaskStoreTfc({ ...transport, packBase: restarted.origin, admissionTokenFile });
+          assert.deepEqual(await recoveredStore.readAuthority(input.ref, 'consumed', request), canonical);
+          const headers = { [PAIRED_HEADER]: 'Bearer ' + secrets.controller, 'content-type': 'application/json' };
+          assert.equal(
+            (await fetch(restarted.origin + '/task-paired/v1/worker/reconciliation-capability', { headers })).status,
+            200,
+          );
+          assert.equal(
+            (
+              await fetch(restarted.origin + '/task-paired/v1/tasks/1/reconcile-launch', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(consume),
+              })
+            ).status,
+            409,
+          );
+        } finally {
+          await restarted.stop();
+        }
+      }
+      fs.writeFileSync(faultFile, '{}');
+      // Изменённый bridge config после bootstrap не подменяет закреплённый target CLI.
+      const changed = structuredClone(config);
+      changed.bridge.serverSpkiSha256 = 'f'.repeat(64);
+      save(changed);
+      assert.throws(() => loaded.options.verifyAdmissionExclusion(binding));
+      save(config);
+      const notReadyData = join(dir, 'not-ready-data');
+      fs.writeFileSync(faultFile, JSON.stringify({ notReady: true }));
+      const notReady = spawn(process.execPath, [new URL('../pack-server/server.mjs', import.meta.url).pathname], {
+        env: {
+          PATH: process.env.PATH,
+          HOST: '127.0.0.1',
+          PORT: '0',
+          DATA_DIR: notReadyData,
+          TASK_PAIRED_PROFILE_FILE: file,
+          TASK_AUTHORITY_HTTP_FILE: authorityFile,
+        },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      notReady.stderr.resume();
+      const [notReadyCode] = await once(notReady, 'exit');
+      assert.notEqual(notReadyCode, 0);
+      assert.equal(fs.existsSync(notReadyData), false);
+      fs.writeFileSync(faultFile, '{}');
+      const collisionData = join(dir, 'collision-data');
+      fs.mkdirSync(collisionData);
+      fs.writeFileSync(
+        join(collisionData, 'keys.json'),
+        JSON.stringify([{ id: 'other', role: 'worker', name: 'Обычный ключ', hash: roles.controller.tokenSha256 }]),
+      );
+      const collision = spawn(process.execPath, [new URL('../pack-server/server.mjs', import.meta.url).pathname], {
+        env: {
+          PATH: process.env.PATH,
+          HOST: '127.0.0.1',
+          PORT: '0',
+          DATA_DIR: collisionData,
+          TASK_PAIRED_PROFILE_FILE: file,
+          TASK_AUTHORITY_HTTP_FILE: authorityFile,
+        },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      collision.stderr.resume();
+      const [collisionCode] = await once(collision, 'exit');
+      assert.notEqual(collisionCode, 0);
+      assert.deepEqual(fs.readdirSync(collisionData), ['keys.json']);
+      const data = join(dir, 'must-not-exist');
+      const broken = structuredClone(config);
+      delete broken.roles;
+      save(broken);
+      const child = spawn(process.execPath, [new URL('../pack-server/server.mjs', import.meta.url).pathname], {
+        env: { PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', DATA_DIR: data, TASK_PAIRED_PROFILE_FILE: file },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.stdout.resume();
+      child.stderr.resume();
+      const [code] = await once(child, 'exit');
+      assert.notEqual(code, 0);
+      assert.equal(fs.existsSync(data), false);
+    },
+  );
+}
+test('Две линии NVIDIA подтверждаются раздельно, конфликт проекций удерживает допуск', () => {
+  const snapshot = {
+    publishedAt: Date.now(),
+    stateVersion: 3,
+    publishedBy: 'worker',
+    paused: false,
+    instances: [],
+    currentByExecutor: {},
+    activeByProvider: { nvidia: null },
+    activeByExecutor: {},
+  };
+  const requests = ['main', 'freellmapi'].map((executorId, slot) => {
+    const queueId = randomUUID(),
+      devId = slot + 1,
+      branch = 'review' + slot,
+      profileId = 'bounded-docs-review-v1';
+    const active = {
+      provider: 'nvidia',
+      model: 'nvidia/fixture',
+      devId,
+      queueId,
+      slot,
+      status: 'running',
+      attempt: { number: 1, branch },
+    };
+    snapshot.instances.push({
+      id: executorId,
+      current: { devId, queueId },
+      provider: 'nvidia',
+      paused: false,
+      role: slot ? 'test' : 'primary',
+      status: 'busy',
+    });
+    snapshot.activeByExecutor[executorId] = active;
+    snapshot.currentByExecutor[executorId] = {
+      ...active,
+      executorId,
+      project: 'fixture',
+      executionProfileId: profileId,
+      trackerRev: 3,
+      queueGeneration: 1,
+      attempts: 1,
+    };
+    return {
+      executorId,
+      profileId,
+      project: 'fixture',
+      queueId,
+      branch,
+      generation: 1,
+      attempt: 1,
+      expectedRev: 3,
+      note: 'Проверить',
+      invocation: randomUUID(),
+    };
+  });
+  for (const r of requests) assert.equal(validateAdmission(snapshot, 'worker', r).executorId, r.executorId);
+  for (const mutate of [
+    (s) => (s.activeByExecutor.freellmapi.slot = 0),
+    (s) => (s.activeByProvider.nvidia = s.activeByExecutor.main),
+    (s) => (s.instances[1].provider = 'freellmapi'),
+    (s) => (s.activeByExecutor.main.model = 'nvidia/other'),
+    (s) => delete s.activeByExecutor.main,
+  ]) {
+    const wrong = structuredClone(snapshot);
+    mutate(wrong);
+    for (const r of requests) assert.throws(() => validateAdmission(wrong, 'worker', r));
+  }
+});
+test('Два допуска требуют разные UID исполнителей и разные задания при единых ключах ролей', () => {
+  const make = (i) => ({
+    rolePinsSha256: 'pins',
+    raw: {
+      packUid: 100,
+      scope: { taskId: i },
+      admissionFile: 'same',
+      bridge: {
+        origin: 'https://bridge' + i,
+        runnerUid: i,
+        admissionId: 'id' + i,
+        rootScopeHash: 'scope' + i,
+        boot: 'boot',
+      },
+    },
+    request: {
+      claimIdentity: 'claim' + i,
+      invocation: 'launch' + i,
+      queueId: 'queue' + i,
+      executorId: i === 1 ? 'main' : 'freellmapi',
+      project: 'fixture',
+    },
+  });
+  const a = make(1),
+    b = make(2);
+  assert.equal(checkPairedPool(a, b), b);
+  for (const edit of [
+    (x) => (x.raw.bridge.runnerUid = 1),
+    (x) => (x.raw.bridge.origin = a.raw.bridge.origin),
+    (x) => (x.request.executorId = 'main'),
+    (x) => (x.raw.scope.taskId = 1),
+    (x) => (x.rolePinsSha256 = 'other'),
+    (x) => (x.request.claimIdentity = 'claim1'),
+    (x) => (x.raw.bridge.boot = 'other'),
+  ]) {
+    const invalid = make(2);
+    edit(invalid);
+    assert.throws(() => checkPairedPool(a, invalid));
+  }
+});

@@ -26,6 +26,7 @@
  *
  * Настройки — переменные окружения (см. .env.example). Запуск: node server.mjs.
  */
+import { openTaskAuthority, TASK_AUTHORITY_HEADER } from './lib/task-authority.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { createStreams } from './lib/streams.mjs';
@@ -70,6 +71,28 @@ function requirePanelWrite() {
 validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
+const taskAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_HTTP_FILE);
+if (
+  taskAuthority &&
+  ((await auth.list()).some((k) => k.id === taskAuthority.id) || (await auth.hasHash(taskAuthority.tokenSha256)))
+)
+  throw Error('Нужна отдельная идентичность чтения TaskService');
+
+if (process.env.OCW_PACK_PAIRED_CONTROLLER_FILE !== undefined) {
+  const { OCW_ADMISSION_KEY_ID: launcher, OCW_RECONCILIATION_KEY_ID: controller } = process.env;
+  const keys = await auth.list();
+  if (
+    config.tasksAdapter !== TASK_ADAPTER_TFC ||
+    !taskAuthority ||
+    !launcher ||
+    !controller ||
+    launcher === controller ||
+    !keys.some((k) => k.id === launcher && k.role === 'worker' && !k.exp) ||
+    !keys.some((k) => k.id === controller && k.role === 'site' && !k.exp)
+  )
+    throw Error('Для парного режима нужны отдельные ключи запуска, сверки и чтения квитанций');
+}
+
 const store = openStore(config.dataDir);
 const statistics = createStatistics(config.dataDir);
 const streams = createStreams(store);
@@ -90,7 +113,9 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
     packToken: config.packToken,
     queueTokenFile: process.env.OCW_PACK_QUEUE_TOKEN_FILE,
     transferArtifacts: Boolean(process.env.OCW_ARTIFACT_TOKEN_SHA256),
+    pairedTokenFile: process.env.OCW_PACK_PAIRED_CONTROLLER_FILE,
     admissionTokenFile: process.env.OCW_PACK_ADMISSION_TOKEN_FILE,
+    authorityTokenFile: process.env.OCW_PACK_AUTHORITY_TOKEN_FILE,
     workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
     project: 'pack',
   });
@@ -230,6 +255,48 @@ function cors(req, res) {
 
 const transfer = artifactTransfer(taskStore, process.env.OCW_ARTIFACT_TOKEN_SHA256, config.maxBlobSize);
 async function handle(req, res) {
+  if (Object.hasOwn(req.headers, TASK_AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!taskAuthority) throw new HttpError(404, 'Чтение квитанций выключено');
+    if (
+      [
+        'authorization',
+        'x-firebase-appcheck',
+        'x-ocw-artifact',
+        'x-tfc-task-authority',
+        'x-tfc-task-admission',
+        'x-tfc-reconciliation-authorization',
+        'x-tfc-daily-report-authorization',
+        'x-tfc-panel-queue',
+      ].some((h) => Object.hasOwn(req.headers, h))
+    )
+      throw new HttpError(403, 'Смешанные полномочия');
+    const { ref, closure } = taskAuthority.authorize(req);
+    if (typeof taskStore.readAuthority !== 'function')
+      throw new HttpError(422, 'Источник задач не поддерживает чтение квитанций');
+    const body = await readJsonBody(req, 16384);
+    if (
+      !body ||
+      Object.keys(body).sort().join(',') !== (closure ? 'completionId,kind,request,schema' : 'request,schema') ||
+      body.schema !== 1
+    )
+      throw new HttpError(400, 'Неверный запрос проверки квитанции');
+    if (closure && !['stopped', 'terminal', 'unused'].includes(body.kind))
+      throw new HttpError(400, 'Неверный вид завершения');
+    taskAuthority.checkRequest(body);
+    const result = await taskStore.readAuthority(
+      ref,
+      closure ? body.kind : 'consumed',
+      body.request,
+      closure ? body.completionId : undefined,
+    );
+    res.setHeader('Task-Service-Version', 'v1');
+    return json(res, 200, result);
+  }
+  if (req.headersDistinct.authorization?.some((v) => /^Bearer ocwu_/i.test(v))) {
+    res.setHeader('Cache-Control', 'no-store');
+    throw new HttpError(403, 'Ключ чтения требует отдельного входа');
+  }
   const url = new URL(req.url ?? '/', 'http://x');
   const parts = url.pathname.split('/').filter(Boolean);
   // Служебный ключ не поступает в обычную проверку ключей или Firebase.
@@ -1130,8 +1197,12 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  cors(req, res);
-  if (req.method === 'OPTIONS') {
+  const authorityRequest =
+    Object.hasOwn(req.headers, TASK_AUTHORITY_HEADER) ||
+    req.url?.startsWith('/task-authority/') ||
+    req.headersDistinct.authorization?.some((v) => /^Bearer ocwu_/i.test(v));
+  if (!authorityRequest) cors(req, res);
+  if (!authorityRequest && req.method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
   }

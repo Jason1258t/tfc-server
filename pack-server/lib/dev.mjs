@@ -7,12 +7,15 @@
  * Пункты чек-листа — lib/dev-checks.mjs. Названию и описанию baseRev нужен всегда: их можно затереть, а статус,
  * исполнитель и ветка — простые значения, для них он необязателен.
  */
+import { readAuthorityConsumeReceipt } from './authority-consume-receipt.mjs';
+import { verifiedConsumeReceipt } from './verified-consume-receipt.mjs';
+import { readAuthorityClosureReceipt } from './authority-closure-receipt.mjs';
 import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { openPinnedOrdinaryCheck } from './ordinary-check-approval.mjs';
+import { openPinnedOrdinaryCheck, commitPinnedChecklist } from './ordinary-check-approval.mjs';
 import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
@@ -286,6 +289,7 @@ export function openDev(
     backupDays = 14,
     legacy,
     admissionPrincipal,
+    authorityReceiptPrincipal,
     attestAdmissionPair,
     verifyAdmissionExclusion: exclusionSource,
     // Internal paired-rollout seam, intentionally not configured in server.mjs.
@@ -293,6 +297,7 @@ export function openDev(
     ordinaryLaunchControl = false,
     ordinaryEvidenceKeys,
     ordinaryCheckPolicy,
+    protectedTaskIds = [],
     authorizeReconciliationController,
     authorizeReconciliationControl,
     scopedReconciliation,
@@ -916,8 +921,6 @@ export function openDev(
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
   const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
-  const approveCheck =
-    ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -944,6 +947,8 @@ export function openDev(
               throw new HttpError(409, 'Для приёмки нужны закреплённые ключи свидетельств');
             const proof = verifyTerminal(binding);
             launch.commit(binding, proof);
+            if (pair && proof?.kind === 'accepted' && proof.deliverySatisfied === true)
+              commitPinnedChecklist(db, ordinaryCheckPolicy, getTask(binding.start.devId));
             return proof;
           }
         : undefined,
@@ -952,6 +957,9 @@ export function openDev(
     pairOwner: pair?.owner,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
+
+  const approveCheck =
+    ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
 
   function routeAttemptReconciliation(method, parts, params, b, who) {
     // The production composition provides neither callback. A Pack worker/admin key by itself
@@ -978,7 +986,7 @@ export function openDev(
             ...(evidence &&
               controllerPrincipal === who.id &&
               typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
-            ...(evidence ? { evidence: 'signed-pair-v1' } : {}),
+            ...(evidence ? { evidence: 'signed-pair-v1', ...(pair && { stopEvidence: 'revoked-pair-v1' }) } : {}),
             ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1', revokeOutcome: 'terminal-launch-v1' } : {}),
             exactStartReceipt: true,
             terminalReceipt: true,
@@ -1108,6 +1116,25 @@ export function openDev(
         return [200, { launch: launch.consume(startReceipt, who.id, b.invocation) }];
       }, true);
     }
+    if (
+      pair &&
+      evidence &&
+      ordered &&
+      action === 'reconciliation-stop-evidence' &&
+      method === 'POST' &&
+      ![...params].length
+    ) {
+      rejectUnknown(b, ['payload', 'signature', 'source', 'claimIdentity']);
+      return tx(
+        () => [
+          200,
+          evidence.publishStopped(b, who.id, (binding, historical) =>
+            ordered.stopBinding(devId, who, binding, historical),
+          ),
+        ],
+        true,
+      );
+    }
     if (evidence && action === 'reconciliation-evidence' && method === 'POST' && ![...params].length) {
       rejectUnknown(b, ['payload', 'signature', 'source', 'claimIdentity']);
       return tx(() => {
@@ -1137,7 +1164,9 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
-    if (pair) throw new HttpError(409, 'Только адресный запуск');
+    if (pair && (ordinaryCheckPolicy.devId === Number(id) || protectedTaskIds.includes(Number(id)) || protectedSnapshot ||
+      ['queueClaim', 'executorAdmission', 'artifactOnlyAdmission'].some(key => Object.hasOwn(b, key))))
+      throw new HttpError(409, 'Только адресный запуск');
     launch.available(Number(id));
 
     if (
@@ -1546,6 +1575,67 @@ export function openDev(
    * иначе имя ключа.
    */
   async function route(method, parts, params, body, who) {
+    if (
+      parts[0] === 'tasks' &&
+      ['authority-verified-consume-receipt', 'authority-verified-closure-receipt'].includes(parts[2])
+    ) {
+      if (!authorityReceiptPrincipal) throw new HttpError(404, 'Маршрут не найден');
+      if (who?.via !== 'key' || who.role !== 'authority' || who.id !== authorityReceiptPrincipal)
+        throw new HttpError(403, 'Нужен отдельный ключ чтения квитанций');
+      if (
+        method !== 'POST' ||
+        parts.length !== 3 ||
+        params.size ||
+        !/^[1-9]\d*$/.test(parts[1]) ||
+        !Number.isSafeInteger(Number(parts[1]))
+      )
+        throw new HttpError(400, 'Неверный запрос проверки квитанции');
+      if (parts[2] === 'authority-verified-closure-receipt') {
+        if (!body || Object.keys(body).sort().join(',') !== 'completionId,kind,request,schema')
+          throw new HttpError(400, 'Неверный запрос исторического завершения');
+        return [
+          200,
+          readAuthorityClosureReceipt(
+            db,
+            Number(parts[1]),
+            body.kind,
+            { schema: body.schema, request: body.request, completionId: body.completionId },
+            who,
+          ),
+        ];
+      }
+      return [200, verifiedConsumeReceipt(db, Number(parts[1]), body, who.id)];
+    }
+    if (parts[0] === 'tasks' && parts[2] === 'authority-consume-receipt') {
+      if (!authorityReceiptPrincipal) throw new HttpError(404, 'Маршрут не найден');
+      if (who?.via !== 'key' || who.role !== 'authority' || who.id !== authorityReceiptPrincipal)
+        throw new HttpError(403, 'Нужен отдельный ключ чтения квитанций');
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+      if (
+        method !== 'GET' ||
+        parts.length !== 3 ||
+        !/^[1-9]\d*$/.test(parts[1]) ||
+        !Number.isSafeInteger(Number(parts[1])) ||
+        [...params].length !== 2 ||
+        params.getAll('claimIdentity').length !== 1 ||
+        params.getAll('invocation').length !== 1 ||
+        !uuid.test(params.get('claimIdentity')) ||
+        !uuid.test(params.get('invocation'))
+      )
+        throw new HttpError(400, 'Нужны точные идентичности квитанции');
+      return [
+        200,
+        readAuthorityConsumeReceipt(
+          db,
+          Number(parts[1]),
+          params.get('claimIdentity'),
+          params.get('invocation'),
+          who.id,
+        ),
+      ];
+    }
+    if (who?.role === 'authority' || (authorityReceiptPrincipal && who?.id === authorityReceiptPrincipal))
+      throw new HttpError(403, 'Ключ предназначен только для чтения квитанции');
     legacy?.check(method, parts, who);
     if (
       pair &&
@@ -1582,6 +1672,7 @@ export function openDev(
         [
           'reconcile-launch',
           'reconciliation-evidence',
+          'reconciliation-stop-evidence',
           'reconciliation-arm',
           'reconciliation-revoke',
           'reconcile-attempt-ordered',
@@ -1627,6 +1718,7 @@ export function openDev(
           'reconcile-start-exclusive',
           'reconcile-launch',
           'reconciliation-evidence',
+          'reconciliation-stop-evidence',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',

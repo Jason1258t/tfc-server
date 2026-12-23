@@ -1,7 +1,7 @@
 {
   "name": "@tfc/ocw-server",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "OCW server: независимая служба — собственный процесс, конфиг (переменные окружения), health/readiness, auth (ключи OCW, отдельные от pack-ключей), состояние воркера и сессии",
   "type": "module",
   "exports": {

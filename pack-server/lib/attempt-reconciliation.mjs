@@ -10,6 +10,9 @@ const CLAIM = ['attempt', 'baseRev', 'claimIdentity', 'generation', 'queueId'];
 const CONTROL_TTL_MS = 45_000;
 const claimValues = (b) => CLAIM.map((k) => b[k]);
 const digest = (x) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
+export const reconciliationIntentDigest = (id, b) => digest([id, ...SHAPE.map((k) => b[k])]);
+export const reconciliationClaimDigest = (id, b, pairOwner) =>
+  digest(pairOwner ? ['pair-v1', pairOwner, id, ...claimValues(b)] : [id, ...claimValues(b)]);
 const pos = (x) => Number.isSafeInteger(x) && x > 0;
 const uuid = (x) => typeof x === 'string' && UUID.test(x);
 const workerPrincipal = (who) => who && isWorkerKey(who) && typeof who.id === 'string' && who.id.length > 0;
@@ -77,8 +80,7 @@ export function openAttemptReconciliation({
   orderedControl = false,
 }) {
   // Старый контроллер не должен освободить резерв даже при совпадении его id.
-  const claimDigest = (id, b) =>
-    digest(pairOwner ? ['pair-v1', pairOwner, id, ...claimValues(b)] : [id, ...claimValues(b)]);
+  const claimDigest = (id, b) => reconciliationClaimDigest(id, b, pairOwner);
   // An explicit server-side authority implementation is required even in a fixture.
   // Never authorize via claim payload/display name, injected model output or presence of a worker key alone.
   if (typeof verifyAuthority !== 'function') return null;
@@ -183,7 +185,7 @@ export function openAttemptReconciliation({
   }
   function arm(id, who, b) {
     checked(id, who, b, true);
-    const payloadDigest = digest([id, ...SHAPE.map((k) => b[k])]);
+    const payloadDigest = reconciliationIntentDigest(id, b);
     return tx(() => {
       const row = guard(id, who, b);
       if (!row) throw conflict();
@@ -192,6 +194,16 @@ export function openAttemptReconciliation({
         if (row.intent_digest !== payloadDigest || row.completion_id !== b.completionId) throw conflict();
         return controlView(row); // Retry is readback, not a TTL refresh or a new arm.
       }
+      // До consume отзыв должен оставаться доказуемым как неиспользованный допуск.
+      if (
+        pairOwner &&
+        !db
+          .prepare(
+            'select 1 from ordinary_launch where task_id=? and claim=? and principal=? and consumed>0 and closed is null',
+          )
+          .get(id, b.claimIdentity, who.id)
+      )
+        throw conflict();
       const { task } = matchCurrent(id, who, b);
       if (postClaimState(task).fence !== b.fence || getAttemptReceipt.get(id, b.claimIdentity)) throw conflict();
       const expiresAt = Date.now() + CONTROL_TTL_MS;
@@ -240,7 +252,7 @@ export function openAttemptReconciliation({
   }
   function reconcile(id, who, b) {
     checked(id, who, b, true);
-    const payloadDigest = digest([id, ...SHAPE.map((k) => b[k])]);
+    const payloadDigest = reconciliationIntentDigest(id, b);
     return tx(() => {
       const prior = getReceipt.get(who.id, b.completionId);
       if (prior) {
@@ -306,7 +318,7 @@ export function openAttemptReconciliation({
         proof.deliverySatisfied === true &&
         state.report &&
         proof.reportId === state.report.id &&
-        state.checklist.every((item) => item.done === true)
+        checks.view(task).checklist.every((item) => item.done === true)
       )
         status = 'review';
       else if (proof.kind === 'releasable' && proof.safeToReturn === true) status = 'todo';
@@ -319,10 +331,50 @@ export function openAttemptReconciliation({
       return read(id, who, b.completionId);
     }, true);
   }
+  // Только внутри внешней транзакции stop-evidence; исторический ACK не читает новую карточку.
+  function stopBinding(id, who, binding, historical = false) {
+    const start = binding?.start;
+    const b = {
+      claimIdentity: start?.claimIdentity,
+      queueId: start?.queueId,
+      generation: start?.generation,
+      attempt: start?.attempt,
+      baseRev: start?.committedRev,
+      completionId: binding?.completionId,
+      fence: binding?.fence,
+    };
+    checked(id, who, b, true);
+    const row = guard(id, who, b);
+    if (
+      !row ||
+      row.revoked_at === null ||
+      binding.principal !== who.id ||
+      start.devId !== id ||
+      getAttemptReceipt.get(id, start.claimIdentity)
+    )
+      throw conflict();
+    if (
+      row.completion_id !== null &&
+      (row.completion_id !== b.completionId || row.intent_digest !== reconciliationIntentDigest(id, b))
+    )
+      throw conflict();
+    if (!historical) {
+      const found = matchCurrent(id, who, b);
+      const state = postClaimState(found.task);
+      if (state.fence !== binding.fence || state.report?.id !== binding.reportId) throw conflict();
+    }
+    const report = db
+      .prepare(
+        `select 1 from notes n join ordinary_launch l on l.task_id=n.task_id
+      where n.id=? and n.task_id=? and n.kind='report' and l.claim=? and l.principal=? and n.created_at>=l.consumed`,
+      )
+      .get(binding.reportId, id, start.claimIdentity, who.id);
+    if (!report) throw conflict();
+  }
   return {
     fence,
     reconcile,
     read,
-    ...(orderedControl && { orderedControl: { arm, revoke, read: readControl, enroll } }),
+    ...(orderedControl && { orderedControl: { arm, revoke, read: readControl, enroll, stopBinding } }),
   };
 }

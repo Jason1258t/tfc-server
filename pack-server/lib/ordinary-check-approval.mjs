@@ -8,6 +8,50 @@ const conflict = () => {
   throw new HttpError(409, 'Пункт или разрешение приёмки изменились');
 };
 
+// Подписи оператора и независимого проверяющего охватывают весь упорядоченный список.
+export function pinnedChecklist(criterion, items, completed = false) {
+  const multiple = criterion.startsWith('checklist-v1:');
+  let texts = [criterion];
+  if (multiple) {
+    try {
+      texts = JSON.parse(criterion.slice('checklist-v1:'.length));
+    } catch {
+      conflict();
+    }
+    if (
+      !Array.isArray(texts) ||
+      texts.length < 2 ||
+      texts.length > 16 ||
+      criterion !== 'checklist-v1:' + JSON.stringify(texts) ||
+      new Set(texts).size !== texts.length
+    )
+      conflict();
+  }
+  if (
+    items.length !== texts.length ||
+    texts.some(
+      (text, i) =>
+        typeof text !== 'string' ||
+        !text.trim() ||
+        items[i].num !== i + 1 ||
+        items[i].text !== text ||
+        ![completed, Number(completed)].includes(items[i].done),
+    )
+  )
+    conflict();
+  return multiple;
+}
+
+export function commitPinnedChecklist(db, policy, task) {
+  if (!policy?.criterion.startsWith('checklist-v1:')) return;
+  if (task.id !== policy.devId || !policy.operatorKey || !db.isTransaction) conflict();
+  const checks = openChecks(db, (fn) => fn());
+  const { checklist, checklistLegacy } = checks.view(task);
+  if (checklistLegacy || !pinnedChecklist(policy.criterion, checklist)) conflict();
+  const done = checklist.map((c) => c.num);
+  if (!isDeepStrictEqual(checks.apply(task, { done }, policy.operatorId).done, done)) conflict();
+}
+
 function requireOperator(who, operatorId) {
   if (!who || who.via !== 'key' || !isExecutorControlAdmin(who) || who.id !== operatorId || !who.name)
     throw new HttpError(403, 'Нужен назначенный оператор приёмки');
@@ -114,18 +158,13 @@ export function openOrdinaryCheck(
       )
         conflict();
       const { checklist, checklistLegacy } = checks.view(row);
-      if (
-        checklistLegacy ||
-        checklist.length !== 1 ||
-        checklist[0].num !== 1 ||
-        checklist[0].text !== criterion ||
-        checklist[0].done
-      )
-        conflict();
+      if (checklistLegacy) conflict();
+      const deferred = pinnedChecklist(criterion, checklist);
+      if (deferred && !operatorKey) conflict();
       const now = Date.now();
       if (issuedAt > now || validUntil <= now) conflict();
-      const applied = checks.apply(row, { done: [1] }, who.name);
-      if (!isDeepStrictEqual(applied.done, [1]) || Date.now() >= validUntil) conflict();
+      const applied = deferred ? { done: [] } : checks.apply(row, { done: [1] }, who.name);
+      if (!isDeepStrictEqual(applied.done, deferred ? [] : [1]) || Date.now() >= validUntil) conflict();
       const saved = db
         .prepare('insert into ordinary_check_receipt values(?,?,?,?,?,?,?) on conflict do nothing')
         .run(r.claimIdentity, binding.invocation, r.devId, who.id, payload, bytes, now);
@@ -300,11 +339,10 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
   const items = db
     .prepare(
       `select k.num,k.text,k.done from checks k join tasks t on t.id=k.task_id
-    where t.id=? and t.branch=? and k.removed_at is null`,
+    where t.id=? and t.branch=? and k.removed_at is null order by k.position,k.num`,
     )
     .all(r.devId, pin.branch);
-  if (items.length !== 1 || items[0].num !== 1 || items[0].text !== pin.criterion || items[0].done !== Number(complete))
-    conflict();
+  pinnedChecklist(pin.criterion, items, complete && !pin.criterion.startsWith('checklist-v1:'));
   const row = db
     .prepare('select * from ordinary_check_receipt where claim=? and invocation=? and task_id=?')
     .get(r.claimIdentity, record.invocation, r.devId);

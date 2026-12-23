@@ -28,7 +28,7 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
   const insert = db.prepare(
     'insert into ordinary_evidence values(?,?,?,?,?,?) on conflict(completion,role) do nothing',
   );
-  function decode(role, payload, signature) {
+  function decode(role, payload, signature, historical = false) {
     if (
       !roles.includes(role) ||
       typeof payload !== 'string' ||
@@ -48,7 +48,8 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
       !Number.isSafeInteger(record.issuedAt) ||
       record.issuedAt > Date.now() ||
       !Number.isSafeInteger(record.validUntil) ||
-      record.validUntil <= Date.now() ||
+      (!historical && record.validUntil <= Date.now()) ||
+      record.validUntil <= record.issuedAt ||
       record.validUntil - record.issuedAt > 45000
     )
       invalid();
@@ -82,8 +83,87 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
     if (!result.changes && get.get(id, role).payload !== payload) invalid();
     return result.changes === 1;
   }
+  function closeStopped(binding) {
+    const proof = verified(binding);
+    if (!proof) invalid();
+    const row = db.prepare('select * from ordinary_launch where claim=?').get(binding.start.claimIdentity);
+    if (
+      !row ||
+      row.principal !== binding.principal ||
+      row.invocation !== proof.invocation ||
+      proof.earliestStatement < row.consumed ||
+      !Number.isSafeInteger(row.consumed) ||
+      row.consumed <= 0 ||
+      !isDeepStrictEqual(JSON.parse(row.receipt), binding.start)
+    )
+      invalid();
+    const closed = db
+      .prepare(
+        `update ordinary_launch set closed='stopped' where claim=? and closed is null
+      and exists(select 1 from worker_reconcile_control where task_id=? and start_identity=? and revoked_at is not null)`,
+      )
+      .run(row.claim, row.task_id, row.claim);
+    if (closed.changes !== 1 && row.closed !== 'stopped') invalid();
+  }
+  function publishStopped({ source, payload, signature, claimIdentity }, principal, validateBinding) {
+    try {
+      if (typeof signature !== 'string' || signature.length !== 88) invalid();
+      const bytes = Buffer.from(signature, 'base64');
+      if (bytes.toString('base64') !== signature) invalid();
+      const row = db.prepare('select * from ordinary_launch where claim=?').get(claimIdentity);
+      if (
+        !row ||
+        row.principal !== principal ||
+        !Number.isSafeInteger(row.consumed) ||
+        row.consumed <= 0 ||
+        ![null, 'stopped'].includes(row.closed)
+      )
+        invalid();
+      const historical = row.closed === 'stopped';
+      const record = decode(source, payload, bytes, historical);
+      const binding = record.binding;
+      if (
+        binding.principal !== principal ||
+        !isDeepStrictEqual(binding.start, JSON.parse(row.receipt)) ||
+        record.invocation !== row.invocation ||
+        record.issuedAt < row.consumed
+      )
+        invalid();
+      validateBinding(binding, historical);
+      if (historical) {
+        for (const role of roles) {
+          const stored = get.get(binding.completionId, role);
+          if (
+            !stored ||
+            (role === source && (stored.payload !== payload || !Buffer.from(stored.signature).equals(bytes)))
+          )
+            invalid();
+          const saved = decode(role, stored.payload, stored.signature, true);
+          if (!isDeepStrictEqual(saved.binding, binding) || saved.invocation !== row.invocation) invalid();
+        }
+        return { stop: { state: 'stopped', claimIdentity, invocation: row.invocation } };
+      }
+      const peer = source === 'controller' ? 'witness' : 'controller';
+      const previous = db
+        .prepare('select completion from ordinary_evidence where claim=? and role=?')
+        .get(claimIdentity, peer);
+      if (previous && previous.completion !== binding.completionId) invalid();
+      append(source, payload, bytes);
+      if (previous) {
+        if (!verified(binding)) invalid();
+        closeStopped(binding);
+      }
+      return { stop: { state: previous ? 'stopped' : 'evidence-pending', claimIdentity, invocation: row.invocation } };
+    } catch {
+      throw new HttpError(
+        409,
+        'Остановка не подтверждена; неизменяемые просроченные свидетельства требуют ручной проверки',
+      );
+    }
+  }
   return {
     append,
+    publishStopped,
     // Вызывается внутри BEGIN IMMEDIATE после сверки действующей квитанции запуска.
     publish({ source, payload, signature }, principal, start, fence) {
       try {
@@ -127,25 +207,7 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
     confirmStopped(binding) {
       db.exec('begin immediate');
       try {
-        const proof = verified(binding);
-        if (!proof) invalid();
-        const row = db.prepare('select * from ordinary_launch where claim=?').get(binding.start.claimIdentity);
-        if (
-          !row ||
-          row.principal !== binding.principal ||
-          row.invocation !== proof.invocation ||
-          proof.earliestStatement < row.consumed ||
-          !row.consumed ||
-          !isDeepStrictEqual(JSON.parse(row.receipt), binding.start)
-        )
-          invalid();
-        const closed = db
-          .prepare(
-            `update ordinary_launch set closed='stopped' where claim=? and closed is null
-          and exists(select 1 from worker_reconcile_control where task_id=? and start_identity=? and revoked_at is not null)`,
-          )
-          .run(row.claim, row.task_id, row.claim);
-        if (closed.changes !== 1 && row.closed !== 'stopped') invalid();
+        closeStopped(binding);
         db.exec('commit');
       } catch (error) {
         db.exec('rollback');

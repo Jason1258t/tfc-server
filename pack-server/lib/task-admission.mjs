@@ -1,3 +1,4 @@
+import { pinnedChecklist } from './ordinary-check-approval.mjs';
 import { HttpError } from './util.mjs';
 import { createHash } from 'node:crypto';
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -47,6 +48,30 @@ export function requireLaunchExclusion(
     // Ошибка независимого источника равнозначна отсутствию подтверждения.
   }
   conflict();
+}
+
+// Канонический digest сохраняет порядок и представление полей принятого запроса.
+export function admissionDigest(id, request, { exclusive = false, pairOwner } = {}) {
+  const { queueId, generation, attempt, project, expectedRev, executorId, profileId, branch, note, claimIdentity } =
+    request;
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        Number(id),
+        queueId,
+        generation,
+        attempt,
+        project,
+        expectedRev,
+        executorId,
+        profileId,
+        branch,
+        note,
+        ...(exclusive ? [request.invocation] : []),
+        ...(pairOwner !== undefined ? [pairOwner, claimIdentity] : []),
+      ]),
+    )
+    .digest('hex');
 }
 
 // Только выделенная учётная запись TaskService вправе подтвердить проверку состояния воркера.
@@ -107,12 +132,21 @@ export function admittedStart(
     (note !== undefined && (typeof note !== 'string' || note.length > 2400))
   )
     throw new HttpError(400, 'Неверная привязка запуска');
+  const legacyExclusive = executorId === 'freellmapi' && profileId === 'ordinary-local-code-v1';
+  const boundedExclusive =
+    Boolean(pair) &&
+    ['main', 'freellmapi'].includes(executorId) &&
+    profileId === 'bounded-docs-review-v1' &&
+    typeof note === 'string' &&
+    note.length > 0 &&
+    note.trim() === note &&
+    !note.includes('\0') &&
+    Buffer.byteLength(note, 'utf8') <= 1024;
   if (
     exclusive &&
     (!signed ||
       (!enroll && !(pair && lookupOnly)) ||
-      executorId !== 'freellmapi' ||
-      profileId !== 'ordinary-local-code-v1' ||
+      (!legacyExclusive && !boundedExclusive) ||
       typeof b.invocation !== 'string' ||
       !uuid.test(b.invocation))
   )
@@ -120,24 +154,7 @@ export function admittedStart(
   if (!exclusive && b.invocation !== undefined) throw new HttpError(409, 'Режим v3 выключен');
   pair?.match(id, b);
   const controller = pair?.controller ?? who.id;
-  const hash = createHash('sha256')
-    .update(
-      JSON.stringify([
-        Number(id),
-        queueId,
-        generation,
-        attempt,
-        project,
-        expectedRev,
-        executorId,
-        profileId,
-        branch,
-        note,
-        ...(exclusive ? [b.invocation] : []),
-        ...(pair ? [pair.owner, claimIdentity] : []),
-      ]),
-    )
-    .digest('hex');
+  const hash = admissionDigest(id, b, { exclusive, pairOwner: pair?.owner });
   return tx(() => {
     const t = getTask(id);
     const prev = db.prepare('select digest,state_version from task_admissions where identity=?').get(claimIdentity);
@@ -151,6 +168,11 @@ export function admittedStart(
       return readStartReceipt(id, claimIdentity, who);
     }
     if (lookupOnly) throw new HttpError(404, 'Квитанция допуска не найдена');
+    if (pair && boundedExclusive) {
+      const view = checks.view(t);
+      if (view.checklistLegacy) throw new HttpError(409, 'Нужны закреплённые пункты проверки');
+      pinnedChecklist(pair.criterion, view.checklist);
+    }
     launch.available(t.id);
     const now = Date.now();
     if (

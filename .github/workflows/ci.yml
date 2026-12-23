@@ -54,6 +54,10 @@ jobs:
           test/ocw-safe-start.test.mjs
           test/task-admission.test.mjs
           test/task-admission-http.test.mjs
+          test/authority-http.test.mjs
+          test/task-authority.test.mjs
+          test/authority-closure.test.mjs
+          test/paired-profile.test.mjs
           test/task-lease-response.test.mjs
           test/task-withdraw.test.mjs
           test/panel-queue.test.mjs
