@@ -923,8 +923,90 @@ export function openDev(
   )
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
+  let returnEngineeringStopped;
+  if (pair && ordinaryCheckPolicy?.engineeringScope) {
+    db.exec(`create table if not exists ordinary_engineering_stopped_return(
+      claim text primary key, completion text unique not null, task_id integer not null,
+      from_rev integer not null, to_rev integer not null, generation integer not null,
+      report_id integer not null, recorded_at integer not null);
+      create trigger if not exists ordinary_engineering_stopped_return_no_update before update on ordinary_engineering_stopped_return
+      begin select raise(abort,'OCW_STOP_RETURN_IMMUTABLE'); end;
+      create trigger if not exists ordinary_engineering_stopped_return_no_delete before delete on ordinary_engineering_stopped_return
+      begin select raise(abort,'OCW_STOP_RETURN_IMMUTABLE'); end;`);
+    returnEngineeringStopped = (binding, proof, evidenceValidUntil) => {
+      const start = binding.start,
+        task = getTask(start.devId);
+      const denied = () => {
+        throw new HttpError(409, 'Безопасный возврат engineering не подтверждён');
+      };
+      if (
+        !db.isTransaction ||
+        proof.kind !== 'releasable' ||
+        proof.safeToReturn !== true ||
+        start.devId !== ordinaryCheckPolicy.devId ||
+        start.project !== ordinaryCheckPolicy.project ||
+        start.generation !== ordinaryCheckPolicy.generation ||
+        start.attempt !== ordinaryCheckPolicy.attempt ||
+        start.queueId !== ordinaryCheckPolicy.queueId ||
+        start.committedRev !== ordinaryCheckPolicy.baseRev + 1 ||
+        proof.invocation !== ordinaryCheckPolicy.invocation ||
+        binding.principal !== pair.controller ||
+        task.status !== 'doing' ||
+        task.project !== start.project ||
+        task.queue_generation !== start.generation ||
+        task.rev !== start.committedRev ||
+        task.assignee !== start.holder ||
+        task.branch !== ordinaryCheckPolicy.branch ||
+        task.claim_id !== null ||
+        task.claim_ttl !== null ||
+        task.claim_expires_at !== null
+      )
+        denied();
+      const admission = db
+        .prepare('select digest,state_version from task_admissions where task_id=? and identity=?')
+        .get(start.devId, start.claimIdentity);
+      if (
+        !admission ||
+        typeof exclusionSource !== 'function' ||
+        exclusionSource(
+          Object.freeze({
+            principal: binding.principal,
+            start: Object.freeze({ ...start }),
+            completionId: binding.completionId,
+            fence: binding.fence,
+            admissionDigest: admission.digest,
+            stateVersion: admission.state_version,
+          }),
+        ) !== true
+      )
+        denied();
+      const now = Date.now();
+      if (!Number.isSafeInteger(evidenceValidUntil) || evidenceValidUntil <= now) denied();
+      setStatus(task, 'todo', start.holder, now, { assignee: null });
+      const after = getTask(start.devId);
+      if (
+        after.status !== 'todo' ||
+        after.assignee !== null ||
+        after.rev !== start.committedRev + 1 ||
+        after.queue_generation !== start.generation ||
+        after.project !== start.project
+      )
+        denied();
+      db.prepare('insert into ordinary_engineering_stopped_return values(?,?,?,?,?,?,?,?)').run(
+        start.claimIdentity,
+        binding.completionId,
+        start.devId,
+        start.committedRev,
+        after.rev,
+        start.generation,
+        binding.reportId,
+        now,
+      );
+    };
+  }
   const evidence =
-    ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope);
+    ordinaryEvidenceKeys &&
+    openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope, returnEngineeringStopped);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,

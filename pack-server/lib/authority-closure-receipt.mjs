@@ -219,6 +219,64 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
     )
       deny();
     const proof = { pair: proofs, evidence };
+    if (
+      kind === 'stopped' &&
+      scope.length === 19 &&
+      db.prepare("select 1 from sqlite_master where type='table' and name='ordinary_engineering_stopped_return'").get()
+    ) {
+      const returned = db
+        .prepare('select * from ordinary_engineering_stopped_return where claim=?')
+        .get(start.claimIdentity);
+      // Older closed stops had no canonical return audit. Preserve their historical
+      // receipt bytes; a new closure binds its immutable exact return record.
+      if (returned) {
+        if (
+          returned.completion !== binding.completionId ||
+          returned.task_id !== id ||
+          returned.from_rev !== start.committedRev ||
+          returned.to_rev !== start.committedRev + 1 ||
+          returned.generation !== start.generation ||
+          returned.report_id !== binding.reportId ||
+          !pos(returned.recorded_at) ||
+          returned.recorded_at < launch.consumed
+        )
+          deny();
+        const operatorKey = createPublicKey({ key: Buffer.from(scope[14], 'base64'), type: 'spki', format: 'der' });
+        const remainderSignature = Buffer.from(witness.remainderSignature ?? '', 'base64');
+        const remainder = {
+          protocol: 'ordinary-remainder-v1',
+          engineeringScope: scope[18],
+          binding: witness.binding,
+          invocation: witness.invocation,
+          commit: scope[11],
+          artifact: hash(JSON.stringify(witness.artifact)),
+          outcome: witness.outcome,
+          remainder: witness.remainder,
+          issuedAt: witness.issuedAt,
+          validUntil: witness.validUntil,
+        };
+        if (
+          returned.recorded_at < Math.max(controller.issuedAt, witness.issuedAt) ||
+          witness.artifact?.sourceCommit !== scope[11] ||
+          !Array.isArray(witness.artifact.changes) ||
+          !isDeepStrictEqual(witness.remainder, {
+            num: 1,
+            criterion: scope[13],
+            reason: witness.outcome === 'partial' ? 'handoff' : 'local-validation-failed',
+          }) ||
+          remainderSignature.length !== 64 ||
+          remainderSignature.toString('base64') !== witness.remainderSignature ||
+          !verify(
+            null,
+            Buffer.from(JSON.stringify(['ordinary-operator-v1', scope[2], scope[1], scope[5], remainder])),
+            operatorKey,
+            remainderSignature,
+          )
+        )
+          deny();
+        proof.stoppedReturn = returned;
+      }
+    }
     return receipt(proof);
     function receipt(proof) {
       const result = {

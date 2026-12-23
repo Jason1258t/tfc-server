@@ -33,6 +33,7 @@ registerCase('main', false, null, true, true);
 registerCase('main', false, null, true, true, sybilModel);
 registerCase('main', false, null, true, true, sybilModel1017);
 registerCase('main', false, null, true, true, false, true);
+registerCase('main', false, null, true, true, false, false, true);
 export function pairedMatrix(driver) {
   for (const [selectedExecutor, cancel] of [
     ['main', false],
@@ -50,19 +51,22 @@ function registerCase(
   engineering = false,
   sybil = false,
   noStart = false,
+  stopEngineering = false,
 ) {
   test(
-    (noStart
-      ? 'Engineering: permanent never-admitted fence '
-      : sybil
-        ? 'Engineering: NVIDIA + Sybil free ' + sybil.slice(-4) + ', два проекта '
-        : engineering
-          ? 'Engineering: два проекта + подписанный Git effect '
-          : dual
-            ? 'Общий Pack NVIDIA '
-            : driver
-              ? 'Worker ABI '
-              : 'Парный профиль ') +
+    (stopEngineering
+      ? 'Engineering: no-effect stopped return todo '
+      : noStart
+        ? 'Engineering: permanent never-admitted fence '
+        : sybil
+          ? 'Engineering: NVIDIA + Sybil free ' + sybil.slice(-4) + ', два проекта '
+          : engineering
+            ? 'Engineering: два проекта + подписанный Git effect '
+            : dual
+              ? 'Общий Pack NVIDIA '
+              : driver
+                ? 'Worker ABI '
+                : 'Парный профиль ') +
       selectedExecutor +
       (cancel ? ' — отмена до подтверждения' : ' — проверка транспорта с имитацией ролей'),
     {
@@ -832,6 +836,129 @@ function registerCase(
         }
         for (const x of pair)
           assert.deepEqual((await taskStore.readAuthority(x.ref, 'consumed', x.request)).verifiedRequest, x.request);
+        if (stopEngineering) {
+          const id = 1,
+            r = pair[0].request,
+            start = starts[0],
+            path = '/task-paired/v1/tasks/1/',
+            criterion = config.policy.criterion;
+          const artifact = { sourceCommit: r.engineeringScope.sourceCommit, changes: [] },
+            digest = hash(JSON.stringify(artifact));
+          const report = await fetch(origin + '/dev/tasks/1/notes', {
+            method: 'POST',
+            headers: { authorization: 'Bearer fixture-admin', 'content-type': 'application/json' },
+            body: JSON.stringify({ kind: 'report', text: 'ordinary-review.json sha256 ' + digest }),
+          });
+          assert.equal(report.status, 201, await report.clone().text());
+          const reportId = (await report.json()).notes.find((n) => n.kind === 'report').id;
+          const fence = (await (await call(path + 'reconciliation-fence?claimIdentity=' + r.claimIdentity)).json())
+            .fence;
+          const completionId = randomUUID(),
+            binding = { principal: roles.controller.id, start, completionId, fence, reportId };
+          const revoked = await call(path + 'reconciliation-revoke', 'controller', {
+            claimIdentity: r.claimIdentity,
+            queueId: r.queueId,
+            attempt: r.attempt,
+            generation: r.generation,
+            baseRev: start.committedRev,
+          });
+          assert.equal(revoked.status, 200, await revoked.clone().text());
+          assert.equal((await revoked.json()).control.state, 'stop-pending');
+          const issuedAt = Date.now(),
+            validUntil = issuedAt + 30000,
+            outcome = 'failed';
+          const remainder = { num: 1, criterion, reason: 'local-validation-failed' };
+          const operatorScope = {
+            protocol: 'ordinary-remainder-v1',
+            engineeringScope: r.engineeringScope,
+            binding,
+            invocation: r.invocation,
+            commit: artifact.sourceCommit,
+            artifact: digest,
+            outcome,
+            remainder,
+            issuedAt,
+            validUntil,
+          };
+          const remainderSignature = sign(
+            null,
+            Buffer.from(
+              JSON.stringify(['ordinary-operator-v1', roles.operator.id, roles.controller.id, r.branch, operatorScope]),
+            ),
+            roleKeys.operator.privateKey,
+          ).toString('base64');
+          const evidence = (role, fields) => {
+            const payload = JSON.stringify({
+              protocol: 'ocw-ordinary-v1',
+              source: role,
+              record: { binding, invocation: r.invocation, issuedAt, validUntil, outcome, ...fields },
+            });
+            return {
+              source: role,
+              claimIdentity: r.claimIdentity,
+              payload,
+              signature: sign(
+                null,
+                Buffer.from(payload),
+                roleKeys[role === 'controller' ? 'controller' : 'effectAuthority'].privateKey,
+              ).toString('base64'),
+            };
+          };
+          const controller = evidence('controller', { released: true, exclusiveTerminal: true });
+          const witness = evidence('witness', {
+            noIrreversibleEffect: true,
+            safeRemainder: true,
+            acceptance: 'incomplete',
+            requiredDelivery: 'none-pending',
+            artifact,
+            remainder,
+            remainderSignature,
+          });
+          const bad = evidence('witness', {
+            noIrreversibleEffect: true,
+            safeRemainder: true,
+            acceptance: 'incomplete',
+            requiredDelivery: 'none-pending',
+            artifact,
+            remainder,
+            remainderSignature: 'A'.repeat(88),
+          });
+          const first = await call(path + 'reconciliation-stop-evidence', 'controller', controller);
+          assert.equal(first.status, 200, await first.clone().text());
+          assert.equal((await first.json()).stop.state, 'evidence-pending');
+          const getTask = () =>
+            fetch(origin + '/dev/tasks/1?notes=1', { headers: { authorization: 'Bearer fixture-admin' } }).then((x) =>
+              x.json(),
+            );
+          assert.equal((await getTask()).task.status, 'doing');
+          assert.equal((await call(path + 'reconciliation-stop-evidence', 'controller', bad)).status, 409);
+          // Independent Root has not confirmed cancelled/drained hold; atomic rollback.
+          assert.equal((await call(path + 'reconciliation-stop-evidence', 'controller', witness)).status, 409);
+          assert.equal((await getTask()).task.status, 'doing');
+          fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
+          const stopped = await call(path + 'reconciliation-stop-evidence', 'controller', witness);
+          assert.equal(stopped.status, 200, await stopped.clone().text());
+          const ack = await stopped.json();
+          assert.equal(ack.stop.state, 'stopped');
+          const returned = await getTask();
+          assert.equal(returned.task.status, 'todo');
+          assert.equal(returned.task.assignee ?? null, null);
+          assert.equal(returned.task.rev, start.committedRev + 1);
+          assert.equal(returned.task.queueGeneration, start.generation);
+          assert.equal(returned.notes.filter((n) => n.text === 'doing → todo').length, 1);
+          const closure = await taskStore.readAuthority(pair[0].ref, 'stopped', r, completionId);
+          assert.equal(closure.kind, 'stopped');
+          await assert.rejects(taskStore.readAuthority(pair[0].ref, 'terminal', r, completionId));
+          const replay = await call(path + 'reconciliation-stop-evidence', 'controller', witness);
+          assert.deepEqual(await replay.json(), ack);
+          assert.equal((await getTask()).task.rev, start.committedRev + 1);
+          await stop();
+          const restarted = await bootPairedProfileFixture(dataDir, file, authorityFile, peerFile, peerAuthorityFile);
+          t.after(restarted.stop);
+          const recovered = openTaskStoreTfc({ ...transport, packBase: restarted.origin, admissionTokenFile });
+          assert.deepEqual(await recovered.readAuthority(pair[0].ref, 'stopped', r, completionId), closure);
+          return;
+        }
         if (engineering) {
           for (const x of pair) {
             await assert.rejects(startAdmission({ ...x, consume: true }), { status: 409 });

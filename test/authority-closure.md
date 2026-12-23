@@ -117,3 +117,21 @@ Ingress: no new public authority path is needed. A method-scoped Caddy matcher
 `method POST` and `path_regexp authority ^/task-authority/v1/tasks/.+/verified-(consume|closure)-receipt$`
 continues to forward only these pre-existing paths to OCW, with auth still
 checked by OCW. Do not expose a generic Pack path or permit GET.
+
+### Engineering stopped return
+
+A stopped consumed engineering attempt can return to `todo` only with
+the existing `reconciliation-stop-evidence` pair proving a releasable
+no-effect remainder (controller/witness signatures plus pinned operator
+counter-signature). In the same immediate transaction, Pack verifies the exact
+current consumed claim/revision/generation/holder and independently checks the
+paired Root terminal hold (drained-held or reserved and cancellation marked).
+It closes the stopped launch, writes one ordinary status note, increments the
+task revision once, clears its assignee, and records the immutable
+`ordinary_engineering_stopped_return` audit. Failure of any step rolls the
+whole transaction back. A stopped return is not a successful attempt and is
+never reclassified as a normal terminal receipt. Historical `stopped` authority
+response shape is unchanged; new proof hashes also bind the return audit and
+operator remainder signature. Older stopped receipts retain their historical
+bytes; docs-profile stop behavior is not changed. Exact signed replay is readback
+only, including after a later task revision or restart.
