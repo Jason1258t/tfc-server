@@ -1,3 +1,4 @@
+import { engineeringCheck, validEngineeringTerminal } from './engineering-scope.mjs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
@@ -49,7 +50,12 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
         db.prepare('select 1 from ordinary_evidence where claim=?').get(request.claimIdentity)
       )
         deny();
-      return receipt({ pair: proofs, kind, revokedAt: control.revoked_at, claimDigest: control.claim_digest });
+      return receipt({
+        pair: proofs,
+        kind,
+        revokedAt: control.revoked_at,
+        claimDigest: control.claim_digest,
+      });
     }
     if (
       kind === 'stopped'
@@ -105,7 +111,11 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
       )
         deny();
       records[role] = record;
-      evidence.push({ source: role, payload: row.payload, signature: Buffer.from(row.signature).toString('base64') });
+      evidence.push({
+        source: role,
+        payload: row.payload,
+        signature: Buffer.from(row.signature).toString('base64'),
+      });
     }
     const controller = records.controller,
       witness = records.witness,
@@ -114,7 +124,7 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
       !isDeepStrictEqual(binding, witness.binding) ||
       controller.released !== true ||
       controller.exclusiveTerminal !== true ||
-      witness.noIrreversibleEffect !== true ||
+      (scope.length === 19 ? !validEngineeringTerminal(witness, scope[18]) : witness.noIrreversibleEffect !== true) ||
       controller.outcome !== witness.outcome
     )
       deny();
@@ -125,7 +135,54 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
       witness.safeRemainder === true &&
       witness.requiredDelivery === 'none-pending' &&
       witness.acceptance === 'incomplete';
-    if (!accepted && !releasable) deny();
+    if ((!accepted && !releasable) || (scope.length === 19 && kind === 'stopped' && !releasable)) deny();
+    // Engineering effect release also proves the separately approved ticket after restart.
+    if (scope.length === 19 && accepted) {
+      const row = db
+        .prepare('select * from ordinary_check_receipt where claim=? and invocation=? and task_id=?')
+        .get(start.claimIdentity, request.invocation, id);
+      const operator = db
+        .prepare('select signature from ordinary_operator_signature where claim=?')
+        .get(start.claimIdentity);
+      if (!row || row.operator !== scope[2] || !operator) deny();
+      const effectKey = createPublicKey({
+        key: Buffer.from(scope[16], 'base64'),
+        type: 'spki',
+        format: 'der',
+      });
+      const operatorKey = createPublicKey({
+        key: Buffer.from(scope[14], 'base64'),
+        type: 'spki',
+        format: 'der',
+      });
+      const ticket = JSON.parse(row.payload);
+      const { issuedAt, validUntil, ...acceptedCheck } = ticket;
+      const signature = Buffer.from(operator.signature, 'base64');
+      if (
+        !pos(issuedAt) ||
+        !pos(validUntil) ||
+        row.recorded_at < issuedAt ||
+        row.recorded_at >= validUntil ||
+        row.recorded_at > witness.issuedAt ||
+        validUntil - issuedAt > 10000 ||
+        acceptedCheck.protocol !== engineeringCheck ||
+        acceptedCheck.reportId !== binding.reportId ||
+        acceptedCheck.invocation !== request.invocation ||
+        !isDeepStrictEqual(acceptedCheck.receipt, start) ||
+        !isDeepStrictEqual(acceptedCheck, witness.acceptedCheck) ||
+        !verify(null, Buffer.from(row.payload), effectKey, row.signature) ||
+        signature.length !== 64 ||
+        signature.toString('base64') !== operator.signature ||
+        !verify(
+          null,
+          Buffer.from(JSON.stringify(['ordinary-operator-v1', scope[2], scope[1], scope[5], ticket])),
+          operatorKey,
+          signature,
+        )
+      )
+        deny();
+    }
+
     const intent = {
       claimIdentity: start.claimIdentity,
       queueId: start.queueId,

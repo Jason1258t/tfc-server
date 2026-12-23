@@ -164,6 +164,15 @@ const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
 if (queueAccess && (await keys.hasHash(env.PACK_PANEL_QUEUE_TOKEN_SHA256))) throw Error('Нужен отдельный ключ очереди');
 const authorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
+const peerAuthorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_PEER_HTTP_FILE);
+const engineeringPeer = peer?.request.profileId === 'bounded-engineering-v1';
+if (engineeringPeer) {
+  if (!peerAuthorityHttp || !authorityHttp || authorityHttp.project !== pairedProfile.request.project ||
+      peerAuthorityHttp.project !== peer.request.project ||
+      peerAuthorityHttp.principal.id !== authorityHttp.principal.id ||
+      peerAuthorityHttp.tokenSha256 !== authorityHttp.tokenSha256)
+    throw Error('Нужны адресные файлы чтения для обоих проектов engineering');
+} else if (peerAuthorityHttp) throw Error('Дополнительный reader допускается только для engineering');
 const admissionHttp =
   pairedProfile?.admission ?? openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
 if (
@@ -663,16 +672,17 @@ async function handle(req, res) {
       ].some((h) => Object.hasOwn(req.headers, h))
     )
       throw new HttpError(403, 'Смешанные полномочия');
-    const { parts, params, post } = authorityHttp.authorize(req);
+    const reader = (engineeringPeer && isPeer(/^\/task-authority\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])) ? peerAuthorityHttp : authorityHttp;
+    const { parts, params, post } = reader.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
     const [status, result] = await taskDev(parts[1]).route(
       post ? 'POST' : 'GET',
       parts,
       params,
       body,
-      authorityHttp.principal,
+      reader.principal,
     );
-    authorityHttp.checkResult(result);
+    reader.checkResult(result);
     return json(res, status, result);
   }
   if ((req.headers.authorization ?? '').startsWith('Bearer tfcu_')) {
@@ -695,15 +705,16 @@ async function handle(req, res) {
     if (!admissionHttp) throw new HttpError(404, 'Служебный допуск выключен');
     if (['authorization', SCOPED_HEADER, DAILY_REPORT_AUTH_HEADER].some((h) => Object.hasOwn(req.headers, h)))
       throw new HttpError(403, 'Ключ допуска нельзя совмещать с другими ключами');
-    const parts = admissionHttp.authorize(req);
+    const scopedAdmission = (engineeringPeer && isPeer(/^\/task-admission\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])) ? peer.admission : admissionHttp;
+    const parts = scopedAdmission.authorize(req);
     const body = await readJsonBody(req, 16384);
-    admissionHttp.checkBody(body);
+    scopedAdmission.checkBody(body);
     const [status, result] = await taskDev(parts[1]).route(
       'POST',
       parts,
       new URLSearchParams(),
       body,
-      admissionHttp.principal,
+      scopedAdmission.principal,
     );
     return json(res, status, result);
   }

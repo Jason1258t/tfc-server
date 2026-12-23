@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { admissionDigest } from './task-admission.mjs';
 import { readAuthorityConsumeReceipt, canonicalReceiptJson } from './authority-consume-receipt.mjs';
+import { engineeringProfile, validEngineeringScope } from './engineering-scope.mjs';
 import { HttpError } from './util.mjs';
 const keys = [
   'queueId',
@@ -22,7 +23,9 @@ export function validateAuthorityRequest(body) {
   if (
     !r ||
     Array.isArray(r) ||
-    ![keys, [...keys, 'note']].some((shape) => Object.keys(r).sort().join(',') === [...shape].sort().join(',')) ||
+    !(r.profileId === engineeringProfile ? [[...keys, 'note', 'engineeringScope']] : [keys, [...keys, 'note']]).some(
+      (shape) => Object.keys(r).sort().join(',') === [...shape].sort().join(','),
+    ) ||
     ![r.queueId, r.claimIdentity, r.invocation].every(uuid) ||
     ![r.generation, r.attempt, r.expectedRev].every((x) => Number.isSafeInteger(x) && x > 0) ||
     typeof r.project !== 'string' ||
@@ -33,6 +36,8 @@ export function validateAuthorityRequest(body) {
     !/^[a-z][a-z0-9-]{0,47}$/.test(r.profileId) ||
     typeof r.branch !== 'string' ||
     r.branch.length > 120 ||
+    (r.profileId === engineeringProfile &&
+      !validEngineeringScope(r.engineeringScope, r, Number(r.branch.split('/')[2]?.split('-')[0]))) ||
     ('note' in r && (typeof r.note !== 'string' || r.note.length > 2400))
   )
     throw new HttpError(400, 'Неверная неизменяемая привязка запуска');
