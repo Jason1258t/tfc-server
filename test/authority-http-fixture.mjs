@@ -28,7 +28,7 @@ export async function bootPairedProfileFixture(dir, file, authorityFile, peer, p
     TASK_AUTHORITY_HTTP_FILE: authorityFile,
   });
 }
-export async function bootTaskAuthorityFixture(dir, file, packBase, tokenFile, adapter = 'tfc') {
+export async function bootTaskAuthorityFixture(dir, file, packBase, tokenFile, adapter = 'tfc', extra = {}) {
   return bootPrivateFixture('../ocw-server/server.mjs', {
     OCW_HOST: '127.0.0.1',
     OCW_PORT: '0',
@@ -38,6 +38,7 @@ export async function bootTaskAuthorityFixture(dir, file, packBase, tokenFile, a
     OCW_PACK_TOKEN: 'fixture-unused-ordinary',
     ...(file ? { OCW_TASK_AUTHORITY_HTTP_FILE: file } : {}),
     ...(tokenFile ? { OCW_PACK_AUTHORITY_TOKEN_FILE: tokenFile } : {}),
+    ...extra,
   });
 }
 async function bootPrivateFixture(script, env) {

@@ -1,6 +1,6 @@
 import { openTaskStoreTfc } from '../ocw-server/lib/task-store-tfc.mjs';
 import { startAdmission, validateAdmission } from '../ocw-server/lib/start-admission.mjs';
-import { bootPairedProfileFixture, bootAuthorityFixture } from './authority-http-fixture.mjs';
+import { bootPairedProfileFixture, bootAuthorityFixture, bootTaskAuthorityFixture } from './authority-http-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,6 +17,7 @@ import {
 } from '../pack-server/lib/paired-profile.mjs';
 import { openPairedHttp, PAIRED_HEADER } from '../pack-server/lib/paired-http.mjs';
 import { openDev } from '../pack-server/lib/dev.mjs';
+import { openAuth } from '../ocw-server/lib/auth.mjs';
 import { canonicalReceiptJson } from '../pack-server/lib/authority-consume-receipt.mjs';
 import {
   sybilModel,
@@ -844,17 +845,7 @@ function registerCase(
             criterion = config.policy.criterion;
           const artifact = { sourceCommit: r.engineeringScope.sourceCommit, changes: [] },
             digest = hash(JSON.stringify(artifact));
-          const report = await fetch(origin + '/dev/tasks/1/notes', {
-            method: 'POST',
-            headers: { authorization: 'Bearer fixture-admin', 'content-type': 'application/json' },
-            body: JSON.stringify({ kind: 'report', text: 'ordinary-review.json sha256 ' + digest }),
-          });
-          assert.equal(report.status, 201, await report.clone().text());
-          const reportId = (await report.json()).notes.find((n) => n.kind === 'report').id;
-          const fence = (await (await call(path + 'reconciliation-fence?claimIdentity=' + r.claimIdentity)).json())
-            .fence;
-          const completionId = randomUUID(),
-            binding = { principal: roles.controller.id, start, completionId, fence, reportId };
+          const completionId = randomUUID();
           const revoked = await call(path + 'reconciliation-revoke', 'controller', {
             claimIdentity: r.claimIdentity,
             queueId: r.queueId,
@@ -864,6 +855,22 @@ function registerCase(
           });
           assert.equal(revoked.status, 200, await revoked.clone().text());
           assert.equal((await revoked.json()).control.state, 'stop-pending');
+          const reportBody = {
+            claimIdentity: r.claimIdentity,
+            invocation: r.invocation,
+            completionId,
+            artifact: digest,
+          };
+          fs.writeFileSync(faultFile, '{}');
+          assert.equal((await call(path + 'reconciliation-report', 'controller', reportBody)).status, 409);
+          fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
+          const report = await call(path + 'reconciliation-report', 'controller', reportBody);
+          assert.equal(report.status, 200, await report.clone().text());
+          const { reportId } = await report.json();
+          const fence = (await (await call(path + 'reconciliation-fence?claimIdentity=' + r.claimIdentity)).json())
+            .fence;
+          const binding = { principal: roles.controller.id, start, completionId, fence, reportId };
+          fs.writeFileSync(faultFile, '{}');
           const issuedAt = Date.now(),
             validUntil = issuedAt + 30000,
             outcome = 'failed';
@@ -969,6 +976,46 @@ function registerCase(
               }),
             );
           }
+          // Direct OCW HTTP ingress forwards only scoped exact controller operations to
+          // the independent actual Pack mTLS profile, not a generic dev/admin route.
+          const directDir = join(dir, 'direct-lifecycle-ocw');
+          const auth = openAuth(directDir),
+            directController = await auth.add('Lifecycle controller', 'site', 'fixture'),
+            directLauncher = await auth.add('Lifecycle launcher', 'worker', 'fixture'),
+            ordinarySite = await auth.add('Ordinary site', 'site', 'fixture');
+          const directAuthorityFile = join(dir, 'direct-lifecycle-authority.json');
+          fs.writeFileSync(
+            directAuthorityFile,
+            JSON.stringify({
+              id: 'authority:direct-lifecycle',
+              role: 'authority',
+              project: config.scope.request.project,
+              tokenSha256: hash('direct-fixture-only'),
+            }),
+            { mode: 0o600 },
+          );
+          const direct = await bootTaskAuthorityFixture(
+            directDir,
+            directAuthorityFile,
+            origin,
+            authorityTokenFile,
+            'tfc',
+            {
+              OCW_PACK_TOKEN: 'fixture-sender',
+              OCW_PACK_ADMISSION_TOKEN_FILE: admissionTokenFile,
+              OCW_PACK_PAIRED_CONTROLLER_FILE: pairedTokenFile,
+              OCW_ADMISSION_KEY_ID: directLauncher.id,
+              OCW_RECONCILIATION_KEY_ID: directController.id,
+              WORKER_GRPC_PORT: '0',
+            },
+          );
+          t.after(direct.stop);
+          const directCall = (ref, action, b, key = directController.key) =>
+            fetch(direct.origin + '/tasks/' + encodeURIComponent(ref) + '/' + action, {
+              method: 'POST',
+              headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+              body: JSON.stringify(b),
+            });
           // Independent effect fixture reads a real private Git branch and exact diff. This is
           // not production GitHub or role-UID custody evidence.
           fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
@@ -1018,13 +1065,77 @@ function registerCase(
               artifactSha256: digest,
               scopeSha256: r.engineeringScope.scopeSha256,
             };
-            const report = await fetch(origin + '/dev/tasks/' + id + '/notes', {
-              method: 'POST',
-              headers: { authorization: 'Bearer fixture-admin', 'content-type': 'application/json' },
-              body: JSON.stringify({ kind: 'report', text: 'ordinary-review.json sha256 ' + digest }),
-            });
-            assert.equal(report.status, 201, await report.clone().text());
-            const reportId = (await report.json()).notes.find((n) => n.kind === 'report').id;
+            const completionId = randomUUID();
+            let reportId;
+            if (i === 0) {
+              const reportBody = {
+                claimIdentity: r.claimIdentity,
+                invocation: r.invocation,
+                completionId,
+                artifact: digest,
+              };
+              fs.writeFileSync(faultFile, '{}');
+              assert.equal((await call(path + 'reconciliation-report', 'controller', reportBody)).status, 409);
+              const failedReport = await fetch(origin + '/dev/tasks/' + id + '?notes=1', {
+                headers: { authorization: 'Bearer fixture-admin' },
+              });
+              assert.equal((await failedReport.json()).notes.filter((n) => n.kind === 'report').length, 0);
+              fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
+              assert.equal((await call(path + 'reconciliation-report', 'operator', reportBody)).status, 403);
+              assert.equal(
+                (
+                  await call(path + 'reconciliation-report', 'controller', {
+                    ...reportBody,
+                    artifact: 'arbitrary note',
+                  })
+                ).status,
+                409,
+              );
+              assert.equal(
+                (await directCall(pair[i].ref, 'reconciliation-report', reportBody, ordinarySite.key)).status,
+                403,
+              );
+              const directReport = await directCall(pair[i].ref, 'reconciliation-report', reportBody);
+              assert.equal(directReport.status, 200, await directReport.clone().text());
+              const report = await directReport.json();
+              assert.deepEqual(report, {
+                schema: 1,
+                taskId: id,
+                ...reportBody,
+                reportId: report.reportId,
+                recordedAt: report.recordedAt,
+                replayed: false,
+              });
+              assert.ok(Number.isSafeInteger(report.reportId) && report.reportId > 0);
+              reportId = report.reportId;
+              const replay = await taskStore.reconcile(
+                { method: 'POST', ref: pair[i].ref, action: 'reconciliation-report', suffix: '' },
+                reportBody,
+              );
+              assert.deepEqual(replay, { ...report, replayed: true });
+              assert.equal(
+                (
+                  await call(path + 'reconciliation-report', 'controller', {
+                    ...reportBody,
+                    completionId: randomUUID(),
+                  })
+                ).status,
+                409,
+              );
+              assert.equal(
+                (await call(path + 'reconciliation-report', 'controller', { ...reportBody, artifact: '0'.repeat(64) }))
+                  .status,
+                409,
+              );
+            } else {
+              const report = await fetch(origin + '/dev/tasks/' + id + '/notes', {
+                method: 'POST',
+                headers: { authorization: 'Bearer fixture-admin', 'content-type': 'application/json' },
+                body: JSON.stringify({ kind: 'report', text: 'ordinary-review.json sha256 ' + digest }),
+              });
+              assert.equal(report.status, 201, await report.clone().text());
+              reportId = (await report.json()).notes.find((n) => n.kind === 'report').id;
+            }
             const issuedAt = Date.now();
             const scope = {
               protocol: 'ordinary-engineering-check-v1',
@@ -1038,7 +1149,7 @@ function registerCase(
               engineeringScope: r.engineeringScope,
               effect,
               issuedAt,
-              validUntil: issuedAt + 10000,
+              validUntil: issuedAt + (i === 0 ? 90000 : 10000),
             };
             const ticket = (s, key = roleKeys.effectAuthority.privateKey) => ({
               scope: s,
@@ -1051,26 +1162,57 @@ function registerCase(
                 roleKeys.operator.privateKey,
               ).toString('base64'),
             });
-            for (const bad of [
+            const badTickets = [
               ticket({ ...scope, effect: { ...effect, destinationRef: 'refs/heads/main' } }),
-              ticket({
-                ...scope,
-                engineeringScope: { ...scope.engineeringScope, scopeSha256: '0'.repeat(64) },
-              }),
+              ticket({ ...scope, engineeringScope: { ...scope.engineeringScope, scopeSha256: '0'.repeat(64) } }),
               ticket(scope, roleKeys.controller.privateKey),
-            ])
-              assert.equal((await call(path + 'reconciliation-check', 'operator', bad)).status, 409);
-            assert.equal((await call(path + 'reconciliation-check', 'controller', ticket(scope))).status, 403);
-            const approved = await call(path + 'reconciliation-check', 'operator', ticket(scope));
-            assert.equal(approved.status, 200, await approved.clone().text());
-            assert.equal((await call(path + 'reconciliation-check', 'operator', ticket(scope))).status, 409);
+              ticket({ ...scope, validUntil: scope.issuedAt + 90001 }),
+              { ...ticket(scope), operatorSignature: 'A'.repeat(88) },
+            ];
+            if (i === 0) {
+              for (const bad of badTickets)
+                assert.equal((await call(path + 'reconciliation-check-signed', 'controller', bad)).status, 409);
+              assert.equal((await call(path + 'reconciliation-check-signed', 'operator', ticket(scope))).status, 403);
+              assert.equal((await call(path + 'reconciliation-check', 'controller', ticket(scope))).status, 403);
+              assert.equal(
+                (await directCall(pair[i].ref, 'reconciliation-check-signed', ticket(scope), ordinarySite.key)).status,
+                403,
+              );
+              const directApproved = await directCall(pair[i].ref, 'reconciliation-check-signed', ticket(scope));
+              assert.equal(directApproved.status, 200, await directApproved.clone().text());
+              const approved = await directApproved.json();
+              assert.deepEqual(approved, { applied: { done: [] } });
+              assert.deepEqual(
+                await taskStore.reconcile(
+                  { method: 'POST', ref: pair[i].ref, action: 'reconciliation-check-signed', suffix: '' },
+                  ticket(scope),
+                ),
+                approved,
+              );
+              assert.equal(
+                (
+                  await call(
+                    path + 'reconciliation-check-signed',
+                    'controller',
+                    ticket({ ...scope, artifact: '0'.repeat(64) }),
+                  )
+                ).status,
+                409,
+              );
+            } else {
+              for (const bad of badTickets)
+                assert.equal((await call(path + 'reconciliation-check', 'operator', bad)).status, 409);
+              assert.equal((await call(path + 'reconciliation-check', 'controller', ticket(scope))).status, 403);
+              const approved = await call(path + 'reconciliation-check', 'operator', ticket(scope));
+              assert.equal(approved.status, 200, await approved.clone().text());
+              assert.equal((await call(path + 'reconciliation-check', 'operator', ticket(scope))).status, 409);
+            }
             const acceptedCheck = { ...scope };
             delete acceptedCheck.issuedAt;
             delete acceptedCheck.validUntil;
             const result = await call(path + 'reconciliation-fence?claimIdentity=' + r.claimIdentity);
             assert.equal(result.status, 200, await result.clone().text());
-            const { fence } = await result.json(),
-              completionId = randomUUID();
+            const { fence } = await result.json();
             const binding = { principal: roles.controller.id, start: receipt, completionId, fence, reportId };
             const envelope = (role, data) => {
               const payload = JSON.stringify({
@@ -1128,6 +1270,12 @@ function registerCase(
               completionId,
               fence,
             };
+            if (i === 0)
+              assert.equal(
+                (await call(path + 'reconciliation-arm', 'controller', { ...intent, completionId: randomUUID() }))
+                  .status,
+                409,
+              );
             const armed = await call(path + 'reconciliation-arm', 'controller', intent);
             assert.equal(armed.status, 200, await armed.clone().text());
             const done = await call(path + 'reconcile-attempt-ordered', 'controller', intent);

@@ -5,6 +5,7 @@ import { isExecutorControlAdmin } from './dev-worker.mjs';
 import {
   engineeringProfile,
   engineeringCheck,
+  engineeringCheckWindowMs,
   validEngineeringScope,
   validEngineeringEffect,
   engineeringArtifactDigest,
@@ -136,11 +137,12 @@ export function openOrdinaryCheck(
       !/^[0-9a-f]{64}$/.test(binding.artifact) ||
       !Number.isSafeInteger(issuedAt) ||
       !Number.isSafeInteger(validUntil) ||
-      validUntil - issuedAt > 10000
+      validUntil - issuedAt > (engineeringScope ? engineeringCheckWindowMs : 10000)
     )
       conflict();
     const r = binding.receipt;
-    db.exec('begin immediate');
+    const ownTransaction = !db.isTransaction;
+    if (ownTransaction) db.exec('begin immediate');
     try {
       if (!verify(null, Buffer.from(payload), witness, bytes)) conflict();
       if (operatorKey)
@@ -186,10 +188,10 @@ export function openOrdinaryCheck(
           r.claimIdentity,
           approval.operatorSignature,
         );
-      db.exec('commit');
+      if (ownTransaction) db.exec('commit');
       return { applied };
     } catch (error) {
-      db.exec('rollback');
+      if (ownTransaction) db.exec('rollback');
       throw error;
     }
   };

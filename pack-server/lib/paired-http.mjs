@@ -62,7 +62,9 @@ export function openPairedHttp(profile) {
                 'reconcile-launch',
                 'reconciliation-evidence',
                 'reconciliation-stop-evidence',
-                ...(r.profileId === 'bounded-engineering-v1' ? ['reconciliation-no-start'] : []),
+                ...(r.profileId === 'bounded-engineering-v1'
+                  ? ['reconciliation-no-start', 'reconciliation-report', 'reconciliation-check-signed']
+                  : []),
                 'reconciliation-arm',
                 'reconciliation-revoke',
                 'reconcile-attempt-ordered',
@@ -80,12 +82,26 @@ export function openPairedHttp(profile) {
         fail(400);
       return { parts, params, post, who };
     },
-    checkBody(body, who) {
+    checkBody(body, who, parts) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400);
       if (who.id === c.roles.operator.id) {
         const start = body.scope?.receipt ?? body.scope?.binding?.start;
         if (
           !start ||
+          start.devId !== c.scope.taskId ||
+          start.claimIdentity !== r.claimIdentity ||
+          start.project !== r.project ||
+          body.scope.invocation !== r.invocation
+        )
+          fail(403);
+      } else if (
+        parts?.[2] === 'reconciliation-check-signed' &&
+        r.profileId === 'bounded-engineering-v1' &&
+        body.scope?.receipt &&
+        Object.keys(body).sort().join(',') === 'operatorSignature,scope,signature'
+      ) {
+        const start = body.scope.receipt;
+        if (
           start.devId !== c.scope.taskId ||
           start.claimIdentity !== r.claimIdentity ||
           start.project !== r.project ||

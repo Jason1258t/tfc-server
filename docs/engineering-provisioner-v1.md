@@ -102,3 +102,57 @@ recursively sorted keys, exact UTF-8 bytes and SHA-compatible canonical JSON.
 Profile artifacts are immutable; expired or failed activation remains a hold
 until exact verified closure, including a canonical no-start fence where
 applicable. One project/repository may not occupy both lanes concurrently.
+
+## Autonomous engineering report/check (private TLS only)
+
+The two additional exact POST routes are direct **OCW API**, not Pack HTTP:
+
+- `/tasks/<percent-encoded canonical TaskRef>/reconciliation-report`:
+  `{claimIdentity,invocation,completionId,artifact}` with UUIDs and the lower-case
+  SHA256 of the fixed `ordinary-review.json` artifact. The current consumed
+  engineering scope must match, and the independent paired bridge must confirm
+  physical drain. The only note created is the digest reference. The immutable
+  response includes `schema,taskId,claimIdentity,invocation,completionId,artifact,
+  reportId,recordedAt,replayed`. Exact retries return the same report; conflicting
+  requests refuse. The report does not constitute a Git effect or completion.
+- `/tasks/<percent-encoded canonical TaskRef>/reconciliation-check-signed`:
+  exact existing `{scope,signature,operatorSignature}` envelope. Both independent
+  pinned signatures are mandatory; the controller only transports them. The
+  report ID, artifact, delivery invocation and later completion must match.
+  The immutable result is the existing check result; replay cannot update it.
+  The engineering-only maximum check ticket window is 90 seconds to accommodate
+  independent Git delivery/readback. Legacy/docs tickets retain 10 seconds.
+
+Use the protected root scope controller's existing `Authorization: Bearer ocw_…`
+credential over the existing home-only private TLS endpoint, with CA, hostname
+and SPKI checked. The updated root ingress source
+`maintenance/ocw-provisioner/private-ingress.mjs` forwards only these two exact
+encoded routes to loopback OCW:8791, and separately retains the existing /task-provisioner
+registration routes and header to Pack:8788. It rejects mixed auth headers,
+queries, wrong methods, nonapproved peers/hostnames and arbitrary routes.
+The real scoped OCW and Pack authentication remains mandatory; the proxy never
+grants a role. No new credentials, general note route, general admin privilege,
+or fallback to Pack's public API is added.
+
+**Rollout order:** keep worker paused and all outstanding physical scopes
+independently released. First reject these two actions in the **public** OCW
+Caddy route, before generic /tasks matching, for every method, e.g.:
+
+~~~caddyfile
+@private_lifecycle path_regexp privateLifecycle ^/tasks/.+/reconciliation-(report|check-signed)(/.*)?$
+respond @private_lifecycle 404
+~~~
+
+Place this in the existing ordered route block; validate candidate and atomically
+replace/reload only after CAS against the current Caddy configuration. Test the
+public encoded and decoded path variants (POST/GET with missing credentials),
+normal task read and health routes. Then install the exact merged Pack and OCW
+source and health-check. CAS-backup the installed ingress script, preserving
+its root-only custody and current systemd/TLS settings; install the exact
+merged private ingress source and restart only that dedicated ingress service.
+Check listener address (Tailnet only), private TLS pin, existing registration
+read and negative cases; then actual root controller report/check during the
+isolated acceptance scope. No need to publish or open the private listener
+to the Internet. On rollback keep public denies in place, restore ingress
+script by CAS and preserve all report/check ledger records; a held consumed
+attempt still requires independently verified closure, never a DB rollback.

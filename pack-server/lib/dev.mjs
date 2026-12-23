@@ -16,6 +16,7 @@ import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { openAutonomousEngineeringLifecycle } from './engineering-autonomous-lifecycle.mjs';
 import { openPinnedOrdinaryCheck, commitPinnedChecklist } from './ordinary-check-approval.mjs';
 import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
@@ -1061,6 +1062,22 @@ export function openDev(
       getTask,
     );
 
+  const autoLifecycle =
+    ordinaryCheckPolicy?.engineeringScope &&
+    pair &&
+    attemptReconciliation &&
+    openAutonomousEngineeringLifecycle({
+      db,
+      tx,
+      policy: ordinaryCheckPolicy,
+      pair,
+      readStartReceipt,
+      fence: attemptReconciliation.fence,
+      readControl: attemptReconciliation.orderedControl?.read,
+      exclude: exclusionSource,
+      approveCheck,
+      addNote: q.addNote,
+    });
   function routeAttemptReconciliation(method, parts, params, b, who) {
     // The production composition provides neither callback. A Pack worker/admin key by itself
     // must not become controller authority by using this route, or by supplying "by".
@@ -1076,6 +1093,20 @@ export function openDev(
     if (ordered && authorizeReconciliationControl(who) !== true)
       throw new HttpError(403, 'Нужна идентичность упорядоченного управления');
     const [resource, id, action] = parts;
+    autoLifecycle?.assertCompletion(action, b);
+    if (
+      resource === 'tasks' &&
+      ['reconciliation-report', 'reconciliation-check-signed'].includes(action) &&
+      method === 'POST' &&
+      parts.length === 3 &&
+      ![...params].length
+    ) {
+      if (!autoLifecycle) throw notFound();
+      return [
+        200,
+        action === 'reconciliation-report' ? autoLifecycle.report(id, who, b) : autoLifecycle.checkSigned(id, who, b),
+      ];
+    }
     if (resource === 'worker' && parts.length === 2 && method === 'GET' && ![...params].length) {
       if (pair) observedController = Object.freeze({ id: who.id, via: who.via, role: who.role, name: who.name });
       return [
@@ -1787,6 +1818,8 @@ export function openDev(
           'reconciliation-evidence',
           'reconciliation-stop-evidence',
           'reconciliation-no-start',
+          'reconciliation-report',
+          'reconciliation-check-signed',
           'reconciliation-arm',
           'reconciliation-revoke',
           'reconcile-attempt-ordered',
@@ -1834,6 +1867,8 @@ export function openDev(
           'reconciliation-evidence',
           'reconciliation-stop-evidence',
           'reconciliation-no-start',
+          'reconciliation-report',
+          'reconciliation-check-signed',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',
