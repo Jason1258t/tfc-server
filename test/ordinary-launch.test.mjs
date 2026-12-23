@@ -415,6 +415,9 @@ for (const executor of ['main', 'freellmapi'])
     checkPair(t, false, null, null, true, null, true, null, undefined, executor),
   );
 
+test('Три пункта документов фиксируются только вместе с терминальной квитанцией', (t) =>
+  checkPair(t, true, null, null, true, null, true, null, undefined, 'main', true));
+
 test('Bounded docs требует политику независимой пары', async () => {
   const request = {
     queueId: randomUUID(),
@@ -508,6 +511,7 @@ async function checkPair(
   stopMode = null,
   grantNote = compositionMode ? 'Изолированная GH композиция TaskService' : undefined,
   boundedExecutor = null,
+  multiple = false,
 ) {
   if (compositionMode) compositionClosureKind();
   if (boundedExecutor) grantNote = 'Проверить документацию в изолированном контуре';
@@ -601,14 +605,15 @@ async function checkPair(
   const send = (method, path, body = {}, who = controller, query = {}) =>
     pack.route(method, path.split('/'), new URLSearchParams(query), body, who).then(([, data]) => data);
   const post = (path, body, who) => send('POST', path, body, who);
-  const criterion = 'Проверить правку';
+  const checklist = multiple ? ['Допуск', 'Проверить правку', 'Сверить результат'] : ['Проверить правку'];
+  const criterion = multiple ? 'checklist-v1:' + JSON.stringify(checklist) : checklist[0];
   const { task } = await post(
     'tasks',
     {
       title: 'local',
       project: 'fixture-docs',
       status: 'queued',
-      checklist: [criterion],
+      checklist,
     },
     admin,
   );
@@ -1202,7 +1207,7 @@ async function checkPair(
     policy.commit = 'c'.repeat(40);
     await assert.rejects(approve(ticket()), conflict);
     await assert.rejects(approve(ticket({ commit: exact.scope.commit, invocation: randomUUID() })), conflict);
-    assert.deepEqual((await approve(exact)).applied.done, [1]);
+    assert.deepEqual((await approve(exact)).applied.done, multiple ? [] : [1]);
     await assert.rejects(approve(exact), conflict);
     const acceptedCheck = { ...exact.scope };
     delete acceptedCheck.issuedAt;
@@ -1459,11 +1464,17 @@ async function checkPair(
           null,
         );
         assert.equal(pack.getTask(task.id).status, 'doing');
+        if (multiple) assert.equal(auditDb.prepare('select sum(done) n from checks where task_id=?').get(task.id).n, 0);
         auditDb.exec('drop trigger fail_terminal');
       } finally {
         auditDb.close();
       }
       const receipt = await finish();
+      if (multiple)
+        assert.deepEqual(
+          (await send('GET', 'tasks/' + task.id, {}, admin)).task.checklist.map((x) => x.done),
+          [true, true, true],
+        );
       if (split && !compositionMode) {
         const terminalClosure = exerciseWrittenClosure({
           dir,

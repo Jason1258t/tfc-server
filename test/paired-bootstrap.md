@@ -116,3 +116,12 @@ the signed invocation UUID. The canonical store verifies the single dual-signed 
 revocation tombstone and zero consumption, with no armed intent, evidence or terminal receipt.
 A dispatched unit cannot use this proof. A failed or missing start has no such proof.
 The paired controller can arm a terminal intent only after consume in the same SQLite transaction that checks the active claim.
+
+For a bounded document task with several checks, the pinned criterion is
+`checklist-v1:` followed by the canonical JSON array of 2–16 distinct item texts
+in order, numbered consecutively from one. The entire string is signed by
+the operator and effect authority. The start transaction checks the original
+open list. Approval records a conditional receipt with an empty applied list.
+Only an accepted terminal transaction marks the whole list and enters review,
+so a failed commit leaves every item open. The single-item form retains its
+original semantics. Stop alone never completes deferred items.

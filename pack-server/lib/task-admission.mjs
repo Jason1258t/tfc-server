@@ -1,3 +1,4 @@
+import { pinnedChecklist } from './ordinary-check-approval.mjs';
 import { HttpError } from './util.mjs';
 import { createHash } from 'node:crypto';
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -167,6 +168,11 @@ export function admittedStart(
       return readStartReceipt(id, claimIdentity, who);
     }
     if (lookupOnly) throw new HttpError(404, 'Квитанция допуска не найдена');
+    if (pair && boundedExclusive) {
+      const view = checks.view(t);
+      if (view.checklistLegacy) throw new HttpError(409, 'Нужны закреплённые пункты проверки');
+      pinnedChecklist(pair.criterion, view.checklist);
+    }
     launch.available(t.id);
     const now = Date.now();
     if (

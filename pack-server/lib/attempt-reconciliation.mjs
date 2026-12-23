@@ -318,7 +318,7 @@ export function openAttemptReconciliation({
         proof.deliverySatisfied === true &&
         state.report &&
         proof.reportId === state.report.id &&
-        state.checklist.every((item) => item.done === true)
+        checks.view(task).checklist.every((item) => item.done === true)
       )
         status = 'review';
       else if (proof.kind === 'releasable' && proof.safeToReturn === true) status = 'todo';

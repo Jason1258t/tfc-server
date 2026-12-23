@@ -132,6 +132,7 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
     deny();
   }
   return Object.freeze({
+    criterion: policy.criterion,
     controller,
     owner,
     authorize(id, claim, completion) {

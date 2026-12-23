@@ -15,7 +15,7 @@ import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { openPinnedOrdinaryCheck } from './ordinary-check-approval.mjs';
+import { openPinnedOrdinaryCheck, commitPinnedChecklist } from './ordinary-check-approval.mjs';
 import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
@@ -946,6 +946,8 @@ export function openDev(
               throw new HttpError(409, 'Для приёмки нужны закреплённые ключи свидетельств');
             const proof = verifyTerminal(binding);
             launch.commit(binding, proof);
+            if (pair && proof?.kind === 'accepted' && proof.deliverySatisfied === true)
+              commitPinnedChecklist(db, ordinaryCheckPolicy, getTask(binding.start.devId));
             return proof;
           }
         : undefined,
