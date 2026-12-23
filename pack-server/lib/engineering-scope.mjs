@@ -14,12 +14,14 @@ const repo = (v) =>
   !v.includes('..') &&
   !v.endsWith('.git');
 export const sybilModel = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214';
+export const sybilModel1017 = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1017';
+const sybilModels = [sybilModel, sybilModel1017];
 export const sybilFreeDeadline = Date.parse('2026-12-31T10:00:00Z');
 export function validSybilRoute(route) {
   return Boolean(
     exact(route, ['provider', 'model', 'transport', 'freeUntil']) &&
     route.provider === 'sybil' &&
-    route.model === sybilModel &&
+    sybilModels.includes(route.model) &&
     route.transport === 'opencode' &&
     Number.isSafeInteger(route.freeUntil) &&
     route.freeUntil > 0 &&

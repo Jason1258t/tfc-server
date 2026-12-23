@@ -1,13 +1,13 @@
 import { HttpError } from './util.mjs';
 
-const sybilModel = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214';
+const sybilModels = ['sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214', 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1017'];
 const sybilFreeDeadline = Date.parse('2026-12-31T10:00:00Z');
 function validSybilRoute(route, executorId, now) {
   return (
     route &&
     Object.keys(route).sort().join(',') === 'freeUntil,model,provider,transport' &&
     route.provider === 'sybil' &&
-    route.model === sybilModel &&
+    sybilModels.includes(route.model) &&
     route.transport === 'opencode' &&
     executorId === 'freellmapi' &&
     Number.isSafeInteger(route.freeUntil) &&
@@ -15,8 +15,13 @@ function validSybilRoute(route, executorId, now) {
     now < route.freeUntil
   );
 }
-function exactSybilProjection(row) {
-  return row?.provider === 'sybil' && row.model === sybilModel && row.transport === 'opencode';
+function exactSybilProjection(row, model) {
+  return (
+    row?.provider === 'sybil' &&
+    sybilModels.includes(row.model) &&
+    (model === undefined || row.model === model) &&
+    row.transport === 'opencode'
+  );
 }
 
 // Для допуска принимается только текущее состояние, подтверждённое приватным каналом WSS.
@@ -135,7 +140,7 @@ function consistentOrdinarySnapshot(snapshot, row, request, now) {
     engineering &&
     (!scoped ||
       expectedProvider !== (sybil ? 'sybil' : 'nvidia') ||
-      (sybil && (!exactSybilProjection(row) || !exactSybilProjection(active))) ||
+      (sybil && (!exactSybilProjection(row, route.model) || !exactSybilProjection(active, route.model))) ||
       request.engineeringScope?.destinationRef !== 'refs/heads/' + branch)
   )
     return false;
@@ -245,7 +250,7 @@ function consistentOrdinarySnapshot(snapshot, row, request, now) {
     (x.attempt === undefined || attemptMatches(x.attempt)) &&
     (x.status === undefined || x.status === 'running') &&
     (x.provider === undefined || x.provider === expectedProvider) &&
-    (!sybil || exactSybilProjection(x));
+    (!sybil || exactSybilProjection(x, route.model));
   return (
     (bounded || (executorId === 'freellmapi' && request.profileId === 'ordinary-local-code-v1')) &&
     !Array.isArray(currentByExecutor) &&
@@ -271,7 +276,7 @@ function consistentOrdinarySnapshot(snapshot, row, request, now) {
         (provider === expectedProvider &&
           same(x) &&
           x.provider === provider &&
-          (!sybil || exactSybilProjection(x)) &&
+          (!sybil || exactSybilProjection(x, route.model)) &&
           x.slot === expectedSlot &&
           x.status === 'running' &&
           attemptMatches(x.attempt)),

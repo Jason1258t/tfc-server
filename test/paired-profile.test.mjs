@@ -18,14 +18,20 @@ import {
 import { openPairedHttp, PAIRED_HEADER } from '../pack-server/lib/paired-http.mjs';
 import { openDev } from '../pack-server/lib/dev.mjs';
 import { canonicalReceiptJson } from '../pack-server/lib/authority-consume-receipt.mjs';
-import { sybilModel, sybilFreeDeadline, sybilRouteOpen } from '../pack-server/lib/engineering-scope.mjs';
+import {
+  sybilModel,
+  sybilModel1017,
+  sybilFreeDeadline,
+  sybilRouteOpen,
+} from '../pack-server/lib/engineering-scope.mjs';
 import { admissionDigest } from '../pack-server/lib/task-admission.mjs';
 const hash = (x) => createHash('sha256').update(x).digest('hex');
 
 pairedMatrix();
 registerCase('main', false, null, true);
 registerCase('main', false, null, true, true);
-registerCase('main', false, null, true, true, true);
+registerCase('main', false, null, true, true, sybilModel);
+registerCase('main', false, null, true, true, sybilModel1017);
 export function pairedMatrix(driver) {
   for (const [selectedExecutor, cancel] of [
     ['main', false],
@@ -38,7 +44,7 @@ export function pairedMatrix(driver) {
 function registerCase(selectedExecutor, cancel, driver, dual = false, engineering = false, sybil = false) {
   test(
     (sybil
-      ? 'Engineering: NVIDIA + Sybil free, два проекта '
+      ? 'Engineering: NVIDIA + Sybil free ' + sybil.slice(-4) + ', два проекта '
       : engineering
         ? 'Engineering: два проекта + подписанный Git effect '
         : dual
@@ -190,7 +196,7 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
             id === 2 && {
               providerRoute: {
                 provider: 'sybil',
-                model: sybilModel,
+                model: sybil,
                 transport: 'opencode',
                 freeUntil: sybilFreeDeadline,
               },
@@ -657,7 +663,7 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
         const other = peer.scope.request;
         const identity = { queueId: other.queueId, devId: 2 };
         const route = { provider: 'nvidia', model: 'nvidia/fixture' };
-        const secondaryRoute = sybil ? { provider: 'sybil', model: sybilModel, transport: 'opencode' } : route;
+        const secondaryRoute = sybil ? { provider: 'sybil', model: sybil, transport: 'opencode' } : route;
         Object.assign(second.instances[0], { provider: secondaryRoute.provider, current: identity });
         snapshot.instances.push(...second.instances);
         Object.assign(snapshot.currentByExecutor.main, route);
@@ -703,6 +709,10 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
           for (const bad of [
             { ...scope, providerRoute: { ...scope.providerRoute, provider: 'freellmapi' } },
             { ...scope, providerRoute: { ...scope.providerRoute, model: 'sybil/other' } },
+            {
+              ...scope,
+              providerRoute: { ...scope.providerRoute, model: sybil === sybilModel ? sybilModel1017 : sybilModel },
+            },
             { ...scope, providerRoute: { ...scope.providerRoute, transport: 'sdk' } },
             { ...scope, providerRoute: { ...scope.providerRoute, freeUntil: Date.now() - 1 } },
             { ...scope, providerRoute: { ...scope.providerRoute, freeUntil: sybilFreeDeadline + 1 } },
@@ -1254,5 +1264,72 @@ test('Sybil free window expires without extending paid access', () => {
       sybilFreeDeadline - 1,
     ),
     false,
+  );
+});
+
+test('Sybil 1017 exact signed model admits; other allowlisted model is not a fallback', () => {
+  const now = sybilFreeDeadline - 60000;
+  const branch = 'ocw/fixture/1-1-1-abcdef12-345';
+  const route = { provider: 'sybil', model: sybilModel1017, transport: 'opencode', freeUntil: sybilFreeDeadline };
+  const request = {
+    queueId: randomUUID(),
+    generation: 1,
+    attempt: 1,
+    project: 'fixture',
+    expectedRev: 3,
+    executorId: 'freellmapi',
+    profileId: 'bounded-engineering-v1',
+    branch,
+    note: 'fixture',
+    invocation: randomUUID(),
+    engineeringScope: { destinationRef: 'refs/heads/' + branch, providerRoute: route },
+  };
+  const identity = { devId: 1, queueId: request.queueId };
+  const run = {
+    ...identity,
+    provider: 'sybil',
+    model: route.model,
+    transport: 'opencode',
+    slot: 1,
+    status: 'running',
+    attempt: { number: 1, branch },
+  };
+  const snapshot = {
+    publishedAt: now,
+    publishedBy: 'worker',
+    paused: false,
+    stateVersion: 1,
+    instances: [
+      { id: 'freellmapi', paused: false, status: 'busy', provider: 'sybil', role: 'test', current: identity },
+    ],
+    currentByExecutor: {
+      freellmapi: {
+        ...run,
+        executorId: 'freellmapi',
+        project: 'fixture',
+        executionProfileId: request.profileId,
+        trackerRev: 3,
+        queueGeneration: 1,
+        attempts: 1,
+      },
+    },
+    activeByExecutor: { freellmapi: run },
+    activeByProvider: { sybil: run },
+  };
+  assert.equal(sybilRouteOpen(request.engineeringScope, now), true);
+  assert.equal(validateAdmission(snapshot, 'worker', request, now).model, sybilModel1017);
+  const mismatch = {
+    ...request,
+    engineeringScope: { ...request.engineeringScope, providerRoute: { ...route, model: sybilModel } },
+  };
+  assert.throws(() => validateAdmission(snapshot, 'worker', mismatch, now));
+  const other = structuredClone(snapshot);
+  other.currentByExecutor.freellmapi.model = sybilModel;
+  other.activeByExecutor.freellmapi.model = sybilModel;
+  other.activeByProvider.sybil.model = sybilModel;
+  assert.throws(() => validateAdmission(other, 'worker', request, now));
+  assert.equal(validateAdmission(other, 'worker', mismatch, now).model, sybilModel);
+  assert.throws(() =>
+    validateAdmission({ ...snapshot, publishedAt: sybilFreeDeadline }, 'worker', request, sybilFreeDeadline),
   );
 });
