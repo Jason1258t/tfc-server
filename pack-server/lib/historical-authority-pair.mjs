@@ -1,3 +1,4 @@
+import { validEngineeringScope } from './engineering-scope.mjs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { reconciliationClaimDigest } from './attempt-reconciliation.mjs';
@@ -49,7 +50,19 @@ export function readHistoricalAuthorityPair(
       protocol !== 'ocw-admission-pair-v1' ||
       step !== phase ||
       !Array.isArray(savedScope) ||
-      savedScope.length !== 18
+      ![18, 19].includes(savedScope.length) ||
+      (savedScope.length === 19 &&
+        !validEngineeringScope(
+          savedScope[18],
+          {
+            project: savedScope[4],
+            branch: savedScope[5],
+            generation: savedScope[7],
+            attempt: savedScope[8],
+            invocation: savedScope[10],
+          },
+          id,
+        ))
     )
       deny();
     if (scope && !isDeepStrictEqual(scope, savedScope)) deny();

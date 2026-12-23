@@ -32,6 +32,7 @@ export function openTaskAuthority(filename) {
     throw Error('Неверный ключ чтения TaskService');
   return {
     id: c.id,
+    project: c.project,
     tokenSha256: c.tokenSha256,
     authorize(req) {
       const m = /^\/task-authority\/v1\/tasks\/([^/?]+)\/verified-(consume|closure)-receipt$/.exec(req.url);

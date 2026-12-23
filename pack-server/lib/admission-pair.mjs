@@ -1,4 +1,6 @@
 import { createHash, randomUUID, verify } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { engineeringProfile } from './engineering-scope.mjs';
 import { HttpError } from './util.mjs';
 
 function deny() {
@@ -7,9 +9,24 @@ function deny() {
 
 // Только явная полная композиция openDev. Закрытых ключей ролей у Pack нет.
 // Поставщик подписей отдельно проверяет факты для каждой роли. Подпись не заменяет блокировку.
-export function admissionPairScope(admission,policy,keys,observer) {
-  const {principal:controller,operatorId,devId,project,branch,queueId,generation,attempt,baseRev,invocation,commit,artifact,criterion,operatorKey}=policy;
-  const {controller:first,witness:second}=keys;
+export function admissionPairScope(admission, policy, keys, observer) {
+  const {
+    principal: controller,
+    operatorId,
+    devId,
+    project,
+    branch,
+    queueId,
+    generation,
+    attempt,
+    baseRev,
+    invocation,
+    commit,
+    artifact,
+    criterion,
+    operatorKey,
+  } = policy;
+  const { controller: first, witness: second } = keys;
   const fingerprint = (key) => key.export({ type: 'spki', format: 'der' }).toString('base64');
   return Object.freeze([
     admission,
@@ -30,6 +47,16 @@ export function admissionPairScope(admission,policy,keys,observer) {
     fingerprint(first),
     fingerprint(second),
     fingerprint(observer),
+    ...(policy.engineeringScope
+      ? [
+          {
+            sourceCommit: policy.engineeringScope.sourceCommit,
+            repository: policy.engineeringScope.repository,
+            destinationRef: policy.engineeringScope.destinationRef,
+            scopeSha256: policy.engineeringScope.scopeSha256,
+          },
+        ]
+      : []),
   ]);
 }
 
@@ -66,7 +93,7 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
     (operatorKey && observer.equals(operatorKey))
   )
     deny();
-  const scope=admissionPairScope(admission,policy,keys,observer);
+  const scope = admissionPairScope(admission, policy, keys, observer);
   // Старый Pack не может использовать квитанцию как квитанцию одного из двух ключей.
   const owner = 'pair:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex');
   db.exec(`create table if not exists ordinary_pair_receipt (
@@ -133,6 +160,7 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
   }
   return Object.freeze({
     criterion: policy.criterion,
+    engineeringScope: policy.engineeringScope,
     controller,
     owner,
     authorize(id, claim, completion) {
@@ -158,7 +186,10 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
         b.generation !== generation ||
         b.attempt !== attempt ||
         b.expectedRev !== baseRev ||
-        b.invocation !== invocation
+        b.invocation !== invocation ||
+        (policy.engineeringScope
+          ? b.profileId !== engineeringProfile || !isDeepStrictEqual(b.engineeringScope, policy.engineeringScope)
+          : b.profileId === engineeringProfile || b.engineeringScope !== undefined)
       )
         deny();
     },

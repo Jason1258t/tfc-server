@@ -21,7 +21,7 @@ const deny = (status) => {
   throw new HttpError(status, 'Служебный допуск TaskService недоступен');
 };
 
-export function openAdmissionHttp(filename, principalId, { invocation = false } = {}) {
+export function openAdmissionHttp(filename, principalId, { invocation = false, engineering = false } = {}) {
   if (filename === undefined) return null;
   const c = readPrivateJson(filename);
   if (
@@ -58,7 +58,12 @@ export function openAdmissionHttp(filename, principalId, { invocation = false } 
         !body ||
         typeof body !== 'object' ||
         Array.isArray(body) ||
-        Object.keys(body).some((k) => !fields.has(k) && !(invocation === true && k === 'invocation'))
+        Object.keys(body).some(
+          (k) =>
+            !fields.has(k) &&
+            !(invocation === true && k === 'invocation') &&
+            !(engineering && k === 'engineeringScope'),
+        )
       )
         deny(400);
       if (body.project !== c.project) deny(403);

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import https from 'node:https';
 import { sign, createPrivateKey } from 'node:crypto';
 import { parsePairedProfile } from '../pack-server/lib/paired-profile.mjs';
-import { pairedBridgeTarget, pairedBridgeProtocols } from '../pack-server/lib/paired-bridge-client.mjs';
+import { pairedBridgeTarget, configuredPairedBridgeProtocols } from '../pack-server/lib/paired-bridge-client.mjs';
 const [profileFile, signersFile, faultFile] = process.argv.slice(2);
 const c = parsePairedProfile(profileFile),
   b = c.raw.bridge,
@@ -66,7 +66,7 @@ const server = https.createServer(
       let body;
       if (request.operation === 'handshake')
         body = {
-          protocols: { ...pairedBridgeProtocols },
+          protocols: { ...configuredPairedBridgeProtocols(c) },
           rolePinsSha256: fault.badPins ? '0'.repeat(64) : c.rolePinsSha256,
         };
       else if (request.operation === 'exclude') body = { rootHold };

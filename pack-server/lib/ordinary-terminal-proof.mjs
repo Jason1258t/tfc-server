@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 // Только для доверенных синхронных чтений внутри транзакции Pack.
 // Источники разделены вызывающей стороной. Данные запроса и вывод модели здесь недопустимы.
-export function ordinaryTerminalVerifier(readController, readWitness) {
+export function ordinaryTerminalVerifier(readController, readWitness, allowEngineeringEffect = () => false) {
   return (binding) => {
     const record = readController(binding.completionId);
     const witness = readWitness(binding.completionId);
@@ -13,7 +13,12 @@ export function ordinaryTerminalVerifier(readController, readWitness) {
       !isDeepStrictEqual(witness?.binding, binding) ||
       record.released !== true ||
       record.exclusiveTerminal !== true ||
-      witness.noIrreversibleEffect !== true ||
+      (witness.noIrreversibleEffect !== true &&
+        !(
+          witness.noIrreversibleEffect === false &&
+          witness.outcome === 'success' &&
+          allowEngineeringEffect(binding, witness)
+        )) ||
       witness.outcome !== record.outcome ||
       typeof record.invocation !== 'string' ||
       !record.invocation.trim() ||

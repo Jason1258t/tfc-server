@@ -1,0 +1,95 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+
+export const engineeringProfile = 'bounded-engineering-v1';
+export const engineeringCheck = 'ordinary-engineering-check-v1';
+const exact = (v, keys) =>
+  v && typeof v === 'object' && !Array.isArray(v) && isDeepStrictEqual(Object.keys(v).sort(), [...keys].sort());
+const sha1 = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
+const sha256 = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+const project = (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9._-]{0,39}$/.test(v);
+const repo = (v) =>
+  typeof v === 'string' &&
+  /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v) &&
+  !v.includes('..') &&
+  !v.endsWith('.git');
+export function validEngineeringScope(scope, request, id) {
+  return Boolean(
+    exact(scope, ['sourceCommit', 'repository', 'destinationRef', 'scopeSha256']) &&
+    sha1(scope.sourceCommit) &&
+    repo(scope.repository) &&
+    sha256(scope.scopeSha256) &&
+    project(request.project) &&
+    Number.isSafeInteger(id) &&
+    id > 0 &&
+    Number.isSafeInteger(request.generation) &&
+    request.generation > 0 &&
+    Number.isSafeInteger(request.attempt) &&
+    request.attempt > 0 &&
+    typeof request.invocation === 'string' &&
+    /^[a-f0-9-]{36}$/.test(request.invocation) &&
+    request.branch ===
+      `ocw/${request.project}/${id}-${request.generation}-${request.attempt}-${request.invocation.slice(0, 12)}` &&
+    scope.destinationRef === 'refs/heads/' + request.branch,
+  );
+}
+export function validEngineeringEffect(effect, scope, digest) {
+  return Boolean(
+    exact(effect, [
+      'kind',
+      'repository',
+      'destinationRef',
+      'sourceCommit',
+      'resultCommit',
+      'artifactSha256',
+      'scopeSha256',
+    ]) &&
+    effect.kind === 'git-branch-created-v1' &&
+    effect.repository === scope.repository &&
+    effect.destinationRef === scope.destinationRef &&
+    effect.sourceCommit === scope.sourceCommit &&
+    effect.scopeSha256 === scope.scopeSha256 &&
+    sha1(effect.resultCommit) &&
+    effect.resultCommit !== scope.sourceCommit &&
+    sha256(digest) &&
+    effect.artifactSha256 === digest,
+  );
+}
+export function engineeringArtifactDigest(artifact, scope) {
+  if (
+    !exact(artifact, ['sourceCommit', 'changes']) ||
+    artifact.sourceCommit !== scope.sourceCommit ||
+    !Array.isArray(artifact.changes) ||
+    artifact.changes.length < 1 ||
+    artifact.changes.length > 16
+  )
+    return null;
+  const paths = new Set();
+  for (const change of artifact.changes) {
+    if (
+      !exact(change, ['file', 'before', 'after', 'content']) ||
+      typeof change.file !== 'string' ||
+      !/^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.mjs$/.test(change.file) ||
+      change.file.includes('..') ||
+      paths.has(change.file) ||
+      !sha256(change.before) ||
+      !sha256(change.after) ||
+      change.before === change.after ||
+      typeof change.content !== 'string' ||
+      createHash('sha256').update(change.content).digest('hex') !== change.after
+    )
+      return null;
+    paths.add(change.file);
+  }
+  return createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+}
+export function validEngineeringTerminal(record, scope) {
+  if (record.outcome !== 'success') return record.noIrreversibleEffect === true && record.effect === undefined;
+  const digest = engineeringArtifactDigest(record.artifact, scope);
+  return (
+    record.noIrreversibleEffect === false &&
+    validEngineeringEffect(record.effect, scope, digest) &&
+    isDeepStrictEqual(record.acceptedCheck?.effect, record.effect) &&
+    isDeepStrictEqual(record.acceptedCheck?.engineeringScope, scope)
+  );
+}

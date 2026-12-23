@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
 import { verify } from 'node:crypto';
 import { checkPinnedAcceptance } from './ordinary-check-approval.mjs';
+import { validEngineeringTerminal } from './engineering-scope.mjs';
 import { ordinaryTerminalVerifier } from './ordinary-terminal-proof.mjs';
 
 const roles = ['controller', 'witness'];
@@ -12,7 +13,7 @@ const invalid = () => {
 
 // Только явное подключение в изолированном контуре. db открывает ту же dev.db, что и Pack.
 // Доверенные открытые ключи задаются до приёма данных и не передаются в сообщении.
-export function openOrdinaryEvidence(db, { controller, witness }) {
+export function openOrdinaryEvidence(db, { controller, witness }, engineeringScope) {
   const keys = { controller, witness };
   if (
     ![controller, witness].every((k) => k?.type === 'public' && k.asymmetricKeyType === 'ed25519') ||
@@ -63,6 +64,7 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
   const policy = ordinaryTerminalVerifier(
     (id) => read('controller', id),
     (id) => read('witness', id),
+    (binding, record) => Boolean(engineeringScope && validEngineeringTerminal(record, engineeringScope)),
   );
   function verified(binding) {
     const proof = policy(binding);
@@ -85,7 +87,7 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
   }
   function closeStopped(binding) {
     const proof = verified(binding);
-    if (!proof) invalid();
+    if (!proof || (engineeringScope && proof.kind !== 'releasable')) invalid();
     const row = db.prepare('select * from ordinary_launch where claim=?').get(binding.start.claimIdentity);
     if (
       !row ||
@@ -153,7 +155,9 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
         if (!verified(binding)) invalid();
         closeStopped(binding);
       }
-      return { stop: { state: previous ? 'stopped' : 'evidence-pending', claimIdentity, invocation: row.invocation } };
+      return {
+        stop: { state: previous ? 'stopped' : 'evidence-pending', claimIdentity, invocation: row.invocation },
+      };
     } catch {
       throw new HttpError(
         409,
@@ -181,7 +185,13 @@ export function openOrdinaryEvidence(db, { controller, witness }) {
           and c.revoked_at is null and c.completion_id is null order by n.id desc limit 1`,
           )
           .get(start.devId, start.claimIdentity, principal);
-        const binding = { principal, start, completionId: record.binding.completionId, fence, reportId: row?.report };
+        const binding = {
+          principal,
+          start,
+          completionId: record.binding.completionId,
+          fence,
+          reportId: row?.report,
+        };
         if (
           !row ||
           row.invocation !== record.invocation ||

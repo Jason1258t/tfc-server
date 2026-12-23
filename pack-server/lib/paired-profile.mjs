@@ -1,3 +1,4 @@
+import { engineeringProfile, validEngineeringScope } from './engineering-scope.mjs';
 import fs from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { createHash, createPublicKey, createPrivateKey, X509Certificate } from 'node:crypto';
@@ -7,7 +8,7 @@ import { admissionPairScope } from './admission-pair.mjs';
 import { canonicalReceiptJson } from './authority-consume-receipt.mjs';
 import { openAdmissionHttp } from './admission-http.mjs';
 import { admissionDigest } from './task-admission.mjs';
-import { pairedBridgeTarget, pairedBridgeProtocols, createPairedBridge } from './paired-bridge-client.mjs';
+import { pairedBridgeTarget, configuredPairedBridgeProtocols, createPairedBridge } from './paired-bridge-client.mjs';
 const exact = (v, k) =>
   v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).sort().join(',') === [...k].sort().join(',');
 const pos = (v) => Number.isSafeInteger(v) && v > 0;
@@ -68,7 +69,10 @@ export function parsePairedProfile(filename) {
       fail();
     const request = validateAuthorityRequest({ schema: 1, request: c.scope.request });
     if (
-      request.profileId !== 'bounded-docs-review-v1' ||
+      !['bounded-docs-review-v1', engineeringProfile].includes(request.profileId) ||
+      (request.profileId === engineeringProfile &&
+        (!validEngineeringScope(request.engineeringScope, request, c.scope.taskId) ||
+          c.policy.commit !== request.engineeringScope.sourceCommit)) ||
       typeof request.note !== 'string' ||
       !request.note ||
       request.note.trim() !== request.note ||
@@ -162,7 +166,10 @@ export function parsePairedProfile(filename) {
     )
       fail();
     if (typeof c.admissionFile !== 'string' || !isAbsolute(c.admissionFile)) fail();
-    const admission = openAdmissionHttp(c.admissionFile, c.roles.admission.id, { invocation: true });
+    const admission = openAdmissionHttp(c.admissionFile, c.roles.admission.id, {
+      invocation: true,
+      engineering: request.profileId === engineeringProfile,
+    });
     if (admission.tokenSha256 !== c.roles.admission.tokenSha256) fail();
     admission.checkBody({ project: request.project });
     const policy = {
@@ -179,6 +186,7 @@ export function parsePairedProfile(filename) {
       invocation: request.invocation,
       commit: c.policy.commit,
       operatorKey: keys.operator,
+      ...(request.profileId === engineeringProfile && { engineeringScope: request.engineeringScope }),
     };
     const evidenceKeys = { controller: keys.controller, witness: keys.effectAuthority };
     const pairScope = admissionPairScope(c.roles.admission.id, policy, evidenceKeys, keys.processWitness);
@@ -247,7 +255,7 @@ export function pairedExecutionPins(filename) {
   const cert = new X509Certificate(readPairedTlsFile(bridge.clientCertFile));
   return {
     target: pairedBridgeTarget(c),
-    protocols: pairedBridgeProtocols,
+    protocols: configuredPairedBridgeProtocols(c),
     request: scope.request,
     stateVersion: scope.stateVersion,
     roles: Object.fromEntries(Object.entries(roles).map(([name, role]) => [name, role.uid])),
@@ -266,11 +274,19 @@ export function checkPairedPool(a, b) {
     !a ||
     !b ||
     a.rolePinsSha256 !== b.rolePinsSha256 ||
-    a.raw.admissionFile !== b.raw.admissionFile ||
+    (a.request.profileId === engineeringProfile && b.request.profileId === engineeringProfile
+      ? a.raw.admissionFile === b.raw.admissionFile
+      : a.raw.admissionFile !== b.raw.admissionFile) ||
     a.raw.packUid !== b.raw.packUid ||
     a.raw.bridge.boot !== b.raw.bridge.boot ||
     a.raw.bridge.origin === b.raw.bridge.origin ||
-    a.request.project !== b.request.project ||
+    (a.request.profileId === engineeringProfile && b.request.profileId === engineeringProfile
+      ? a.request.project === b.request.project
+      : a.request.project !== b.request.project) ||
+    (a.request.profileId === engineeringProfile) !== (b.request.profileId === engineeringProfile) ||
+    (a.request.profileId === engineeringProfile &&
+      (a.request.engineeringScope.repository.toLowerCase() === b.request.engineeringScope.repository.toLowerCase() ||
+        a.request.engineeringScope.scopeSha256 === b.request.engineeringScope.scopeSha256)) ||
     a.raw.scope.taskId === b.raw.scope.taskId ||
     ['claimIdentity', 'invocation', 'queueId', 'executorId'].some((k) => a.request[k] === b.request[k]) ||
     ['runnerUid', 'admissionId', 'rootScopeHash'].some((k) => a.raw.bridge[k] === b.raw.bridge[k])

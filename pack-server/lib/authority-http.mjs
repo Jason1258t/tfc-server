@@ -25,6 +25,7 @@ export function openAuthorityHttp(filename) {
   const hash = Buffer.from(c.tokenSha256, 'hex');
   return {
     principal,
+    project: c.project,
     tokenSha256: c.tokenSha256,
     authorize(req) {
       const verified = /^\/task-authority\/v1\/tasks\/([1-9]\d*)\/verified-(consume|closure)-receipt$/.exec(req.url);

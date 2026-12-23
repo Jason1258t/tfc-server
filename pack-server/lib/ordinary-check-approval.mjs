@@ -2,6 +2,14 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { openChecks } from './dev-checks.mjs';
 import { isExecutorControlAdmin } from './dev-worker.mjs';
+import {
+  engineeringProfile,
+  engineeringCheck,
+  validEngineeringScope,
+  validEngineeringEffect,
+  engineeringArtifactDigest,
+  validEngineeringTerminal,
+} from './engineering-scope.mjs';
 import { HttpError } from './util.mjs';
 
 const conflict = () => {
@@ -43,11 +51,12 @@ export function pinnedChecklist(criterion, items, completed = false) {
 }
 
 export function commitPinnedChecklist(db, policy, task) {
-  if (!policy?.criterion.startsWith('checklist-v1:')) return;
+  if (!policy || (!policy.engineeringScope && !policy.criterion.startsWith('checklist-v1:'))) return;
   if (task.id !== policy.devId || !policy.operatorKey || !db.isTransaction) conflict();
   const checks = openChecks(db, (fn) => fn());
   const { checklist, checklistLegacy } = checks.view(task);
-  if (checklistLegacy || !pinnedChecklist(policy.criterion, checklist)) conflict();
+  if (checklistLegacy) conflict();
+  pinnedChecklist(policy.criterion, checklist);
   const done = checklist.map((c) => c.num);
   if (!isDeepStrictEqual(checks.apply(task, { done }, policy.operatorId).done, done)) conflict();
 }
@@ -69,7 +78,7 @@ function requireCounterSignature(key, policy, scope, signature) {
 // Внутренняя операция для отдельного профиля. Оператор установлен до получения подписи.
 export function openOrdinaryCheck(
   db,
-  { controller, witness, operatorId, principal, branch, criterion, operatorKey },
+  { controller, witness, operatorId, principal, branch, criterion, operatorKey, engineeringScope },
   receiptOwner = principal,
 ) {
   if (
@@ -113,7 +122,10 @@ export function openOrdinaryCheck(
     const { issuedAt, validUntil, ...binding } = scope;
     if (
       !isDeepStrictEqual(binding, expected) ||
-      binding.protocol !== 'ordinary-check-fixture-v1' ||
+      binding.protocol !== (engineeringScope ? engineeringCheck : 'ordinary-check-fixture-v1') ||
+      (engineeringScope &&
+        (!isDeepStrictEqual(binding.engineeringScope, engineeringScope) ||
+          !validEngineeringEffect(binding.effect, engineeringScope, binding.artifact))) ||
       binding.criterion !== criterion ||
       binding.num !== 1 ||
       !Number.isSafeInteger(binding.reportId) ||
@@ -159,7 +171,7 @@ export function openOrdinaryCheck(
         conflict();
       const { checklist, checklistLegacy } = checks.view(row);
       if (checklistLegacy) conflict();
-      const deferred = pinnedChecklist(criterion, checklist);
+      const deferred = pinnedChecklist(criterion, checklist) || Boolean(engineeringScope);
       if (deferred && !operatorKey) conflict();
       const now = Date.now();
       if (issuedAt > now || validUntil <= now) conflict();
@@ -200,9 +212,14 @@ export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
     commit,
     artifact,
     operatorKey,
+    engineeringScope,
   } = policy;
   if (
     !keys ||
+    (engineeringScope &&
+      (!operatorKey ||
+        !validEngineeringScope(engineeringScope, { project, branch, generation, attempt, invocation }, devId) ||
+        commit !== engineeringScope.sourceCommit)) ||
     ![devId, generation, attempt, baseRev].every((n) => Number.isSafeInteger(n) && n > 0) ||
     ![project, queueId, invocation, commit].every((s) => typeof s === 'string' && s.trim()) ||
     !/^[a-f0-9]{40}$/.test(commit) ||
@@ -221,6 +238,7 @@ export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
       principal,
       branch,
       criterion,
+      engineeringScope,
     },
     receiptOwner,
   );
@@ -252,6 +270,7 @@ export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
     operatorKey: operatorKey && keyId(operatorKey),
     controller: keyId(keys.controller),
     witness: keyId(keys.witness),
+    ...(engineeringScope && { engineeringScope }),
   });
   db.prepare(
     `insert into ordinary_check_policy
@@ -281,7 +300,7 @@ export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
     return apply(
       who,
       {
-        protocol: 'ordinary-check-fixture-v1',
+        protocol: engineeringScope ? engineeringCheck : 'ordinary-check-fixture-v1',
         receipt,
         invocation,
         reportId: approval.scope?.reportId,
@@ -289,6 +308,7 @@ export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
         artifact: operatorKey ? approval.scope?.artifact : artifact,
         num: 1,
         criterion,
+        ...(engineeringScope && { engineeringScope, effect: approval.scope?.effect }),
       },
       approval,
     );
@@ -326,6 +346,12 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
   const complete = record.outcome === 'success';
   if (record.artifact?.sourceCommit !== pin.commit || !Array.isArray(record.artifact.changes)) conflict();
   const actual = createHash('sha256').update(JSON.stringify(record.artifact)).digest('hex');
+  if (
+    pin.engineeringScope &&
+    (!validEngineeringTerminal(record, pin.engineeringScope) ||
+      (complete && engineeringArtifactDigest(record.artifact, pin.engineeringScope) !== actual))
+  )
+    conflict();
   const latest = db
     .prepare("select id,text,created_at from notes where task_id=? and kind='report' order by id desc limit 1")
     .get(r.devId);
@@ -342,7 +368,11 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
     where t.id=? and t.branch=? and k.removed_at is null order by k.position,k.num`,
     )
     .all(r.devId, pin.branch);
-  pinnedChecklist(pin.criterion, items, complete && !pin.criterion.startsWith('checklist-v1:'));
+  pinnedChecklist(
+    pin.criterion,
+    items,
+    complete && !pin.engineeringScope && !pin.criterion.startsWith('checklist-v1:'),
+  );
   const row = db
     .prepare('select * from ordinary_check_receipt where claim=? and invocation=? and task_id=?')
     .get(r.claimIdentity, record.invocation, r.devId);
@@ -361,13 +391,18 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
     )
       conflict();
     if (pin.operatorKey) {
-      const key = createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pin.operatorKey, 'base64') });
+      const key = createPublicKey({
+        type: 'spki',
+        format: 'der',
+        key: Buffer.from(pin.operatorKey, 'base64'),
+      });
       const { invocation, outcome, remainder, issuedAt, validUntil } = record;
       requireCounterSignature(
         key,
         pin,
         {
           protocol: 'ordinary-remainder-v1',
+          ...(pin.engineeringScope && { engineeringScope: pin.engineeringScope }),
           binding: record.binding,
           invocation,
           commit: pin.commit,
@@ -398,7 +433,7 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
     row.recorded_at >= validUntil ||
     row.recorded_at > record.issuedAt ||
     !isDeepStrictEqual(scope, {
-      protocol: 'ordinary-check-fixture-v1',
+      protocol: pin.engineeringScope ? engineeringCheck : 'ordinary-check-fixture-v1',
       receipt: r,
       invocation: record.invocation,
       reportId: binding.reportId,
@@ -406,6 +441,7 @@ export function checkPinnedAcceptance(db, keys, binding, record) {
       artifact: digest,
       num: 1,
       criterion: pin.criterion,
+      ...(pin.engineeringScope && { engineeringScope: pin.engineeringScope, effect: record.effect }),
     }) ||
     !isDeepStrictEqual(record.acceptedCheck, scope) ||
     actual !== digest

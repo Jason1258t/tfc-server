@@ -770,6 +770,7 @@ export function openDev(
       ) ||
       (ordinary &&
         (!['main', 'freellmapi'].includes(admission.executorId) ||
+          admission.profileId === 'bounded-engineering-v1' ||
           typeof admission.profileId !== 'string' ||
           !/^[a-z][a-z0-9-]{0,47}$/.test(admission.profileId))) ||
       !Number.isSafeInteger(admission.devId) ||
@@ -920,7 +921,7 @@ export function openDev(
   )
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
-  const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
+  const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -1038,6 +1039,7 @@ export function openDev(
         !Number.isSafeInteger(b.baseRev) ||
         b.baseRev < 1 ||
         !['main', 'freellmapi'].includes(b.executorId) ||
+        b.profileId === 'bounded-engineering-v1' ||
         !/^[a-z][a-z0-9-]{0,47}$/.test(b.profileId ?? '')
       )
         throw bad('Не подтверждены поля назначения сверяемой попытки');

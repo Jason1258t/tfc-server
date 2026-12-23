@@ -1,3 +1,4 @@
+import { engineeringProfile, validEngineeringScope } from './engineering-scope.mjs';
 import { pinnedChecklist } from './ordinary-check-approval.mjs';
 import { HttpError } from './util.mjs';
 import { createHash } from 'node:crypto';
@@ -69,6 +70,16 @@ export function admissionDigest(id, request, { exclusive = false, pairOwner } = 
         note,
         ...(exclusive ? [request.invocation] : []),
         ...(pairOwner !== undefined ? [pairOwner, claimIdentity] : []),
+        ...(profileId === engineeringProfile
+          ? [
+              [
+                request.engineeringScope?.sourceCommit,
+                request.engineeringScope?.repository,
+                request.engineeringScope?.destinationRef,
+                request.engineeringScope?.scopeSha256,
+              ],
+            ]
+          : []),
       ]),
     )
     .digest('hex');
@@ -136,7 +147,10 @@ export function admittedStart(
   const boundedExclusive =
     Boolean(pair) &&
     ['main', 'freellmapi'].includes(executorId) &&
-    profileId === 'bounded-docs-review-v1' &&
+    (profileId === 'bounded-docs-review-v1' ||
+      (profileId === engineeringProfile &&
+        pair.engineeringScope &&
+        validEngineeringScope(b.engineeringScope, b, Number(id)))) &&
     typeof note === 'string' &&
     note.length > 0 &&
     note.trim() === note &&
@@ -151,6 +165,11 @@ export function admittedStart(
       !uuid.test(b.invocation))
   )
     throw new HttpError(409, 'Не подтверждён адресный контроллер v3');
+  if (
+    (profileId === engineeringProfile && (!exclusive || !boundedExclusive)) ||
+    (profileId !== engineeringProfile && b.engineeringScope !== undefined)
+  )
+    throw new HttpError(409, 'Engineering scope unavailable');
   if (!exclusive && b.invocation !== undefined) throw new HttpError(409, 'Режим v3 выключен');
   pair?.match(id, b);
   const controller = pair?.controller ?? who.id;

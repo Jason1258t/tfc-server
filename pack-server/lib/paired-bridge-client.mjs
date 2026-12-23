@@ -17,6 +17,10 @@ export const pairedBridgeProtocols = Object.freeze({
   operator: 'independent-operator/v1',
   custody: 'five-role-uid/v1',
 });
+export const configuredPairedBridgeProtocols = (c) =>
+  c.request.profileId === 'bounded-engineering-v1'
+    ? { ...pairedBridgeProtocols, engineeringEffect: 'git-branch-created-v1' }
+    : pairedBridgeProtocols;
 export function pairedBridgeTarget(c) {
   const b = c.raw.bridge;
   return {
@@ -134,7 +138,7 @@ export function createPairedBridge(c) {
       const body = exchange('handshake', {});
       if (
         !exact(body, ['protocols', 'rolePinsSha256']) ||
-        !isDeepStrictEqual(body.protocols, pairedBridgeProtocols) ||
+        !isDeepStrictEqual(body.protocols, configuredPairedBridgeProtocols(c)) ||
         body.rolePinsSha256 !== c.rolePinsSha256
       )
         fail();

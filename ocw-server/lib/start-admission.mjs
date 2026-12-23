@@ -18,7 +18,10 @@ export async function startAdmission({
   if (!taskStore.admit) throw new HttpError(422, 'Источник задач не поддерживает адресный допуск');
   const { queueId, generation, attempt, claimIdentity, project, expectedRev, executorId, profileId, branch, note } =
     request ?? {};
-  if (profileId === 'bounded-docs-review-v1' && (!taskStore.pairedController || !request.invocation))
+  if (
+    ['bounded-docs-review-v1', 'bounded-engineering-v1'].includes(profileId) &&
+    (!taskStore.pairedController || !request.invocation)
+  )
     throw new HttpError(409, 'Нужен парный контроллер и адресный запуск');
   const row = validateAdmission(snapshot, workerId, request, now);
   const binding = {
@@ -32,6 +35,7 @@ export async function startAdmission({
     profileId,
     branch,
     note,
+    ...(request.profileId === 'bounded-engineering-v1' && { engineeringScope: request.engineeringScope }),
     ...(request.invocation !== undefined && { invocation: request.invocation }),
   };
   if (consume && (lookupOnly || !request.invocation || !taskStore.reconcile))
@@ -98,10 +102,16 @@ export function validateAdmission(snapshot, workerId, request, now = Date.now())
 function consistentOrdinarySnapshot(snapshot, row, request) {
   const { instances, currentByExecutor, activeByProvider = {}, waiting = [], current } = snapshot;
   const { executorId, queueId, attempt, branch } = request;
-  const bounded = request.profileId === 'bounded-docs-review-v1';
+  const engineering = request.profileId === 'bounded-engineering-v1';
+  const bounded = request.profileId === 'bounded-docs-review-v1' || engineering;
   const scoped = bounded && Object.hasOwn(snapshot, 'activeByExecutor');
   const expectedProvider = scoped ? row.provider : executorId === 'main' ? 'nvidia' : 'freellmapi';
   const active = scoped ? snapshot.activeByExecutor?.[executorId] : activeByProvider?.[expectedProvider];
+  if (
+    engineering &&
+    (!scoped || expectedProvider !== 'nvidia' || request.engineeringScope?.destinationRef !== 'refs/heads/' + branch)
+  )
+    return false;
   if (scoped) {
     const map = snapshot.activeByExecutor;
     if (
