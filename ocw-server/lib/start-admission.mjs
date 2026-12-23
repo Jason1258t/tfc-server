@@ -1,5 +1,24 @@
 import { HttpError } from './util.mjs';
 
+const sybilModel = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214';
+const sybilFreeDeadline = Date.parse('2026-12-31T10:00:00Z');
+function validSybilRoute(route, executorId, now) {
+  return (
+    route &&
+    Object.keys(route).sort().join(',') === 'freeUntil,model,provider,transport' &&
+    route.provider === 'sybil' &&
+    route.model === sybilModel &&
+    route.transport === 'opencode' &&
+    executorId === 'freellmapi' &&
+    Number.isSafeInteger(route.freeUntil) &&
+    route.freeUntil <= sybilFreeDeadline &&
+    now < route.freeUntil
+  );
+}
+function exactSybilProjection(row) {
+  return row?.provider === 'sybil' && row.model === sybilModel && row.transport === 'opencode';
+}
+
 // Для допуска принимается только текущее состояние, подтверждённое приватным каналом WSS.
 export async function startAdmission({
   principal,
@@ -24,6 +43,8 @@ export async function startAdmission({
   )
     throw new HttpError(409, 'Нужен парный контроллер и адресный запуск');
   const row = validateAdmission(snapshot, workerId, request, now);
+  const route = profileId === 'bounded-engineering-v1' && request.engineeringScope?.providerRoute;
+  const expiresAt = Math.min(snapshot.publishedAt + 15000, route?.freeUntil ?? Infinity);
   const binding = {
     queueId,
     generation,
@@ -46,7 +67,7 @@ export async function startAdmission({
       : await taskStore.admit(ref, row.devId, {
           ...binding,
           stateVersion: snapshot.stateVersion,
-          expiresAt: snapshot.publishedAt + 15000,
+          expiresAt,
         });
   if (consume) {
     if (result.startReceipt?.devId !== row.devId || result.startReceipt.claimIdentity !== claimIdentity)
@@ -57,7 +78,7 @@ export async function startAdmission({
         claimIdentity,
         invocation: request.invocation,
         stateVersion: snapshot.stateVersion,
-        expiresAt: snapshot.publishedAt + 15000,
+        expiresAt,
       },
     );
     if (launch?.claimIdentity !== claimIdentity || launch.invocation !== request.invocation)
@@ -75,7 +96,7 @@ export function validateAdmission(snapshot, workerId, request, now = Date.now())
     !row ||
     !Array.isArray(instances) ||
     !instances.some((i) => i?.id === executorId && i.paused === false) ||
-    (request?.invocation !== undefined && !consistentOrdinarySnapshot(snapshot, row, request)) ||
+    (request?.invocation !== undefined && !consistentOrdinarySnapshot(snapshot, row, request, now)) ||
     snapshot.paused !== false ||
     snapshot.publishedBy !== workerId ||
     !Number.isSafeInteger(snapshot.publishedAt) ||
@@ -99,17 +120,23 @@ export function validateAdmission(snapshot, workerId, request, now = Date.now())
 }
 
 // Worker публикует одну попытку в нескольких представлениях с разным набором полей.
-function consistentOrdinarySnapshot(snapshot, row, request) {
+function consistentOrdinarySnapshot(snapshot, row, request, now) {
   const { instances, currentByExecutor, activeByProvider = {}, waiting = [], current } = snapshot;
   const { executorId, queueId, attempt, branch } = request;
   const engineering = request.profileId === 'bounded-engineering-v1';
+  const route = engineering && request.engineeringScope?.providerRoute;
+  const sybil = route && validSybilRoute(route, executorId, now);
+  if (route && !sybil) return false;
   const bounded = request.profileId === 'bounded-docs-review-v1' || engineering;
   const scoped = bounded && Object.hasOwn(snapshot, 'activeByExecutor');
   const expectedProvider = scoped ? row.provider : executorId === 'main' ? 'nvidia' : 'freellmapi';
   const active = scoped ? snapshot.activeByExecutor?.[executorId] : activeByProvider?.[expectedProvider];
   if (
     engineering &&
-    (!scoped || expectedProvider !== 'nvidia' || request.engineeringScope?.destinationRef !== 'refs/heads/' + branch)
+    (!scoped ||
+      expectedProvider !== (sybil ? 'sybil' : 'nvidia') ||
+      (sybil && (!exactSybilProjection(row) || !exactSybilProjection(active))) ||
+      request.engineeringScope?.destinationRef !== 'refs/heads/' + branch)
   )
     return false;
   if (scoped) {
@@ -117,7 +144,7 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
     if (
       !map ||
       Array.isArray(map) ||
-      !['nvidia', 'freellmapi'].includes(expectedProvider) ||
+      (!['nvidia', 'freellmapi'].includes(expectedProvider) && !sybil) ||
       Object.keys(map).some((k) => !['main', 'freellmapi'].includes(k)) ||
       !activeByProvider ||
       !active
@@ -141,6 +168,11 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
         run.model !== current.model ||
         typeof run.model !== 'string' ||
         !run.model.startsWith(run.provider + '/') ||
+        (run.provider === 'sybil' &&
+          (id !== 'freellmapi' ||
+            current.executionProfileId !== 'bounded-engineering-v1' ||
+            !exactSybilProjection(run) ||
+            !exactSybilProjection(current))) ||
         !instances.some(
           (i) =>
             i?.id === id &&
@@ -161,6 +193,7 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
             legacy.devId !== run.devId ||
             legacy.slot !== run.slot ||
             legacy.model !== run.model ||
+            (run.provider === 'sybil' && !exactSybilProjection(legacy)) ||
             legacy.attempt?.branch !== run.attempt?.branch
       )
         return false;
@@ -211,7 +244,8 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
     x.attempts === attempt &&
     (x.attempt === undefined || attemptMatches(x.attempt)) &&
     (x.status === undefined || x.status === 'running') &&
-    (x.provider === undefined || x.provider === expectedProvider);
+    (x.provider === undefined || x.provider === expectedProvider) &&
+    (!sybil || exactSybilProjection(x));
   return (
     (bounded || (executorId === 'freellmapi' && request.profileId === 'ordinary-local-code-v1')) &&
     !Array.isArray(currentByExecutor) &&
@@ -237,6 +271,7 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
         (provider === expectedProvider &&
           same(x) &&
           x.provider === provider &&
+          (!sybil || exactSybilProjection(x)) &&
           x.slot === expectedSlot &&
           x.status === 'running' &&
           attemptMatches(x.attempt)),

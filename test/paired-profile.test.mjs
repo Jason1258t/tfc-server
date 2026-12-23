@@ -18,12 +18,14 @@ import {
 import { openPairedHttp, PAIRED_HEADER } from '../pack-server/lib/paired-http.mjs';
 import { openDev } from '../pack-server/lib/dev.mjs';
 import { canonicalReceiptJson } from '../pack-server/lib/authority-consume-receipt.mjs';
+import { sybilModel, sybilFreeDeadline, sybilRouteOpen } from '../pack-server/lib/engineering-scope.mjs';
 import { admissionDigest } from '../pack-server/lib/task-admission.mjs';
 const hash = (x) => createHash('sha256').update(x).digest('hex');
 
 pairedMatrix();
 registerCase('main', false, null, true);
 registerCase('main', false, null, true, true);
+registerCase('main', false, null, true, true, true);
 export function pairedMatrix(driver) {
   for (const [selectedExecutor, cancel] of [
     ['main', false],
@@ -33,17 +35,25 @@ export function pairedMatrix(driver) {
   ])
     registerCase(selectedExecutor, cancel, driver);
 }
-function registerCase(selectedExecutor, cancel, driver, dual = false, engineering = false) {
+function registerCase(selectedExecutor, cancel, driver, dual = false, engineering = false, sybil = false) {
   test(
-    (engineering
-      ? 'Engineering: два проекта + подписанный Git effect '
-      : dual
-        ? 'Общий Pack NVIDIA '
-        : driver
-          ? 'Worker ABI '
-          : 'Парный профиль ') +
+    (sybil
+      ? 'Engineering: NVIDIA + Sybil free, два проекта '
+      : engineering
+        ? 'Engineering: два проекта + подписанный Git effect '
+        : dual
+          ? 'Общий Pack NVIDIA '
+          : driver
+            ? 'Worker ABI '
+            : 'Парный профиль ') +
       selectedExecutor +
       (cancel ? ' — отмена до подтверждения' : ' — проверка транспорта с имитацией ролей'),
+    {
+      skip:
+        sybil && Date.now() >= sybilFreeDeadline - 60000
+          ? 'Free admission window closed; expiry invariant tested separately'
+          : false,
+    },
     async (t) => {
       const dir = fs.mkdtempSync(join(tmpdir(), 'paired-profile-'));
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -176,12 +186,22 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
           claimIdentity: r.claimIdentity,
           invocation: r.invocation,
           files: ['example.mjs'],
+          ...(sybil &&
+            id === 2 && {
+              providerRoute: {
+                provider: 'sybil',
+                model: sybilModel,
+                transport: 'opencode',
+                freeUntil: sybilFreeDeadline,
+              },
+            }),
         };
         r.engineeringScope = {
           sourceCommit,
           repository: descriptor.repository,
           destinationRef: descriptor.destinationRef,
           scopeSha256: hash(canonicalReceiptJson(descriptor)),
+          ...(descriptor.providerRoute && { providerRoute: descriptor.providerRoute }),
         };
         c.policy.commit = sourceCommit;
         repos[id] = repo;
@@ -637,13 +657,14 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
         const other = peer.scope.request;
         const identity = { queueId: other.queueId, devId: 2 };
         const route = { provider: 'nvidia', model: 'nvidia/fixture' };
-        Object.assign(second.instances[0], { provider: 'nvidia', current: identity });
+        const secondaryRoute = sybil ? { provider: 'sybil', model: sybilModel, transport: 'opencode' } : route;
+        Object.assign(second.instances[0], { provider: secondaryRoute.provider, current: identity });
         snapshot.instances.push(...second.instances);
         Object.assign(snapshot.currentByExecutor.main, route);
         snapshot.currentByExecutor.freellmapi = {
           ...second.currentByExecutor.freellmapi,
           ...identity,
-          ...route,
+          ...secondaryRoute,
           project: other.project,
           attempt: { number: 1, branch: other.branch },
         };
@@ -652,11 +673,13 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
           freellmapi: {
             ...second.activeByProvider.freellmapi,
             ...identity,
-            ...route,
+            ...secondaryRoute,
             attempt: { number: 1, branch: other.branch },
           },
         };
-        snapshot.activeByProvider = { nvidia: null };
+        snapshot.activeByProvider = sybil
+          ? { nvidia: snapshot.activeByExecutor.main, sybil: snapshot.activeByExecutor.freellmapi }
+          : { nvidia: null };
         const pair = [input, { ...input, request: other, ref: 'tfc:pack/pack:2' }];
         if (engineering) {
           for (const x of pair) {
@@ -668,6 +691,60 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
             ])
               await assert.rejects(startAdmission({ ...x, request: { ...x.request, ...changed } }));
           }
+        }
+        if (sybil) {
+          const secondInput = pair[1],
+            r = secondInput.request,
+            scope = r.engineeringScope;
+          assert.equal(sybilRouteOpen(scope, sybilFreeDeadline - 1), true);
+          assert.equal(sybilRouteOpen(scope, sybilFreeDeadline), false);
+          const fresh = { ...snapshot, publishedAt: sybilFreeDeadline };
+          assert.throws(() => validateAdmission(fresh, 'worker', r, sybilFreeDeadline));
+          for (const bad of [
+            { ...scope, providerRoute: { ...scope.providerRoute, provider: 'freellmapi' } },
+            { ...scope, providerRoute: { ...scope.providerRoute, model: 'sybil/other' } },
+            { ...scope, providerRoute: { ...scope.providerRoute, transport: 'sdk' } },
+            { ...scope, providerRoute: { ...scope.providerRoute, freeUntil: Date.now() - 1 } },
+            { ...scope, providerRoute: { ...scope.providerRoute, freeUntil: sybilFreeDeadline + 1 } },
+            { ...scope, providerRoute: undefined },
+          ]) {
+            await assert.rejects(startAdmission({ ...secondInput, request: { ...r, engineeringScope: bad } }));
+            // Actual Pack entrypoint independently rejects a malformed or unpinned route.
+            await assert.rejects(
+              taskStore.admit(secondInput.ref, 2, {
+                ...r,
+                engineeringScope: bad,
+                stateVersion: 5,
+                expiresAt: Date.now() + 10000,
+              }),
+            );
+          }
+          await assert.rejects(startAdmission({ ...secondInput, who: { role: 'admin', id: 'launcher' } }));
+          await assert.rejects(startAdmission({ ...secondInput, request: { ...r, executorId: 'main' } }));
+          await assert.rejects(
+            startAdmission({ ...secondInput, request: { ...r, profileId: 'bounded-docs-review-v1' } }),
+          );
+          for (const projection of ['currentByExecutor', 'activeByExecutor', 'activeByProvider']) {
+            const wrong = structuredClone(snapshot),
+              row = wrong[projection][projection === 'activeByProvider' ? 'sybil' : 'freellmapi'];
+            row.transport = 'sdk';
+            await assert.rejects(startAdmission({ ...secondInput, snapshot: wrong }));
+          }
+          // No alias, legacy profile or paid extension even if every active projection agrees.
+          const wrong = structuredClone(snapshot);
+          wrong.instances[1].provider = 'freellmapi';
+          wrong.currentByExecutor.freellmapi.provider = 'freellmapi';
+          wrong.currentByExecutor.freellmapi.model = 'freellmapi/ocworker-free';
+          wrong.activeByExecutor.freellmapi = {
+            ...wrong.activeByExecutor.freellmapi,
+            provider: 'freellmapi',
+            model: 'freellmapi/ocworker-free',
+          };
+          wrong.activeByProvider = {
+            nvidia: wrong.activeByExecutor.main,
+            freellmapi: wrong.activeByExecutor.freellmapi,
+          };
+          await assert.rejects(startAdmission({ ...secondInput, snapshot: wrong }));
         }
         const starts = [];
         for (const consume of [false, true]) {
@@ -1163,4 +1240,19 @@ test('Два допуска требуют разные UID исполнител
     edit(invalid);
     assert.throws(() => checkPairedPool(a, invalid));
   }
+});
+
+test('Sybil free window expires without extending paid access', () => {
+  const valid = {
+    providerRoute: { provider: 'sybil', model: sybilModel, transport: 'opencode', freeUntil: sybilFreeDeadline },
+  };
+  assert.equal(sybilRouteOpen(valid, sybilFreeDeadline - 1), true);
+  assert.equal(sybilRouteOpen(valid, sybilFreeDeadline), false);
+  assert.equal(
+    sybilRouteOpen(
+      { ...valid, providerRoute: { ...valid.providerRoute, freeUntil: sybilFreeDeadline + 1 } },
+      sybilFreeDeadline - 1,
+    ),
+    false,
+  );
 });

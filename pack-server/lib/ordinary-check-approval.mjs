@@ -218,7 +218,11 @@ export function openPinnedOrdinaryCheck(db, keys, policy, receiptOwner) {
     !keys ||
     (engineeringScope &&
       (!operatorKey ||
-        !validEngineeringScope(engineeringScope, { project, branch, generation, attempt, invocation }, devId) ||
+        !validEngineeringScope(
+          engineeringScope,
+          { project, branch, generation, attempt, invocation, executorId: policy.executorId },
+          devId,
+        ) ||
         commit !== engineeringScope.sourceCommit)) ||
     ![devId, generation, attempt, baseRev].every((n) => Number.isSafeInteger(n) && n > 0) ||
     ![project, queueId, invocation, commit].every((s) => typeof s === 'string' && s.trim()) ||
