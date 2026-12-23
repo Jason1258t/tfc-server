@@ -9,6 +9,7 @@
  */
 import { readAuthorityConsumeReceipt } from './authority-consume-receipt.mjs';
 import { verifiedConsumeReceipt } from './verified-consume-receipt.mjs';
+import { openNoStartFence, readNeverAdmitted } from './ordinary-no-start-fence.mjs';
 import { readAuthorityClosureReceipt } from './authority-closure-receipt.mjs';
 import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
@@ -297,6 +298,7 @@ export function openDev(
     ordinaryLaunchControl = false,
     ordinaryEvidenceKeys,
     ordinaryCheckPolicy,
+    ordinaryNoStartRequest,
     protectedTaskIds = [],
     authorizeReconciliationController,
     authorizeReconciliationControl,
@@ -921,7 +923,8 @@ export function openDev(
   )
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
-  const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope);
+  const evidence =
+    ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -961,6 +964,20 @@ export function openDev(
 
   const approveCheck =
     ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
+  const noStart =
+    pair &&
+    ordinaryNoStartRequest &&
+    openNoStartFence(
+      db,
+      {
+        ...ordinaryNoStartRequest,
+        owner: pair.owner,
+        controller: pair.controller,
+        controllerKey: ordinaryEvidenceKeys.controller,
+      },
+      tx,
+      getTask,
+    );
 
   function routeAttemptReconciliation(method, parts, params, b, who) {
     // The production composition provides neither callback. A Pack worker/admin key by itself
@@ -987,6 +1004,7 @@ export function openDev(
             ...(evidence &&
               controllerPrincipal === who.id &&
               typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
+            ...(noStart ? { noStartFence: 'never-admitted-v1' } : {}),
             ...(evidence ? { evidence: 'signed-pair-v1', ...(pair && { stopEvidence: 'revoked-pair-v1' }) } : {}),
             ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1', revokeOutcome: 'terminal-launch-v1' } : {}),
             exactStartReceipt: true,
@@ -999,6 +1017,10 @@ export function openDev(
     if (resource !== 'tasks' || parts.length !== 3 || !/^[1-9]\d*$/.test(id ?? '') || !Number.isSafeInteger(Number(id)))
       throw notFound();
     const devId = Number(id);
+    if (action === 'reconciliation-no-start' && method === 'POST' && ![...params].length) {
+      if (!noStart) throw notFound();
+      return [200, noStart(devId, who, b)];
+    }
     pair?.authorize(
       devId,
       method === 'GET' ? params.get('claimIdentity') : b.claimIdentity,
@@ -1166,8 +1188,13 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
-    if (pair && (ordinaryCheckPolicy.devId === Number(id) || protectedTaskIds.includes(Number(id)) || protectedSnapshot ||
-      ['queueClaim', 'executorAdmission', 'artifactOnlyAdmission'].some(key => Object.hasOwn(b, key))))
+    if (
+      pair &&
+      (ordinaryCheckPolicy.devId === Number(id) ||
+        protectedTaskIds.includes(Number(id)) ||
+        protectedSnapshot ||
+        ['queueClaim', 'executorAdmission', 'artifactOnlyAdmission'].some((key) => Object.hasOwn(b, key)))
+    )
       throw new HttpError(409, 'Только адресный запуск');
     launch.available(Number(id));
 
@@ -1597,13 +1624,15 @@ export function openDev(
           throw new HttpError(400, 'Неверный запрос исторического завершения');
         return [
           200,
-          readAuthorityClosureReceipt(
-            db,
-            Number(parts[1]),
-            body.kind,
-            { schema: body.schema, request: body.request, completionId: body.completionId },
-            who,
-          ),
+          body.kind === 'never-admitted'
+            ? readNeverAdmitted(db, Number(parts[1]), body, who)
+            : readAuthorityClosureReceipt(
+                db,
+                Number(parts[1]),
+                body.kind,
+                { schema: body.schema, request: body.request, completionId: body.completionId },
+                who,
+              ),
         ];
       }
       return [200, verifiedConsumeReceipt(db, Number(parts[1]), body, who.id)];
@@ -1675,6 +1704,7 @@ export function openDev(
           'reconcile-launch',
           'reconciliation-evidence',
           'reconciliation-stop-evidence',
+          'reconciliation-no-start',
           'reconciliation-arm',
           'reconciliation-revoke',
           'reconcile-attempt-ordered',
@@ -1721,6 +1751,7 @@ export function openDev(
           'reconcile-launch',
           'reconciliation-evidence',
           'reconciliation-stop-evidence',
+          'reconciliation-no-start',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',

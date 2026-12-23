@@ -243,6 +243,13 @@ export function loadPairedProfile(env) {
       ordinaryLaunchControl: true,
       ordinaryEvidenceKeys: c.evidenceKeys,
       ordinaryCheckPolicy: c.policy,
+      ...(c.request.profileId === engineeringProfile && {
+        ordinaryNoStartRequest: {
+          taskId: c.raw.scope.taskId,
+          request: c.request,
+          stateVersion: c.raw.scope.stateVersion,
+        },
+      }),
       attestAdmissionPair: Object.freeze({ key: c.observerKey, read: bridge.attest }),
       verifyAdmissionExclusion: bridge.exclude,
       authorizeReconciliationController: authorize,

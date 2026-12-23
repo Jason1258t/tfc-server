@@ -570,9 +570,9 @@ export function openTaskStoreTfc(config = {}) {
   return {
     pairedController: Boolean(paired),
     ...(authority && {
-      authorityReadKinds: Object.freeze(['consumed', 'stopped', 'terminal', 'unused']),
+      authorityReadKinds: Object.freeze(['consumed', 'stopped', 'terminal', 'unused', 'never-admitted']),
       async readAuthority(ref, kind, request, completionId) {
-        if (!['consumed', 'stopped', 'terminal', 'unused'].includes(kind))
+        if (!['consumed', 'stopped', 'terminal', 'unused', 'never-admitted'].includes(kind))
           throw new HttpError(422, 'Вид квитанции не поддерживается');
         const n = parseExternalId(parseTaskRef(ref)?.externalId);
         if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
@@ -637,7 +637,8 @@ export function openTaskStoreTfc(config = {}) {
       },
     }),
     async reconcile(op, body) {
-      if (!paired && op.action === 'reconciliation-stop-evidence') throw new HttpError(403, 'Нужен парный контроллер');
+      if (!paired && ['reconciliation-stop-evidence', 'reconciliation-no-start'].includes(op.action))
+        throw new HttpError(403, 'Нужен парный контроллер');
       const prefix = paired ? '/task-paired/v1' : '/dev';
       const credentials = paired ?? authHeaders;
       const responseLimit = paired ? 16384 : undefined;

@@ -53,6 +53,18 @@ export function verifyClosureReceiptStructure(result, { taskId, completionId, re
       Object.keys(value).sort().join(',') === [...keys].sort().join(',');
     const positive = (x) => Number.isSafeInteger(x) && x > 0;
     const uuid = (x) => typeof x === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
+    if (result.kind === 'never-admitted') {
+      if (
+        request.profileId !== 'bounded-engineering-v1' ||
+        !uuid(completionId) ||
+        completionId !== request.invocation ||
+        result.completionId !== completionId ||
+        result.startReceipt !== null ||
+        result.terminalReceipt !== null
+      )
+        throw Error('never-admitted');
+      return;
+    }
     const start = result.startReceipt;
     if (
       !uuid(completionId) ||

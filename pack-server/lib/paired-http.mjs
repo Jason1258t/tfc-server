@@ -62,6 +62,7 @@ export function openPairedHttp(profile) {
                 'reconcile-launch',
                 'reconciliation-evidence',
                 'reconciliation-stop-evidence',
+                ...(r.profileId === 'bounded-engineering-v1' ? ['reconciliation-no-start'] : []),
                 'reconciliation-arm',
                 'reconciliation-revoke',
                 'reconcile-attempt-ordered',

@@ -192,6 +192,13 @@ export function admittedStart(
   const controller = pair?.controller ?? who.id;
   const hash = admissionDigest(id, b, { exclusive, pairOwner: pair?.owner });
   return tx(() => {
+    if (
+      db.prepare("select 1 from sqlite_master where type='table' and name='ordinary_no_start_fence'").get() &&
+      db
+        .prepare('select 1 from ordinary_no_start_fence where claim=? or invocation=?')
+        .get(claimIdentity, b.invocation ?? null)
+    )
+      throw new HttpError(409, 'Запуск закреплён как невыданный');
     const t = getTask(id);
     const prev = db.prepare('select digest,state_version from task_admissions where identity=?').get(claimIdentity);
     if (prev) {

@@ -32,6 +32,7 @@ registerCase('main', false, null, true);
 registerCase('main', false, null, true, true);
 registerCase('main', false, null, true, true, sybilModel);
 registerCase('main', false, null, true, true, sybilModel1017);
+registerCase('main', false, null, true, true, false, true);
 export function pairedMatrix(driver) {
   for (const [selectedExecutor, cancel] of [
     ['main', false],
@@ -41,17 +42,27 @@ export function pairedMatrix(driver) {
   ])
     registerCase(selectedExecutor, cancel, driver);
 }
-function registerCase(selectedExecutor, cancel, driver, dual = false, engineering = false, sybil = false) {
+function registerCase(
+  selectedExecutor,
+  cancel,
+  driver,
+  dual = false,
+  engineering = false,
+  sybil = false,
+  noStart = false,
+) {
   test(
-    (sybil
-      ? 'Engineering: NVIDIA + Sybil free ' + sybil.slice(-4) + ', два проекта '
-      : engineering
-        ? 'Engineering: два проекта + подписанный Git effect '
-        : dual
-          ? 'Общий Pack NVIDIA '
-          : driver
-            ? 'Worker ABI '
-            : 'Парный профиль ') +
+    (noStart
+      ? 'Engineering: permanent never-admitted fence '
+      : sybil
+        ? 'Engineering: NVIDIA + Sybil free ' + sybil.slice(-4) + ', два проекта '
+        : engineering
+          ? 'Engineering: два проекта + подписанный Git effect '
+          : dual
+            ? 'Общий Pack NVIDIA '
+            : driver
+              ? 'Worker ABI '
+              : 'Парный профиль ') +
       selectedExecutor +
       (cancel ? ' — отмена до подтверждения' : ' — проверка транспорта с имитацией ролей'),
     {
@@ -755,6 +766,60 @@ function registerCase(selectedExecutor, cancel, driver, dual = false, engineerin
             freellmapi: wrong.activeByExecutor.freellmapi,
           };
           await assert.rejects(startAdmission({ ...secondInput, snapshot: wrong }));
+        }
+        if (noStart) {
+          const x = pair[1],
+            r = x.request,
+            path = '/task-paired/v1/tasks/2/reconciliation-no-start',
+            body = { claimIdentity: r.claimIdentity, invocation: r.invocation };
+          await assert.rejects(taskStore.readAuthority(x.ref, 'never-admitted', r, r.invocation));
+          assert.equal((await call(path, 'operator', body)).status, 403);
+          assert.equal((await call(path, 'controller', { ...body, invocation: randomUUID() })).status, 403);
+          const denied = await call(path, 'controller', { ...body, unknown: true });
+          assert.equal(denied.status, 409);
+          const fence = await taskStore.reconcile(
+            { method: 'POST', ref: x.ref, action: 'reconciliation-no-start', suffix: '' },
+            body,
+          );
+          assert.equal(fence.state, 'never-admitted');
+          assert.deepEqual(
+            await taskStore.reconcile(
+              { method: 'POST', ref: x.ref, action: 'reconciliation-no-start', suffix: '' },
+              body,
+            ),
+            fence,
+          );
+          const receipt = await taskStore.readAuthority(x.ref, 'never-admitted', r, r.invocation);
+          assert.equal(receipt.kind, 'never-admitted');
+          assert.equal(receipt.completionId, r.invocation);
+          await assert.rejects(taskStore.readAuthority(x.ref, 'unused', r, r.invocation));
+          await assert.rejects(startAdmission(x), { status: 409 });
+          await assert.rejects(startAdmission({ ...x, consume: true }));
+          await assert.rejects(
+            taskStore.readAuthority(x.ref, 'never-admitted', { ...r, expectedRev: r.expectedRev + 1 }, r.invocation),
+          );
+          const other = await startAdmission(pair[0]);
+          assert.equal(other.startReceipt.devId, 1);
+          // Cannot fence after a real start admission, even before consume.
+          assert.equal(
+            (
+              await call('/task-paired/v1/tasks/1/reconciliation-no-start', 'controller', {
+                claimIdentity: pair[0].request.claimIdentity,
+                invocation: pair[0].request.invocation,
+              })
+            ).status,
+            409,
+          );
+          await stop();
+          const restarted = await bootPairedProfileFixture(dataDir, file, authorityFile, peerFile, peerAuthorityFile);
+          t.after(restarted.stop);
+          const recovered = openTaskStoreTfc({ ...transport, packBase: restarted.origin, admissionTokenFile });
+          assert.deepEqual(await recovered.readAuthority(x.ref, 'never-admitted', r, r.invocation), receipt);
+          await assert.rejects(
+            startAdmission({ ...x, taskStore: recovered, snapshot: { ...snapshot, publishedAt: Date.now() } }),
+            { status: 409 },
+          );
+          return;
         }
         const starts = [];
         for (const consume of [false, true]) {
