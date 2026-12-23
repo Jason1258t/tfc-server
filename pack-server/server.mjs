@@ -113,7 +113,7 @@ import {openPairedHttp,PAIRED_HEADER} from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
-const legacy = legacyOcw(env);
+const legacy = legacyOcw(env.TASK_PAIRED_PROFILE_FILE === undefined ? env : { PACK_OCW_LEGACY_MODE: 'closed' });
 const queueAccess = queuePolicy(env);
 const config = {
   port: Number(env.PORT ?? 8788),
@@ -134,6 +134,7 @@ if(pairedProfile) {
   const ids=(await existing.list()).map(k=>k.id);
   for(const name of ['admission','controller','operator'])if(ids.includes(roles[name].id)||await existing.hasHash(roles[name].tokenSha256)||roles[name].tokenSha256===env.PACK_PANEL_QUEUE_TOKEN_SHA256)throw Error('Роли профиля должны иметь отдельные ключи');
   const readAuthority=openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
+  if(!readAuthority)throw Error("Для парного профиля нужен канал канонических квитанций");
   if(readAuthority&&(Object.values(roles).some(r=>r.id===readAuthority.principal.id)||['admission','controller','operator'].some(name=>roles[name].tokenSha256===readAuthority.tokenSha256)))throw Error('Чтение квитанций должно иметь отдельный ключ');
 }
 const pairedHttp=openPairedHttp(pairedProfile);

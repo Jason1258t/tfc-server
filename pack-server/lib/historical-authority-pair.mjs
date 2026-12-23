@@ -5,7 +5,14 @@ const hash = (x) => createHash('sha256').update(x).digest('hex');
 const deny = () => {
   throw Error('Историческая пара не подтверждена');
 };
-export function readHistoricalAuthorityPair(db, id, claim, invocation, principal, { terminal = false } = {}) {
+export function readHistoricalAuthorityPair(
+  db,
+  id,
+  claim,
+  invocation,
+  principal,
+  { terminal = false, unused = false } = {},
+) {
   const launch = db
     .prepare('select * from ordinary_launch where task_id=? and claim=? and invocation=?')
     .get(id, claim, invocation);
@@ -18,12 +25,12 @@ export function readHistoricalAuthorityPair(db, id, claim, invocation, principal
     !admission ||
     !control ||
     !Number.isSafeInteger(launch.consumed) ||
-    launch.consumed <= 0 ||
+    (unused ? terminal || launch.consumed !== 0 || launch.closed !== 'unused' : launch.consumed <= 0) ||
     control.principal !== launch.principal
   )
     deny();
   const start = JSON.parse(launch.receipt);
-  const phases = terminal ? ['start', 'consume', 'terminal'] : ['start', 'consume'];
+  const phases = unused ? ['start'] : terminal ? ['start', 'consume', 'terminal'] : ['start', 'consume'];
   if (start.devId !== id || start.claimIdentity !== claim) deny();
   const rows = db
     .prepare(

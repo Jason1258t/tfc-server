@@ -15,7 +15,7 @@
  */
 import { tfcArtifactContent } from './task-artifact-tfc.mjs';
 import { verifyAuthorityResponse, verifyClosureReceiptStructure } from './task-authority-response.mjs';
-import { admissionHeaders, queueHeaders, authorityHeaders } from './admission-http.mjs';
+import { admissionHeaders, pairedHeaders, queueHeaders, authorityHeaders } from './admission-http.mjs';
 import { HttpError } from './util.mjs';
 
 /** Состояния TFC dev tracker → состояния TaskService v1 (lossless, обратная маппинг при записи). */
@@ -107,7 +107,10 @@ export function openTaskStoreTfc(config = {}) {
   const base = packBase.replace(/\/$/, '');
   const queue = queueHeaders(config.queueTokenFile, base, packToken);
   const admission = admissionHeaders(config.admissionTokenFile, base, packToken);
+  const paired = pairedHeaders(config.pairedTokenFile, base, packToken);
+  if (paired && !admission) throw Error('Для парного контроллера нужен отдельный канал допуска');
   const authority = authorityHeaders(config.authorityTokenFile, base, packToken);
+  if (paired && !authority) throw Error('Для парного контроллера нужен канал квитанций');
   const authHeaders = { Authorization: `Bearer ${packToken}`, 'Content-Type': 'application/json' };
 
   /** HTTP-запрос к pack-server. Бросает SOURCE_UNAVAILABLE (503) при недоступности/сетевой ошибке. */
@@ -561,10 +564,11 @@ export function openTaskStoreTfc(config = {}) {
   }
 
   return {
+    pairedController: Boolean(paired),
     ...(authority && {
-      authorityReadKinds: Object.freeze(['consumed', 'stopped', 'terminal']),
+      authorityReadKinds: Object.freeze(['consumed', 'stopped', 'terminal', 'unused']),
       async readAuthority(ref, kind, request, completionId) {
-        if (!['consumed', 'stopped', 'terminal'].includes(kind))
+        if (!['consumed', 'stopped', 'terminal', 'unused'].includes(kind))
           throw new HttpError(422, 'Вид квитанции не поддерживается');
         const n = parseExternalId(parseTaskRef(ref)?.externalId);
         if (!Number.isSafeInteger(n) || n < 1 || ref !== `tfc:${workspace}/${project}:${n}`)
@@ -629,14 +633,24 @@ export function openTaskStoreTfc(config = {}) {
       },
     }),
     async reconcile(op, body) {
-      if (op.capability) return tfcRequest('/dev/worker/reconciliation-capability');
+      if (!paired && op.action === 'reconciliation-stop-evidence') throw new HttpError(403, 'Нужен парный контроллер');
+      const prefix = paired ? '/task-paired/v1' : '/dev';
+      const credentials = paired ?? authHeaders;
+      const responseLimit = paired ? 16384 : undefined;
+      if (op.capability)
+        return tfcRequest(prefix + '/worker/reconciliation-capability', { responseLimit }, credentials);
       const n = parseExternalId(parseTaskRef(op.ref)?.externalId);
       if (!Number.isSafeInteger(n) || n < 1 || op.ref !== `tfc:${workspace}/${project}:${n}`)
         throw new HttpError(409, 'Неверный адрес задачи');
-      return tfcRequest(`/dev/tasks/${n}/${op.action}${op.suffix}`, {
-        method: op.method,
-        ...(op.method === 'POST' && { body }),
-      });
+      return tfcRequest(
+        `${prefix}/tasks/${n}/${op.action}${op.suffix}`,
+        {
+          responseLimit,
+          method: op.method,
+          ...(op.method === 'POST' && { body }),
+        },
+        credentials,
+      );
     },
     async lookupAdmission(ref, body) {
       const n = parseExternalId(parseTaskRef(ref)?.externalId);

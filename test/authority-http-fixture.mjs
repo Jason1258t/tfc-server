@@ -14,8 +14,17 @@ export async function bootAuthorityFixture(dir, file, proxyBase) {
     ...(proxyBase ? { OCW_PROXY_BASE: proxyBase } : {}),
   });
 }
-export async function bootPairedProfileFixture(dir,file) {
-  return bootPrivateFixture('../pack-server/server.mjs',{HOST:'127.0.0.1',PORT:'0',DATA_DIR:dir,REPO_DIR:dir,REPO_MANAGED:'0',AUTO_BUILD:'off',TASK_PAIRED_PROFILE_FILE:file});
+export async function bootPairedProfileFixture(dir, file, authorityFile) {
+  return bootPrivateFixture('../pack-server/server.mjs', {
+    HOST: '127.0.0.1',
+    PORT: '0',
+    DATA_DIR: dir,
+    REPO_DIR: dir,
+    REPO_MANAGED: '0',
+    AUTO_BUILD: 'off',
+    TASK_PAIRED_PROFILE_FILE: file,
+    TASK_AUTHORITY_HTTP_FILE: authorityFile,
+  });
 }
 export async function bootTaskAuthorityFixture(dir, file, packBase, tokenFile, adapter = 'tfc') {
   return bootPrivateFixture('../ocw-server/server.mjs', {

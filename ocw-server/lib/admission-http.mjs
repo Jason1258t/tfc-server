@@ -4,6 +4,10 @@ export function admissionHeaders(filename, base, packToken) {
   return serviceHeaders(filename, base, packToken, /^tfca_[A-Za-z0-9_-]{43}$/, 'X-TFC-Task-Admission');
 }
 
+export function pairedHeaders(filename, base, packToken) {
+  return serviceHeaders(filename, base, packToken, /^tfcp_[A-Za-z0-9_-]{43}$/, 'X-TFC-Paired-Authority');
+}
+
 export function authorityHeaders(filename, base, packToken) {
   return serviceHeaders(filename, base, packToken, /^tfcu_[A-Za-z0-9_-]{43}$/, 'X-TFC-Task-Authority');
 }

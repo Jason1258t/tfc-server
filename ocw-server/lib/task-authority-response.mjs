@@ -88,7 +88,9 @@ export function verifyClosureReceiptStructure(result, { taskId, completionId, re
     )
       throw Error('start');
     const terminal = result.terminalReceipt;
-    if (result.kind === 'stopped') {
+    if (result.kind === 'unused') {
+      if (terminal !== null || completionId !== request.invocation) throw Error('unused');
+    } else if (result.kind === 'stopped') {
       if (terminal !== null) throw Error('stopped');
     } else if (
       result.kind !== 'terminal' ||

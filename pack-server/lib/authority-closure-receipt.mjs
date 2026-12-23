@@ -13,7 +13,7 @@ const deny = () => {
   throw new HttpError(409, 'Историческое завершение не подтверждено');
 };
 
-// Внутренний read-only seam: не подключён к HTTP, не создаёт разрешения release.
+// Только чтение фактов. Право освобождения проверяет Root.
 export function readAuthorityClosureReceipt(db, id, kind, body, who) {
   if (
     who?.via !== 'key' ||
@@ -22,7 +22,7 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
     !/^authority:[a-z0-9-]{1,48}$/.test(who.id)
   )
     throw new HttpError(403, 'Нужна отдельная идентичность чтения квитанций');
-  if (!['stopped', 'terminal'].includes(kind)) throw new HttpError(422, 'Вид квитанции не поддерживается');
+  if (!['stopped', 'terminal', 'unused'].includes(kind)) throw new HttpError(422, 'Вид квитанции не поддерживается');
   if (!body || Object.keys(body).sort().join(',') !== 'completionId,request,schema' || !uuid(body.completionId))
     throw new HttpError(400, 'Неверная привязка завершения');
   const request = validateAuthorityRequest({ schema: body.schema, request: body.request });
@@ -30,12 +30,27 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
   try {
     const historical = readHistoricalAuthorityPair(db, id, request.claimIdentity, request.invocation, who.id, {
       terminal: kind === 'terminal',
+      unused: kind === 'unused',
     });
     const { launch, admission, control, start, scope, owner, proofs, terminalBinding } = historical;
     if (admissionDigest(id, request, { exclusive: true, pairOwner: owner }) !== admission.digest) deny();
     const terminal = db
       .prepare('select * from worker_reconcile_receipt where task_id=? and start_identity=?')
       .get(id, request.claimIdentity);
+    if (kind === 'unused') {
+      // До consume нет отдельного завершения. Привязка к уже подписанному invocation исключает произвольный ID.
+      if (
+        body.completionId !== request.invocation ||
+        !pos(control.revoked_at) ||
+        terminal ||
+        control.completion_id !== null ||
+        control.intent_digest !== null ||
+        control.expires_at !== null ||
+        db.prepare('select 1 from ordinary_evidence where claim=?').get(request.claimIdentity)
+      )
+        deny();
+      return receipt({ pair: proofs, kind, revokedAt: control.revoked_at, claimDigest: control.claim_digest });
+    }
     if (
       kind === 'stopped'
         ? launch.closed !== 'stopped' || !pos(control.revoked_at) || terminal
@@ -147,30 +162,33 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
     )
       deny();
     const proof = { pair: proofs, evidence };
-    const result = {
-      schema: 1,
-      kind,
-      taskId: start.devId,
-      startReceipt: start,
-      verifiedRequest: { ...request },
-      stateVersion: admission.state_version,
-      completionId: body.completionId,
-      controllerSpkiDerBase64: scope[15],
-      controllerSpkiSha256: hash(Buffer.from(scope[15], 'base64')),
-      closureProofSha256: hash(canonicalReceiptJson(proof)),
-      terminalReceipt: terminal
-        ? {
-            schema: 1,
-            devId: id,
-            completionId: terminal.completion_id,
-            intentDigest: terminal.payload_digest,
-            committedRev: terminal.committed_rev,
-            status: terminal.status,
-            recordedAt: terminal.recorded_at,
-          }
-        : null,
-    };
-    return { ...result, closureReceiptSha256: hash(canonicalReceiptJson(result)) };
+    return receipt(proof);
+    function receipt(proof) {
+      const result = {
+        schema: 1,
+        kind,
+        taskId: start.devId,
+        startReceipt: start,
+        verifiedRequest: { ...request },
+        stateVersion: admission.state_version,
+        completionId: body.completionId,
+        controllerSpkiDerBase64: scope[15],
+        controllerSpkiSha256: hash(Buffer.from(scope[15], 'base64')),
+        closureProofSha256: hash(canonicalReceiptJson(proof)),
+        terminalReceipt: terminal
+          ? {
+              schema: 1,
+              devId: id,
+              completionId: terminal.completion_id,
+              intentDigest: terminal.payload_digest,
+              committedRev: terminal.committed_rev,
+              status: terminal.status,
+              recordedAt: terminal.recorded_at,
+            }
+          : null,
+      };
+      return { ...result, closureReceiptSha256: hash(canonicalReceiptJson(result)) };
+    }
   } catch {
     deny();
   } finally {

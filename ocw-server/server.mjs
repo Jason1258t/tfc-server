@@ -78,6 +78,21 @@ if (
 )
   throw Error('Нужна отдельная идентичность чтения TaskService');
 
+if (process.env.OCW_PACK_PAIRED_CONTROLLER_FILE !== undefined) {
+  const { OCW_ADMISSION_KEY_ID: launcher, OCW_RECONCILIATION_KEY_ID: controller } = process.env;
+  const keys = await auth.list();
+  if (
+    config.tasksAdapter !== TASK_ADAPTER_TFC ||
+    !taskAuthority ||
+    !launcher ||
+    !controller ||
+    launcher === controller ||
+    !keys.some((k) => k.id === launcher && k.role === 'worker' && !k.exp) ||
+    !keys.some((k) => k.id === controller && k.role === 'site' && !k.exp)
+  )
+    throw Error('Для парного режима нужны отдельные ключи запуска, сверки и чтения квитанций');
+}
+
 const store = openStore(config.dataDir);
 const statistics = createStatistics(config.dataDir);
 const streams = createStreams(store);
@@ -98,6 +113,7 @@ if (config.tasksAdapter === TASK_ADAPTER_TFC) {
     packToken: config.packToken,
     queueTokenFile: process.env.OCW_PACK_QUEUE_TOKEN_FILE,
     transferArtifacts: Boolean(process.env.OCW_ARTIFACT_TOKEN_SHA256),
+    pairedTokenFile: process.env.OCW_PACK_PAIRED_CONTROLLER_FILE,
     admissionTokenFile: process.env.OCW_PACK_ADMISSION_TOKEN_FILE,
     authorityTokenFile: process.env.OCW_PACK_AUTHORITY_TOKEN_FILE,
     workspace: config.tasksAdapter === TASK_ADAPTER_TFC ? 'pack' : 'pack',
@@ -265,7 +281,8 @@ async function handle(req, res) {
       body.schema !== 1
     )
       throw new HttpError(400, 'Неверный запрос проверки квитанции');
-    if (closure && !['stopped', 'terminal'].includes(body.kind)) throw new HttpError(400, 'Неверный вид завершения');
+    if (closure && !['stopped', 'terminal', 'unused'].includes(body.kind))
+      throw new HttpError(400, 'Неверный вид завершения');
     taskAuthority.checkRequest(body);
     const result = await taskStore.readAuthority(
       ref,

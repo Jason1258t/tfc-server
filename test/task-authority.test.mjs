@@ -70,7 +70,7 @@ test('Приватная конфигурация и неверный канон
     authorityTokenFile: upstreamFile,
   });
   assert.equal((await store.readAuthority('tfc:pack/pack:1', 'consumed', request)).taskRef, 'tfc:pack/pack:1');
-  assert.deepEqual(authorityReadCapability(store).kinds, ['consumed', 'stopped', 'terminal']);
+  assert.deepEqual(authorityReadCapability(store).kinds, ['consumed', 'stopped', 'terminal', 'unused']);
   for (const malformed of [
     { ...base, unexpected: true },
     { ...base, taskId: 2 },

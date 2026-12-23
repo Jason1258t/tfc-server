@@ -103,3 +103,15 @@ failure before DB creation. The fixture has no independent role UIDs or Root dat
 responses are explicitly protocol fixtures, not genuine authority or custody acceptance. Real bridge role
 services, actual operator/effect sources, reserve-before-start with continuous root lane retention, remote
 deployment and installed-version rollback remain required subsequent milestones.
+
+## Publisher and cancellation
+
+Selecting this profile closes the old Pack publisher and commands. An explicit legacy or rollback
+selection conflicts with the profile. Manual starts on unrelated tasks remain available.
+Pack requires TASK_AUTHORITY_HTTP_FILE before opening the database. The OCW adapter requires the
+separate admission, controller and receipt channels described in the OCW README.
+
+A revoke committed before consume has its own verified closure kind `unused`. Its completionId is
+the signed invocation UUID. The canonical store verifies the single dual-signed start, full request,
+revocation tombstone and zero consumption, with no armed intent, evidence or terminal receipt.
+A dispatched unit cannot use this proof. A failed or missing start has no such proof.
