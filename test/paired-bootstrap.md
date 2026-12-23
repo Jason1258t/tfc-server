@@ -115,3 +115,4 @@ A revoke committed before consume has its own verified closure kind `unused`. It
 the signed invocation UUID. The canonical store verifies the single dual-signed start, full request,
 revocation tombstone and zero consumption, with no armed intent, evidence or terminal receipt.
 A dispatched unit cannot use this proof. A failed or missing start has no such proof.
+The paired controller can arm a terminal intent only after consume in the same SQLite transaction that checks the active claim.

@@ -479,6 +479,28 @@ for (const [selectedExecutor, cancel] of [
       if (cancel) {
         const readUnused = (store) => store.readAuthority(input.ref, 'unused', request, request.invocation);
         await assert.rejects(readUnused(taskStore));
+        const { fence } = await taskStore.reconcile({
+          method: 'GET',
+          ref: input.ref,
+          action: 'reconciliation-fence',
+          suffix: '?claimIdentity=' + request.claimIdentity,
+        });
+        assert.match(fence, /^[a-f0-9]{64}$/);
+        await assert.rejects(
+          taskStore.reconcile(
+            { method: 'POST', ref: input.ref, action: 'reconciliation-arm', suffix: '' },
+            {
+              claimIdentity: request.claimIdentity,
+              baseRev: 2,
+              attempt: 1,
+              generation: 1,
+              queueId: request.queueId,
+              fence,
+              completionId: randomUUID(),
+            },
+          ),
+          { status: 409 },
+        );
         const revoke = await taskStore.reconcile(
           { method: 'POST', ref: input.ref, action: 'reconciliation-revoke', suffix: '' },
           {

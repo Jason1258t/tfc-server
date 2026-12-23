@@ -194,6 +194,16 @@ export function openAttemptReconciliation({
         if (row.intent_digest !== payloadDigest || row.completion_id !== b.completionId) throw conflict();
         return controlView(row); // Retry is readback, not a TTL refresh or a new arm.
       }
+      // До consume отзыв должен оставаться доказуемым как неиспользованный допуск.
+      if (
+        pairOwner &&
+        !db
+          .prepare(
+            'select 1 from ordinary_launch where task_id=? and claim=? and principal=? and consumed>0 and closed is null',
+          )
+          .get(id, b.claimIdentity, who.id)
+      )
+        throw conflict();
       const { task } = matchCurrent(id, who, b);
       if (postClaimState(task).fence !== b.fence || getAttemptReceipt.get(id, b.claimIdentity)) throw conflict();
       const expiresAt = Date.now() + CONTROL_TTL_MS;
