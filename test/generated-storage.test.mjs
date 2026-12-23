@@ -19,7 +19,10 @@ export async function fixture(t, options = {}) {
     const dir = path.join(dataDir, 'data', id);
     await fs.mkdir(dir);
     const info = { snapshot: id, job: `j20261222-00000${i}-aaaa`, builtAt: new Date(i * 1000).toISOString() };
-    await fs.writeFile(path.join(dir, 'payload.json'), 'данные ' + i);
+    await fs.writeFile(
+      path.join(dir, 'payload.json'),
+      options.largeCurrent && i === 6 ? Buffer.alloc(8 * 1024 * 1024, 65) : 'данные ' + i,
+    );
     const payload = await fs.readFile(path.join(dir, 'payload.json'));
     const { createHash } = await import('node:crypto');
     const index = {
@@ -273,25 +276,49 @@ test('real Pack API preserves current/rollback and source GET through quarantine
   const { once } = await import('node:events');
   const { fileURLToPath } = await import('node:url');
   const { openKeys } = await import('../pack-server/lib/keys.mjs');
-  const f = await fixture(t);
+  const f = await fixture(t, { largeCurrent: true });
   await durableJson(path.join(f.dataDir, 'channels.json'), {
     current: f.refs.current,
     history: f.refs.history,
   });
   const admin = await openKeys(f.dataDir).add('Приёмка', 'admin', 'test');
   const player = await openKeys(f.dataDir).add('Игрок', 'player', 'test');
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../pack-server/server.mjs', import.meta.url))], {
-    env: {
-      ...process.env,
-      HOST: '127.0.0.1',
-      PORT: '0',
-      DATA_DIR: f.dataDir,
-      REPO_DIR: f.dataDir,
-      AUTO_BUILD: 'off',
-      GENERATED_RETENTION_ENABLED: '1',
+  const preload = path.join(f.dataDir, 'observe-reader.mjs');
+  const marker = path.join(f.dataDir, 'reader-closed');
+  await fs.writeFile(
+    preload,
+    `import fs from 'node:fs';
+    const original = fs.createReadStream;
+    fs.createReadStream = function(file, ...args) {
+      const stream = original.call(this, file, ...args);
+      if (String(file).endsWith('/${f.refs.current}/payload.json')) {
+        const destroy = stream._destroy;
+        stream._destroy = function(error, callback) {
+          destroy.call(this, error, err => {
+            fs.writeFileSync(${JSON.stringify(marker)}, 'closed');
+            setTimeout(() => callback(err), 400);
+          });
+        };
+      }
+      return stream;
+    };`,
+  );
+  const child = spawn(
+    process.execPath,
+    ['--import', preload, fileURLToPath(new URL('../pack-server/server.mjs', import.meta.url))],
+    {
+      env: {
+        ...process.env,
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATA_DIR: f.dataDir,
+        REPO_DIR: f.dataDir,
+        AUTO_BUILD: 'off',
+        GENERATED_RETENTION_ENABLED: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  );
   let errors = '';
   child.stderr.on('data', (c) => {
     errors += c;
@@ -360,6 +387,42 @@ test('real Pack API preserves current/rollback and source GET through quarantine
   assert.equal((await post('plan')).status, 409);
   pending.end(body.slice(-1));
   assert.equal(await activated, 200);
+  // Медленный close моделирует fd, ещё занятый после обрыва ответа; lease остаётся до close reader.
+  await new Promise((resolve, reject) => {
+    const download = request(
+      base + `/data/${f.refs.current}/payload.json`,
+      {
+        headers: { Authorization: `Bearer ${player.key}` },
+      },
+      (response) =>
+        response.once('data', () => {
+          response.destroy();
+          resolve();
+        }),
+    );
+    download.on('error', reject);
+    download.end();
+  });
+  let readerClosed = false;
+  for (let i = 0; i < 100; i++) {
+    if (await fs.stat(marker).catch(() => null)) {
+      readerClosed = true;
+      break;
+    }
+    await delay(10);
+  }
+  assert.ok(readerClosed, 'aborted response closes its file reader');
+  assert.equal((await post('plan')).status, 409, 'GC waits for the reader close callback');
+  let released = false;
+  for (let i = 0; i < 100; i++) {
+    const health = await (await fetch(base + '/health')).json();
+    if (!health.generatedRetention.leases.some((label) => label.includes('/data/'))) {
+      released = true;
+      break;
+    }
+    await delay(10);
+  }
+  assert.ok(released, 'reader lease is released after close');
   const planned = await post('plan');
   assert.equal(planned.status, 200);
   const plan = await planned.json(),
@@ -383,8 +446,11 @@ test('real Pack API preserves current/rollback and source GET through quarantine
     [f.ids[6], f.ids[0]],
   );
   assert.ok(purged.bytesReclaimed > 0);
-  for (const protectedId of [f.ids[6], f.ids[0]])
-    assert.equal((await get(`/data/${protectedId}/payload.json`)).status, 200);
+  for (const protectedId of [f.ids[6], f.ids[0]]) {
+    const response = await get(`/data/${protectedId}/payload.json`);
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+  }
   assert.equal((await get('/health')).status, 200);
 });
 
@@ -429,4 +495,29 @@ test('changed quarantine during acceptance and another filesystem fail closed', 
     /изменился/,
   );
   await fs.stat(output);
+});
+
+test('unknown quarantine receipt blocks purge before and during acceptance', async (t) => {
+  for (const duringAcceptance of [false, true]) {
+    const f = await fixture(t);
+    const plan = await f.storage.plan();
+    const receipt = await f.storage.quarantine({ id: candidate(plan), planSha256: plan.sha256 });
+    const corrupt = async () => {
+      await fs.mkdir(path.join(f.dataDir, 'generated-retention', 'unknown'), { mode: 0o700 });
+    };
+    if (!duringAcceptance) await corrupt();
+    const storage = duringAcceptance
+      ? await f.open({
+          acceptance: async () => {
+            await corrupt();
+            return { ok: true };
+          },
+        })
+      : f.storage;
+    await assert.rejects(
+      storage.purge({ operation: receipt.operation, receiptSha256: receipt.sha256, confirm: 'PURGE_GENERATED_OUTPUT' }),
+      /Неизвестные операции/,
+    );
+    await fs.stat(path.join(f.dataDir, 'generated-retention', receipt.operation, 'output', 'payload.json'));
+  }
 });

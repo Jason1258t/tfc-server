@@ -254,6 +254,17 @@ export async function openGeneratedStorage({
   async function safeContext(id) {
     const ctx = await context();
     if (ctx.uncertain || !ctx.p.configured) throw new HttpError(409, 'Неполные сведения о ссылках');
+    // Неизвестный receipt может скрывать другую незавершённую операцию того же ID.
+    if (await exists(control)) {
+      await privateDir(control);
+      for (const operation of await fs.readdir(control)) {
+        try {
+          await load(operation);
+        } catch {
+          throw new HttpError(409, 'Неизвестные операции карантина');
+        }
+      }
+    }
     const protectedIds = [
       ctx.refs.current,
       ctx.refs.history?.findLast((h) => h.id !== ctx.refs.current)?.id,

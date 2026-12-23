@@ -24,8 +24,8 @@ export function planGeneratedRetention({
     ids.add(build.id);
   }
   const completed = builds.filter((b) => b.verifiedTerminal === true && Number.isFinite(Date.parse(b.completedAt)));
-  // Три distinct ID включают current, даже если его время старше остальных.
-  const recent = new Set(current ? [current] : []);
+  // Три последних завершённых distinct ID защищены дополнительно к current.
+  const recent = new Set();
   for (const b of [...completed].sort(
     (a, b) => Date.parse(b.completedAt) - Date.parse(a.completedAt) || a.id.localeCompare(b.id),
   )) {
@@ -57,7 +57,8 @@ export function planGeneratedRetention({
     mode: 'dry-run',
     applyAllowed: false,
     blockedBy: 'Чистый план не разрешает изменение хранилища',
-    targetDistinctBuilds: 3,
+    targetRecentDistinctBuilds: 3,
+    currentProtectedSeparately: true,
     entries,
     candidateAllocatedBytes: entries.filter((e) => e.action === 'candidate').reduce((n, e) => n + e.allocatedBytes, 0),
     bytesReclaimed: 0,

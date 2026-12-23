@@ -112,8 +112,8 @@ import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
-import {loadPairedProfile,loadPairedPeer} from './lib/paired-profile.mjs';
-import {openPairedHttp,PAIRED_HEADER} from './lib/paired-http.mjs';
+import { loadPairedProfile, loadPairedPeer } from './lib/paired-profile.mjs';
+import { openPairedHttp, PAIRED_HEADER } from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
@@ -132,18 +132,30 @@ const config = {
 };
 
 // Явный полный профиль проверяется вместе с bridge до открытия любых БД.
-const pairedProfile=loadPairedProfile(env);
-const peer=loadPairedPeer(env,pairedProfile);
-if(pairedProfile) {
-  const existing=openKeys(config.dataDir),roles=pairedProfile.raw.roles;
-  const ids=(await existing.list()).map(k=>k.id);
-  for(const name of ['admission','controller','operator'])if(ids.includes(roles[name].id)||await existing.hasHash(roles[name].tokenSha256)||roles[name].tokenSha256===env.PACK_PANEL_QUEUE_TOKEN_SHA256)throw Error('Роли профиля должны иметь отдельные ключи');
-  const readAuthority=openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
-  if(!readAuthority)throw Error("Для парного профиля нужен канал канонических квитанций");
-  if(readAuthority&&(Object.values(roles).some(r=>r.id===readAuthority.principal.id)||['admission','controller','operator'].some(name=>roles[name].tokenSha256===readAuthority.tokenSha256)))throw Error('Чтение квитанций должно иметь отдельный ключ');
+const pairedProfile = loadPairedProfile(env);
+const peer = loadPairedPeer(env, pairedProfile);
+if (pairedProfile) {
+  const existing = openKeys(config.dataDir),
+    roles = pairedProfile.raw.roles;
+  const ids = (await existing.list()).map((k) => k.id);
+  for (const name of ['admission', 'controller', 'operator'])
+    if (
+      ids.includes(roles[name].id) ||
+      (await existing.hasHash(roles[name].tokenSha256)) ||
+      roles[name].tokenSha256 === env.PACK_PANEL_QUEUE_TOKEN_SHA256
+    )
+      throw Error('Роли профиля должны иметь отдельные ключи');
+  const readAuthority = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
+  if (!readAuthority) throw Error('Для парного профиля нужен канал канонических квитанций');
+  if (
+    readAuthority &&
+    (Object.values(roles).some((r) => r.id === readAuthority.principal.id) ||
+      ['admission', 'controller', 'operator'].some((name) => roles[name].tokenSha256 === readAuthority.tokenSha256))
+  )
+    throw Error('Чтение квитанций должно иметь отдельный ключ');
 }
-const pairedHttp=openPairedHttp(pairedProfile);
-const peerHttp=openPairedHttp(peer);
+const pairedHttp = openPairedHttp(pairedProfile);
+const peerHttp = openPairedHttp(peer);
 lockGeneratedRuntime(config.dataDir);
 const generated = generatedGate();
 const store = await openStore(config.dataDir, config);
@@ -152,7 +164,8 @@ const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
 if (queueAccess && (await keys.hasHash(env.PACK_PANEL_QUEUE_TOKEN_SHA256))) throw Error('Нужен отдельный ключ очереди');
 const authorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
-const admissionHttp = pairedProfile?.admission ?? openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
+const admissionHttp =
+  pairedProfile?.admission ?? openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
 if (
   admissionHttp &&
   ((await keys.list()).some((k) => k.id === admissionHttp.principal.id) ||
@@ -172,29 +185,30 @@ if (authorityHttp && config.ocwProxyBase)
 if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
-const openProfile = (profile) => openDev(config.dataDir, {
-  protectedTaskIds:[pairedProfile,peer].filter(Boolean).map(p=>p.raw.scope.taskId),
-  legacy,
-  admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
-  ...profile?.options,
-  authorityReceiptPrincipal: authorityHttp?.principal.id,
-  ...(scopedReconciliation && {
-    scopedReconciliation,
-    verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
-    authorizeReconciliationController: scopedReconciliation.authorize,
-    authorizeReconciliationControl: scopedReconciliation.authorize,
-  }),
-  workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
-  files: {
-    maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
-    maxTotal: Number(env.DEV_FILES_MAX_BYTES ?? 5 * 1024 ** 3),
-    minFree: config.minFreeBytes,
-  },
-});
-const dev=openProfile(pairedProfile);
-const peerDev=peer&&openProfile(peer);
-const isPeer=(id)=>Boolean(peer&&String(peer.raw.scope.taskId)===id);
-const taskDev=id=>isPeer(id)?peerDev:dev;
+const openProfile = (profile) =>
+  openDev(config.dataDir, {
+    protectedTaskIds: [pairedProfile, peer].filter(Boolean).map((p) => p.raw.scope.taskId),
+    legacy,
+    admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
+    ...profile?.options,
+    authorityReceiptPrincipal: authorityHttp?.principal.id,
+    ...(scopedReconciliation && {
+      scopedReconciliation,
+      verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
+      authorizeReconciliationController: scopedReconciliation.authorize,
+      authorizeReconciliationControl: scopedReconciliation.authorize,
+    }),
+    workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
+    files: {
+      maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
+      maxTotal: Number(env.DEV_FILES_MAX_BYTES ?? 5 * 1024 ** 3),
+      minFree: config.minFreeBytes,
+    },
+  });
+const dev = openProfile(pairedProfile);
+const peerDev = peer && openProfile(peer);
+const isPeer = (id) => Boolean(peer && String(peer.raw.scope.taskId) === id);
+const taskDev = (id) => (isPeer(id) ? peerDev : dev);
 const reports = openReports(config.dataDir, {
   maxTotal: Number(env.REPORTS_MAX_BYTES ?? 5 * 1024 ** 3),
   minFree: config.minFreeBytes,
@@ -225,7 +239,11 @@ const repoDir = path.resolve(
 const packRoot = path.resolve(env.TFC_PACK_ROOT ?? config.dataDir);
 const scripts = legacyBuild
   ? null
-  : () => scriptsRuntime({ dir: env.TFC_SCRIPTS_DIR, version: env.TFC_SCRIPTS_VERSION });
+  : () =>
+      scriptsRuntime({
+        dir: env.TFC_SCRIPTS_DIR,
+        version: env.TFC_SCRIPTS_VERSION,
+      });
 if (!legacyBuild) {
   // Scripts auth and paths are captured lazily on module import, not from a site checkout.
   process.env.TFC_PACK_ROOT = packRoot;
@@ -271,14 +289,23 @@ const retention = await openGeneratedStorage({
   dataDir: config.dataDir,
   gate: generated,
   enabled: env.GENERATED_RETENTION_ENABLED === '1',
-  references: () => ({ ...structuredClone(store.channels()), ...jobs.generatedReferences() }),
+  references: () => ({
+    ...structuredClone(store.channels()),
+    ...jobs.generatedReferences(),
+  }),
   acceptance: async (refs) => {
     const rollback = refs.history?.findLast((h) => h.id && h.id !== refs.current)?.id;
     if (!refs.current || !rollback || !retentionAuthorization) return { ok: false };
     const base = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${server.address().port}`;
-    const headers = { Authorization: retentionAuthorization, 'X-Generated-Probe': probeSecret };
+    const headers = {
+      Authorization: retentionAuthorization,
+      'X-Generated-Probe': probeSecret,
+    };
     const get = async (url) => {
-      const response = await fetch(base + url, { headers, signal: AbortSignal.timeout(30000) });
+      const response = await fetch(base + url, {
+        headers,
+        signal: AbortSignal.timeout(30000),
+      });
       if (!response.ok) throw Error(`Проверка API: ${response.status}`);
       return response;
     };
@@ -406,7 +433,10 @@ async function makeCurrent(body, by) {
 // ---------------------------------------------------------------- HTTP
 
 function json(res, status, body) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
   res.end(JSON.stringify(body));
 }
 
@@ -501,7 +531,10 @@ async function sendPack(res, list) {
     total += size;
   }
   if (total > PACK_BYTES) throw new HttpError(413, `Пакет больше ${PACK_BYTES} Б — разбейте на части`);
-  res.writeHead(200, { 'Content-Type': 'application/gzip', 'Cache-Control': 'no-store' });
+  res.writeHead(200, {
+    'Content-Type': 'application/gzip',
+    'Cache-Control': 'no-store',
+  });
   // Генератор в pipeline: клиент оборвал связь — чтение файлов прекращается, а не ждёт drain вечно
   await pipeline(
     async function* () {
@@ -545,7 +578,10 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
       length: req.headers['content-length'] === undefined ? NaN : Number(req.headers['content-length']),
       by: by && by.length >= 2 && by.length <= 24 ? by : who.name,
       ...(admin && req.headers['x-file-id'] && { id: String(req.headers['x-file-id']) }),
-      ...(admin && req.headers['x-file-created'] && { createdAt: Number(req.headers['x-file-created']) }),
+      ...(admin &&
+        req.headers['x-file-created'] && {
+          createdAt: Number(req.headers['x-file-created']),
+        }),
     });
     if (!r.existed) console.log(`+ dev #${t.id} вложение ${r.file.id} «${r.file.name}» ${r.file.size} Б — ${who.name}`);
     return (json(res, r.existed ? 200 : 201, r), true);
@@ -580,25 +616,37 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
-  if(Object.hasOwn(req.headers,PAIRED_HEADER)||req.url?.startsWith('/task-paired/')) {
-    res.setHeader('Cache-Control','no-store');
-    if(!pairedHttp)throw new HttpError(404,'Выбранный независимый профиль выключен');
-    if(['authorization',ADMISSION_HEADER,AUTHORITY_HEADER,SCOPED_HEADER,DAILY_REPORT_AUTH_HEADER,queueHeader,'x-firebase-appcheck'].some(h=>Object.hasOwn(req.headers,h)))throw new HttpError(403,'Смешанные полномочия');
-    const http=isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])?peerHttp:pairedHttp;
-    const {parts,params,post,who}=http.authorize(req);
-    const body=post?await readJsonBody(req,16384):null;
-    if(post)http.checkBody(body,who);
-    const method=post?'POST':'GET';
-    const [status,result]=await taskDev(parts[1]).route(method,parts,params,body,who);
-    if(peerDev&&parts[0]==='worker'){
-      const [code,other]=await peerDev.route(method,parts,params,body,who);
-      if(code!==status||JSON.stringify(other)!==JSON.stringify(result))throw new HttpError(409,'Возможности исполнителей различаются');
+  if (Object.hasOwn(req.headers, PAIRED_HEADER) || req.url?.startsWith('/task-paired/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!pairedHttp) throw new HttpError(404, 'Выбранный независимый профиль выключен');
+    if (
+      [
+        'authorization',
+        ADMISSION_HEADER,
+        AUTHORITY_HEADER,
+        SCOPED_HEADER,
+        DAILY_REPORT_AUTH_HEADER,
+        queueHeader,
+        'x-firebase-appcheck',
+      ].some((h) => Object.hasOwn(req.headers, h))
+    )
+      throw new HttpError(403, 'Смешанные полномочия');
+    const http = isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1]) ? peerHttp : pairedHttp;
+    const { parts, params, post, who } = http.authorize(req);
+    const body = post ? await readJsonBody(req, 16384) : null;
+    if (post) http.checkBody(body, who);
+    const method = post ? 'POST' : 'GET';
+    const [status, result] = await taskDev(parts[1]).route(method, parts, params, body, who);
+    if (peerDev && parts[0] === 'worker') {
+      const [code, other] = await peerDev.route(method, parts, params, body, who);
+      if (code !== status || JSON.stringify(other) !== JSON.stringify(result))
+        throw new HttpError(409, 'Возможности исполнителей различаются');
     }
-    return json(res,status,result);
+    return json(res, status, result);
   }
-  if((req.headers.authorization??'').startsWith('Bearer tfcp_')) {
-    res.setHeader('Cache-Control','no-store');
-    throw new HttpError(403,'Ключ закрытой роли требует отдельного входа');
+  if ((req.headers.authorization ?? '').startsWith('Bearer tfcp_')) {
+    res.setHeader('Cache-Control', 'no-store');
+    throw new HttpError(403, 'Ключ закрытой роли требует отдельного входа');
   }
 
   if (Object.hasOwn(req.headers, AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
@@ -617,7 +665,13 @@ async function handle(req, res) {
       throw new HttpError(403, 'Смешанные полномочия');
     const { parts, params, post } = authorityHttp.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
-    const [status, result] = await taskDev(parts[1]).route(post ? 'POST' : 'GET', parts, params, body, authorityHttp.principal);
+    const [status, result] = await taskDev(parts[1]).route(
+      post ? 'POST' : 'GET',
+      parts,
+      params,
+      body,
+      authorityHttp.principal,
+    );
     authorityHttp.checkResult(result);
     return json(res, status, result);
   }
@@ -644,7 +698,13 @@ async function handle(req, res) {
     const parts = admissionHttp.authorize(req);
     const body = await readJsonBody(req, 16384);
     admissionHttp.checkBody(body);
-    const [status, result] = await taskDev(parts[1]).route('POST', parts, new URLSearchParams(), body, admissionHttp.principal);
+    const [status, result] = await taskDev(parts[1]).route(
+      'POST',
+      parts,
+      new URLSearchParams(),
+      body,
+      admissionHttp.principal,
+    );
     return json(res, status, result);
   }
   if (Object.hasOwn(req.headers, SCOPED_HEADER)) {
@@ -826,7 +886,12 @@ async function handle(req, res) {
       await authorizeDev(req);
       return json(res, 200, await printChecks.status());
     }
-    const action = { claim: 'claim', progress: 'progress', result: 'finish', recheck: 'recheck' }[parts[1]];
+    const action = {
+      claim: 'claim',
+      progress: 'progress',
+      result: 'finish',
+      recheck: 'recheck',
+    }[parts[1]];
     if (req.method !== 'POST' || parts.length !== 2 || !action) throw new HttpError(404, 'Нет такого адреса');
     const who = await authorize(req, action === 'recheck' ? 'admin' : 'worker');
     return json(res, 200, await printChecks[action](await readJsonBody(req), who));
@@ -845,7 +910,9 @@ async function handle(req, res) {
 
   // --- задачи разработки
   if (parts[0] === 'dev') {
-    devCors(req, res, { allowPut: !!legacy && url.pathname === '/dev/worker/maintenance' });
+    devCors(req, res, {
+      allowPut: !!legacy && url.pathname === '/dev/worker/maintenance',
+    });
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       return res.end();
@@ -925,7 +992,10 @@ async function handle(req, res) {
     if (parts[1] === 'snapshots' && parts.length === 2) {
       if (req.method === 'GET') {
         await authorize(req, 'player');
-        return json(res, 200, { current: store.channels().current, snapshots: store.listSnapshots() });
+        return json(res, 200, {
+          current: store.channels().current,
+          snapshots: store.listSnapshots(),
+        });
       }
       if (req.method === 'POST') {
         const who = await authorize(req, 'admin');
@@ -1101,10 +1171,9 @@ async function handle(req, res) {
       'Cache-Control': 'private, no-cache',
     });
     if (req.method === 'HEAD') return res.end();
-    return fs
-      .createReadStream(file)
-      .on('error', () => res.destroy())
-      .pipe(res);
+    // Ожидаем закрытия файлового потока: GC lease нельзя снять раньше fd, включая обрыв клиента.
+    await pipeline(fs.createReadStream(file), res);
+    return;
   }
 
   // Публикация исходника схемы: роль и ревизия проверяются на сервере.
@@ -1301,7 +1370,10 @@ const server = http.createServer((req, res) => {
       if (res.headersSent) return res.destroy();
       // Тело недочитано (отказ до приёма файла) — закрываем соединение, чтобы клиент не слал дальше
       if (!req.complete) res.setHeader('Connection', 'close');
-      json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+      json(res, status, {
+        error: status === 500 ? 'Внутренняя ошибка сервера' : e.message,
+        ...e.extra,
+      });
     })
     .finally(() => {
       handled = true;

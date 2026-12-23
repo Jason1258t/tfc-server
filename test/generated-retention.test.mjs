@@ -21,9 +21,9 @@ test('current, actual activation rollback, pinned, inputs and latest distinct bu
   const p = planGeneratedRetention(input);
   assert.deepEqual(
     p.entries.filter((e) => e.action === 'candidate').map((e) => e.id),
-    ['4', '5'],
+    ['4'],
   );
-  assert.equal(p.candidateAllocatedBytes, 1024);
+  assert.equal(p.candidateAllocatedBytes, 512);
   assert.equal(p.bytesReclaimed, 0);
   assert.equal(p.applyAllowed, false);
 });
@@ -49,4 +49,16 @@ test('rollback follows the last distinct activation, matching store.setCurrent',
   });
   assert.ok(plan.entries.find((e) => e.id === '1').reasons.includes('activation-rollback'));
   assert.equal(plan.entries.find((e) => e.id === '4').action, 'candidate');
+});
+
+test('current outside the latest three is an additional hold; overlap does not displace a recent build', () => {
+  const oldCurrent = planGeneratedRetention(input);
+  for (const id of ['0', '5', '6', '7']) assert.equal(oldCurrent.entries.find((e) => e.id === id).action, 'hold');
+  const recentCurrent = planGeneratedRetention({ ...input, current: '7' });
+  assert.deepEqual(
+    recentCurrent.entries.filter((e) => e.reasons.includes('recent')).map((e) => e.id),
+    ['5', '6', '7'],
+  );
+  assert.equal(oldCurrent.targetRecentDistinctBuilds, 3);
+  assert.equal(oldCurrent.currentProtectedSeparately, true);
 });
