@@ -62,3 +62,16 @@ test('current outside the latest three is an additional hold; overlap does not d
   assert.equal(oldCurrent.targetRecentDistinctBuilds, 3);
   assert.equal(oldCurrent.currentProtectedSeparately, true);
 });
+test('malformed activation history holds every generated build without authorizing reclamation', () => {
+  for (const history of [{}, [null], [{ id: '0' }, { id: 1 }], [{ id: '0' }, { id: '' }], [{ id: '0' }, { id: '  ' }], [{ id: '0' }, {}]]) {
+    const plan = planGeneratedRetention({ ...input, history });
+    assert.equal(plan.entries.length, builds.length);
+    for (const entry of plan.entries) {
+      assert.equal(entry.action, 'hold');
+      assert.ok(entry.reasons.includes('incomplete-reference-evidence'));
+    }
+    assert.equal(plan.candidateAllocatedBytes, 0);
+    assert.equal(plan.applyAllowed, false);
+    assert.equal(plan.bytesReclaimed, 0);
+  }
+});
