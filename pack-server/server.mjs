@@ -108,6 +108,8 @@ import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
+import {loadPairedProfile} from './lib/paired-profile.mjs';
+import {openPairedHttp,PAIRED_HEADER} from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
@@ -125,13 +127,23 @@ const config = {
   ocwProxyBase: legacy ? '' : (env.OCW_PROXY_BASE ?? ''),
 };
 
+// Явный полный профиль проверяется вместе с bridge до открытия любых БД.
+const pairedProfile=loadPairedProfile(env);
+if(pairedProfile) {
+  const existing=openKeys(config.dataDir),roles=pairedProfile.raw.roles;
+  const ids=(await existing.list()).map(k=>k.id);
+  for(const name of ['admission','controller','operator'])if(ids.includes(roles[name].id)||await existing.hasHash(roles[name].tokenSha256)||roles[name].tokenSha256===env.PACK_PANEL_QUEUE_TOKEN_SHA256)throw Error('Роли профиля должны иметь отдельные ключи');
+  const readAuthority=openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
+  if(readAuthority&&(Object.values(roles).some(r=>r.id===readAuthority.principal.id)||['admission','controller','operator'].some(name=>roles[name].tokenSha256===readAuthority.tokenSha256)))throw Error('Чтение квитанций должно иметь отдельный ключ');
+}
+const pairedHttp=openPairedHttp(pairedProfile);
 const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
 if (queueAccess && (await keys.hasHash(env.PACK_PANEL_QUEUE_TOKEN_SHA256))) throw Error('Нужен отдельный ключ очереди');
 const authorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
-const admissionHttp = openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
+const admissionHttp = pairedProfile?.admission ?? openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
 if (
   admissionHttp &&
   ((await keys.list()).some((k) => k.id === admissionHttp.principal.id) ||
@@ -153,7 +165,8 @@ if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
 const dev = openDev(config.dataDir, {
   legacy,
-  admissionPrincipal: env.TASK_ADMISSION_KEY_ID,
+  admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
+  ...pairedProfile?.options,
   authorityReceiptPrincipal: authorityHttp?.principal.id,
   ...(scopedReconciliation && {
     scopedReconciliation,
@@ -493,6 +506,21 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  if(Object.hasOwn(req.headers,PAIRED_HEADER)||req.url?.startsWith('/task-paired/')) {
+    res.setHeader('Cache-Control','no-store');
+    if(!pairedHttp)throw new HttpError(404,'Выбранный независимый профиль выключен');
+    if(['authorization',ADMISSION_HEADER,AUTHORITY_HEADER,SCOPED_HEADER,DAILY_REPORT_AUTH_HEADER,queueHeader,'x-firebase-appcheck'].some(h=>Object.hasOwn(req.headers,h)))throw new HttpError(403,'Смешанные полномочия');
+    const {parts,params,post,who}=pairedHttp.authorize(req);
+    const body=post?await readJsonBody(req,16384):null;
+    if(post)pairedHttp.checkBody(body,who);
+    const [status,result]=await dev.route(post?'POST':'GET',parts,params,body,who);
+    return json(res,status,result);
+  }
+  if((req.headers.authorization??'').startsWith('Bearer tfcp_')) {
+    res.setHeader('Cache-Control','no-store');
+    throw new HttpError(403,'Ключ закрытой роли требует отдельного входа');
+  }
+
   if (Object.hasOwn(req.headers, AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
     res.setHeader('Cache-Control', 'no-store');
     if (!authorityHttp) throw new HttpError(404, 'Чтение квитанций выключено');

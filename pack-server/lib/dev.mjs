@@ -920,8 +920,6 @@ export function openDev(
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
   const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys);
-  const approveCheck =
-    ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -956,6 +954,9 @@ export function openDev(
     pairOwner: pair?.owner,
     orderedControl: typeof authorizeReconciliationControl === 'function',
   });
+
+  const approveCheck =
+    ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
 
   function routeAttemptReconciliation(method, parts, params, b, who) {
     // The production composition provides neither callback. A Pack worker/admin key by itself

@@ -5,8 +5,34 @@ function deny() {
   throw new HttpError(409, 'Не подтверждена связь допуска с контроллером');
 }
 
-// Только для изолированной композиции openDev. Закрытых ключей у Pack нет.
+// Только явная полная композиция openDev. Закрытых ключей ролей у Pack нет.
 // Поставщик подписей отдельно проверяет факты для каждой роли. Подпись не заменяет блокировку.
+export function admissionPairScope(admission,policy,keys,observer) {
+  const {principal:controller,operatorId,devId,project,branch,queueId,generation,attempt,baseRev,invocation,commit,artifact,criterion,operatorKey}=policy;
+  const {controller:first,witness:second}=keys;
+  const fingerprint = (key) => key.export({ type: 'spki', format: 'der' }).toString('base64');
+  return Object.freeze([
+    admission,
+    controller,
+    operatorId,
+    devId,
+    project,
+    branch,
+    queueId,
+    generation,
+    attempt,
+    baseRev,
+    invocation,
+    commit,
+    artifact ?? null,
+    criterion,
+    operatorKey ? fingerprint(operatorKey) : null,
+    fingerprint(first),
+    fingerprint(second),
+    fingerprint(observer),
+  ]);
+}
+
 export function admissionPair({ db, admission, policy, keys, attest, exclude }) {
   const {
     principal: controller,
@@ -19,9 +45,6 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
     attempt,
     baseRev,
     invocation,
-    commit,
-    artifact,
-    criterion,
     operatorKey,
   } = policy ?? {};
   const roles = [admission, controller, operatorId];
@@ -43,27 +66,7 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
     (operatorKey && observer.equals(operatorKey))
   )
     deny();
-  const fingerprint = (key) => key.export({ type: 'spki', format: 'der' }).toString('base64');
-  const scope = Object.freeze([
-    admission,
-    controller,
-    operatorId,
-    devId,
-    project,
-    branch,
-    queueId,
-    generation,
-    attempt,
-    baseRev,
-    invocation,
-    commit,
-    artifact ?? null,
-    criterion,
-    operatorKey ? fingerprint(operatorKey) : null,
-    fingerprint(first),
-    fingerprint(second),
-    fingerprint(observer),
-  ]);
+  const scope=admissionPairScope(admission,policy,keys,observer);
   // Старый Pack не может использовать квитанцию как квитанцию одного из двух ключей.
   const owner = 'pair:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex');
   db.exec(`create table if not exists ordinary_pair_receipt (
