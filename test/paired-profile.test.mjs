@@ -21,6 +21,7 @@ import { admissionDigest } from '../pack-server/lib/task-admission.mjs';
 const hash = (x) => createHash('sha256').update(x).digest('hex');
 
 pairedMatrix();
+registerCase('main', false, null, true);
 export function pairedMatrix(driver) {
   for (const [selectedExecutor, cancel] of [
     ['main', false],
@@ -30,9 +31,9 @@ export function pairedMatrix(driver) {
   ])
     registerCase(selectedExecutor, cancel, driver);
 }
-function registerCase(selectedExecutor, cancel, driver) {
+function registerCase(selectedExecutor, cancel, driver, dual = false) {
   test(
-    (driver ? 'Worker ABI ' : 'Парный профиль ') +
+    (dual ? 'Общий Pack NVIDIA ' : driver ? 'Worker ABI ' : 'Парный профиль ') +
       selectedExecutor +
       (cancel ? ' — отмена до подтверждения' : ' — проверка транспорта с имитацией ролей'),
     async (t) => {
@@ -164,25 +165,42 @@ function registerCase(selectedExecutor, cancel, driver) {
         assert.throws(() => parsePairedProfile(file));
       }
       save(config);
-      const bridge = fork(
-        new URL('./paired-role-bridge-fixture.mjs', import.meta.url),
-        [file, signersFile, faultFile],
-        {
-          stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-          execArgv: [],
-        },
-      );
-      t.after(async () => {
-        if (bridge.exitCode === null) {
-          const exit = once(bridge, 'exit');
-          bridge.kill();
-          await exit;
-        }
-      });
-      bridge.stderr.resume();
-      const [{ port }] = await once(bridge, 'message', { signal: AbortSignal.timeout(10000) });
-      config.bridge.origin = 'https://127.0.0.1:' + port;
-      save(config);
+      const listen = async (file, config) => {
+        const bridge = fork(
+          new URL('./paired-role-bridge-fixture.mjs', import.meta.url),
+          [file, signersFile, faultFile],
+          {
+            stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+            execArgv: [],
+          },
+        );
+        t.after(async () => {
+          if (bridge.exitCode === null) {
+            const exit = once(bridge, 'exit');
+            bridge.kill();
+            await exit;
+          }
+        });
+        bridge.stderr.resume();
+        const [{ port }] = await once(bridge, 'message', { signal: AbortSignal.timeout(10000) });
+        config.bridge.origin = 'https://127.0.0.1:' + port;
+        fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+      };
+      await listen(file, config);
+      const peerFile = dual ? join(dir, 'peer.json') : null,
+        peer = structuredClone(config);
+      if (dual) {
+        peer.scope.taskId = 2;
+        Object.assign(peer.scope.request, {
+          executorId: 'freellmapi',
+          queueId: randomUUID(),
+          claimIdentity: randomUUID(),
+          invocation: randomUUID(),
+        });
+        Object.assign(peer.bridge, { admissionId: 'c'.repeat(32), rootScopeHash: 'd'.repeat(64), runnerUid: ++uid });
+        fs.writeFileSync(peerFile, JSON.stringify(peer), { mode: 0o600 });
+        await listen(peerFile, peer);
+      }
       const loaded = loadPairedProfile({ TASK_PAIRED_PROFILE_FILE: file });
       assert.equal(loaded.options.ordinaryLaunchControl, true);
       assert.ok(Object.isFrozen(loaded.policy));
@@ -363,6 +381,14 @@ function registerCase(selectedExecutor, cancel, driver) {
         },
         { id: 'fixture-admin', via: 'key', role: 'admin', name: 'Оператор' },
       );
+      if (dual)
+        await seed.route(
+          'POST',
+          ['tasks'],
+          new URLSearchParams(),
+          { title: 'Пара', project: peer.scope.request.project, status: 'queued', checklist: [peer.policy.criterion] },
+          { id: 'fixture-admin', via: 'key', role: 'admin', name: 'Оператор' },
+        );
       seed.close();
       const admin = { id: 'fixture-admin', via: 'key', role: 'admin', name: 'Оператор' };
       const manual = openDev(dataDir, { ...loaded.options, admissionPrincipal: roles.admission.id });
@@ -379,7 +405,7 @@ function registerCase(selectedExecutor, cancel, driver) {
         join(dataDir, 'keys.json'),
         JSON.stringify([{ id: 'sender', role: 'worker', name: 'OCWorker', hash: hash('fixture-sender') }]),
       );
-      const { origin, stop } = await bootPairedProfileFixture(dataDir, file, authorityFile);
+      const { origin, stop } = await bootPairedProfileFixture(dataDir, file, authorityFile, peerFile);
       t.after(stop);
       const legacyWrite = await fetch(origin + '/dev/worker', {
         method: 'PUT',
@@ -491,6 +517,33 @@ function registerCase(selectedExecutor, cancel, driver) {
           taskStore: openTaskStoreTfc({ ...transport, admissionTokenFile, pairedTokenFile: undefined }),
         }),
       );
+      if (dual) {
+        const snapshot = input.snapshot,
+          second = snapshotFor('freellmapi');
+        const other = peer.scope.request;
+        const identity = { queueId: other.queueId, devId: 2 };
+        const route = { provider: 'nvidia', model: 'nvidia/fixture' };
+        Object.assign(second.instances[0], { provider: 'nvidia', current: identity });
+        snapshot.instances.push(...second.instances);
+        Object.assign(snapshot.currentByExecutor.main, route);
+        snapshot.currentByExecutor.freellmapi = { ...second.currentByExecutor.freellmapi, ...identity, ...route };
+        snapshot.activeByExecutor = {
+          main: { ...snapshot.activeByProvider.nvidia, ...route },
+          freellmapi: { ...second.activeByProvider.freellmapi, ...identity, ...route },
+        };
+        snapshot.activeByProvider = { nvidia: null };
+        const pair = [input, { ...input, request: other, ref: 'tfc:pack/pack:2' }];
+        for (const consume of [false, true]) {
+          const result = await Promise.all(pair.map((x) => startAdmission({ ...x, consume })));
+          assert.deepEqual(
+            result.map((x) => x.startReceipt.devId),
+            [1, 2],
+          );
+        }
+        for (const x of pair)
+          assert.deepEqual((await taskStore.readAuthority(x.ref, 'consumed', x.request)).verifiedRequest, x.request);
+        return;
+      }
       if (driver) {
         const restart = async () => {
           await stop();
