@@ -328,7 +328,8 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
-    if (parts[1] === 'queue' && parts[2] === 'commands') {
+    if (parts[1] === 'queue' && ['commands','capabilities'].includes(parts[2])) {
+      res.setHeader('Cache-Control', 'no-store');
       const result = await panelQueue(req, config, taskStore, requirePanelWrite, readJsonBody);
       res.setHeader('Task-Service-Version', 'v1');
       return json(res, 200, result);

@@ -77,7 +77,7 @@ import { lockGeneratedRuntime } from './lib/generated-runtime.mjs';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { queueHeader, queuePolicy } from './lib/panel-queue.mjs';
+import { queueHeader, queuePolicy, queueCapabilities } from './lib/panel-queue.mjs';
 import { legacyOcw } from './lib/legacy-ocw.mjs';
 import { openDev } from './lib/dev.mjs';
 import { ADMISSION_HEADER, openAdmissionHttp } from './lib/admission-http.mjs';
@@ -698,6 +698,9 @@ async function handle(req, res) {
     )
       throw new HttpError(403, 'Смешанные полномочия');
     queueAccess.authorize(req);
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.url === '/task-queue/v1/capabilities')
+      return json(res, 200, queueCapabilities(await readJsonBody(req, 4096), queueAccess));
     return json(res, 200, dev.queueCommand(await readJsonBody(req, 65536), queueAccess));
   }
   // Отдельный вход до обычной авторизации, сверки, прокси и нормализации пути.
