@@ -479,6 +479,38 @@ test('signed dynamic engineering registration CAS, activation and expiry hold (r
     );
     assert.equal(activeB.status, 200, JSON.stringify(activeB) + logs);
     assert.equal(activeB.value.state, 'ready');
+    const capability = await call(
+      '/task-paired/v1/worker/reconciliation-capability',
+      'x-tfc-paired-authority',
+      secrets.controller,
+    );
+    assert.equal(capability.status, 200, JSON.stringify(capability) + logs);
+    const primary = a.candidate.request;
+    const startPath = '/task-admission/v1/tasks/' + a.candidate.input.devId + '/start-admitted';
+    const startBody = { ...primary, stateVersion: a.native.stateVersion, expiresAt: Date.now() + 12000 };
+    const startCall = (body) => call(startPath, 'x-tfc-task-admission', secrets.admission, body);
+    assert.equal((await startCall({ ...startBody, project: b.candidate.request.project })).status, 403);
+    const started = await startCall(startBody);
+    assert.equal(started.status, 200, JSON.stringify(started) + logs);
+    assert.equal(started.value.startReceipt.claimIdentity, primary.claimIdentity);
+    assert.deepEqual((await startCall(startBody)).value.startReceipt, started.value.startReceipt);
+    const consumeBody = {
+      claimIdentity: primary.claimIdentity,
+      invocation: primary.invocation,
+      stateVersion: a.native.stateVersion,
+      expiresAt: Date.now() + 12000,
+    };
+    const consumePath = '/task-paired/v1/tasks/' + a.candidate.input.devId + '/reconcile-launch';
+    const consumed = await call(consumePath, 'x-tfc-paired-authority', secrets.controller, consumeBody);
+    assert.equal(consumed.status, 200, JSON.stringify(consumed) + logs);
+    const consumedProof = await call(
+      '/task-authority/v1/tasks/' + a.candidate.input.devId + '/verified-consume-receipt',
+      'x-tfc-task-authority',
+      secrets.authority,
+      { schema: 1, request: primary },
+    );
+    assert.equal(consumedProof.status, 200, JSON.stringify(consumedProof) + logs);
+    assert.deepEqual(consumedProof.value.verifiedRequest, primary);
     const r = b.candidate.request;
     const fenced = await call(
       '/task-paired/v1/tasks/' + b.candidate.input.devId + '/reconciliation-no-start',
