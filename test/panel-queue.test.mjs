@@ -85,9 +85,9 @@ async function localPanel(t, pack, packToken, queueTokenFile) {
     return payload + '.' + sign('RSA-SHA256', Buffer.from(payload), privateKey).toString('base64url');
   }
   const app = jwt({ sub: 'local', iss: 'https://firebaseappcheck.googleapis.com/123', aud: ['projects/123'] });
-  const call = async (server, body, sub = uid, check = app) =>
-    fetch(server.origin + '/tasks/queue/commands', {
-      method: 'POST',
+  const call = async (server, body, sub = uid, check = app, path = '/tasks/queue/commands') =>
+    fetch(server.origin + path, {
+      method: path.endsWith('capabilities') ? 'GET' : 'POST',
       headers: {
         Authorization:
           'Bearer ' +
@@ -95,7 +95,7 @@ async function localPanel(t, pack, packToken, queueTokenFile) {
         'X-Firebase-AppCheck': check,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(body),
+      ...(path.endsWith('capabilities') ? {} : {body:JSON.stringify(body)}),
     });
   return { start: (extra) => boot(t, dir, { ...env, ...extra }, mock), call };
 }
@@ -266,4 +266,64 @@ test('Адаптер TFC и HTTP Pack — изоляция очереди, жу�
   await assert.rejects(send(cmd('withdraw', again)), { status: 409 });
   await assert.rejects(send(cmd('withdraw', ordered.tasks[0])), { status: 409 });
   assert.equal((await dev('/' + a.id)).task.rev, again.rev);
+});
+
+test('Глобальная очередь: отдельный допуск, смешанные проекты, атомарный пакет и повторная постановка', { timeout: 20000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'queue-global-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const packToken = randomUUID(), token = 'tfcq_' + randomBytes(32).toString('base64url'), queueTokenFile = join(dir, 'key');
+  writeFileSync(queueTokenFile, token, { mode: 0o600 });
+  writeFileSync(join(dir, 'keys.json'), JSON.stringify([{ id: 'admin', role: 'admin', name: 'admin', hash: hash(packToken) }]));
+  const env = {
+    PACK_PANEL_QUEUE_UID: uid, PACK_PANEL_QUEUE_PROJECT: '*',
+    PACK_PANEL_QUEUE_ACTIONS: 'enqueue,withdraw,requeue,reorder',
+    PACK_PANEL_QUEUE_TOKEN_SHA256: hash(token), PACK_OCW_LEGACY_MODE: 'closed',
+  };
+  const server = await boot(t, dir, env);
+  const adapter = openTaskStoreTfc({ packBase: server.origin, packToken, queueTokenFile });
+  const dev = async (path, body, method = body ? 'POST' : 'GET') => {
+    const r = await fetch(server.origin + '/dev/tasks' + path, { method,
+      headers: { Authorization: 'Bearer ' + packToken, 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    assert.ok(r.ok, await r.clone().text());
+    return r.json();
+  };
+  const create = async (changes = {}) => (await dev('', { title: randomUUID(), project, ...changes })).task;
+  const a = await create(), b = await create({ project: 'foreign' }), c = await create({ project: null }),
+    disabled = await create({ workerMayTake: false }), held = await create({ status: 'queued' });
+  assert.equal((await adapter.getTask(ref(a.id)))._externalStatus, 'todo');
+  const global = (action, ...tasks) => ({...cmd(action, ...tasks), project:'*'});
+  const send = (body, claims) => dispatch(adapter, body, claims);
+  const panel = await localPanel(t, server.origin, packToken, queueTokenFile);
+  const open = await panel.start({});
+  const cap = await panel.call(open, {}, uid, undefined, '/tasks/queue/capabilities');
+  assert.equal(cap.status,200);
+  const expected = {
+    apiVersion:'task-service/v1', actions:['enqueue','withdraw','requeue','reorder'],
+    projects:null, globalReorder:true, batchEnqueue:true,
+  };
+  assert.deepEqual(await cap.json(),expected);
+  assert.deepEqual(await adapter.queueCapabilities(uid),expected);
+  assert.equal((await panel.call(open,{},'not-operator',undefined,'/tasks/queue/capabilities')).status,403);
+  await assert.rejects(adapter.queueCapabilities('not-operator'), {status:403});
+  await assert.rejects(send(cmd('enqueue', a)), {status:403});
+  await assert.rejects(send(global('enqueue', a, disabled)), {status:409});
+  assert.equal((await dev('/' + a.id)).task.rev, a.rev);
+  await assert.rejects(send(global('enqueue', c)), {status:409});
+  const enqueue = global('enqueue', b, a);
+  const inserted = await send(enqueue);
+  assert.deepEqual(inserted.tasks.map(x=>x.status), ['queued','queued']);
+  assert.ok(inserted.tasks[0].queuedAt < inserted.tasks[1].queuedAt);
+  assert.deepEqual(await send(enqueue), {...inserted,replayed:true});
+  const [qb, qa] = inserted.tasks;
+  const reorder = await send(global('reorder',qa,held,qb));
+  assert.equal(reorder.tasks[0].queueGeneration,qa.queueGeneration);
+  assert.ok(reorder.tasks[0].queuedAt < reorder.tasks[2].queuedAt);
+  await assert.rejects(send(global('withdraw',qa)), {status:409});
+  const removed = (await send(global('withdraw',reorder.tasks[0]))).tasks[0];
+  assert.equal(removed.workerMayTake,false);
+  const requeued = (await send(global('requeue', removed))).tasks[0];
+  assert.equal(requeued.workerMayTake,true);
+  assert.equal(requeued.queueGeneration,removed.queueGeneration+1);
 });

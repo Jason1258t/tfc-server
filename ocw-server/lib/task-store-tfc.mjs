@@ -93,6 +93,7 @@ function taskFromTfcRow(r, workspace, project) {
     // Поля только для адаптера (не в TaskService интерфейсе, но доступны клиенту через расширение)
     _externalId: externalId,
     _externalDevId: extNum,
+    _externalStatus: r.status ?? null,
     _externalUrl: r.url ?? null,
     workerMayTake: r.workerMayTake ?? true,
     _workerMayTake: r.workerMayTake ?? true,
@@ -668,6 +669,9 @@ export function openTaskStoreTfc(config = {}) {
       return admitted(devId, 'start-admitted', body);
     },
     ...(queue && {
+      async queueCapabilities(actor) {
+        return tfcRequest('/task-queue/v1/capabilities', { method: 'POST', body: { actor }, responseLimit: 4096 }, queue);
+      },
       async queueCommand(command) {
         const tasks = command.tasks.map((row) => {
           if (

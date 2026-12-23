@@ -617,7 +617,7 @@ JSON — `expectedRev` и `expectedQueuedAt` из одной карточки. �
 По умолчанию запись выключена. Решение владельца по UID, проекту и списку
 действий требуется отдельно (#1126). Общий PATCH по Firebase недоступен.
 Только адаптер tfc с `OCW_PACK_QUEUE_TOKEN_FILE` поддерживает
-`POST /tasks/queue/commands`. Файл владельца процесса 0600 без ссылок содержит
+`POST /tasks/queue/commands` и `GET /tasks/queue/capabilities`. Файл владельца процесса 0600 без ссылок содержит
 отдельный токен адаптера. Условия на стороне [Pack](../pack-server/README.md#команды-очереди-из-taskservice).
 При `OCW_PANEL_WRITES=closed` запрос отклоняется до отправки.
 
@@ -634,7 +634,13 @@ JSON — `expectedRev` и `expectedQueuedAt` из одной карточки. �
 }
 ```
 
-Берите `rev` и `queueGeneration` из TaskService. Для reorder передавайте задачи
+`GET /tasks/queue/capabilities` возвращает `apiVersion: 'task-service/v1'`,
+`actions`, `projects` (список разрешённых проектов или null для общей очереди),
+`globalReorder` и `batchEnqueue`. Общий режим использует `project: '*'`
+во всех командах. В нём можно добавить атомарный пакет в порядке запроса;
+для requeue/withdraw передавайте одну задачу.
+
+Берите `rev`, `queueGeneration` и `_externalStatus` из TaskService. Для reorder передавайте задачи
 в желаемом порядке. При потере ответа повторяйте исходную команду с тем же UUID.
 Ответ 200 содержит commandId, action, actor, project, replayed и tasks с TaskRef,
 rev, queueGeneration, status источника, queuedAt и workerMayTake. При replayed=true
