@@ -99,7 +99,63 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
   const { instances, currentByExecutor, activeByProvider = {}, waiting = [], current } = snapshot;
   const { executorId, queueId, attempt, branch } = request;
   const bounded = request.profileId === 'bounded-docs-review-v1';
-  const expectedProvider = executorId === 'main' ? 'nvidia' : 'freellmapi';
+  const scoped = bounded && Object.hasOwn(snapshot, 'activeByExecutor');
+  const expectedProvider = scoped ? row.provider : executorId === 'main' ? 'nvidia' : 'freellmapi';
+  const active = scoped ? snapshot.activeByExecutor?.[executorId] : activeByProvider?.[expectedProvider];
+  if (scoped) {
+    const map = snapshot.activeByExecutor;
+    if (
+      !map ||
+      Array.isArray(map) ||
+      !['nvidia', 'freellmapi'].includes(expectedProvider) ||
+      Object.keys(map).some((k) => !['main', 'freellmapi'].includes(k)) ||
+      !activeByProvider ||
+      !active
+    )
+      return false;
+    for (const id of ['main', 'freellmapi']) {
+      const current = currentByExecutor[id],
+        run = map[id];
+      if (!current && !run) continue;
+      if (
+        !run ||
+        !current ||
+        current.executorId !== id ||
+        run.provider !== current.provider ||
+        run.slot !== (id === 'main' ? 0 : 1) ||
+        run.queueId !== current.queueId ||
+        run.devId !== current.devId ||
+        run.status !== 'running' ||
+        run.attempt?.number !== current.attempt?.number ||
+        run.attempt?.branch !== current.attempt?.branch ||
+        run.model !== current.model ||
+        typeof run.model !== 'string' ||
+        !run.model.startsWith(run.provider + '/') ||
+        !instances.some(
+          (i) =>
+            i?.id === id &&
+            i.status === 'busy' &&
+            i.provider === run.provider &&
+            i.current?.queueId === run.queueId &&
+            i.current.devId === run.devId,
+        )
+      )
+        return false;
+      const shared = Object.values(map).filter((a) => a?.provider === run.provider).length > 1;
+      const legacy = activeByProvider[run.provider];
+      if (
+        shared
+          ? legacy !== null
+          : !legacy ||
+            legacy.queueId !== run.queueId ||
+            legacy.devId !== run.devId ||
+            legacy.slot !== run.slot ||
+            legacy.model !== run.model ||
+            legacy.attempt?.branch !== run.attempt?.branch
+      )
+        return false;
+    }
+  }
   const expectedSlot = executorId === 'main' ? 0 : 1;
   if (
     bounded &&
@@ -118,9 +174,9 @@ function consistentOrdinarySnapshot(snapshot, row, request) {
       row.provider !== expectedProvider ||
       row.attempt?.number !== attempt ||
       row.attempt.branch !== branch ||
-      activeByProvider?.[expectedProvider]?.attempt?.branch !== branch ||
-      activeByProvider[expectedProvider].queueId !== queueId ||
-      activeByProvider[expectedProvider].devId !== row.devId ||
+      active?.attempt?.branch !== branch ||
+      active.queueId !== queueId ||
+      active.devId !== row.devId ||
       !instances.some(
         (i) =>
           i?.id === executorId &&

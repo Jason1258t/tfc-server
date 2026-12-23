@@ -108,7 +108,7 @@ import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
-import {loadPairedProfile} from './lib/paired-profile.mjs';
+import {loadPairedProfile,loadPairedPeer} from './lib/paired-profile.mjs';
 import {openPairedHttp,PAIRED_HEADER} from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
@@ -129,6 +129,7 @@ const config = {
 
 // Явный полный профиль проверяется вместе с bridge до открытия любых БД.
 const pairedProfile=loadPairedProfile(env);
+const peer=loadPairedPeer(env,pairedProfile);
 if(pairedProfile) {
   const existing=openKeys(config.dataDir),roles=pairedProfile.raw.roles;
   const ids=(await existing.list()).map(k=>k.id);
@@ -138,6 +139,7 @@ if(pairedProfile) {
   if(readAuthority&&(Object.values(roles).some(r=>r.id===readAuthority.principal.id)||['admission','controller','operator'].some(name=>roles[name].tokenSha256===readAuthority.tokenSha256)))throw Error('Чтение квитанций должно иметь отдельный ключ');
 }
 const pairedHttp=openPairedHttp(pairedProfile);
+const peerHttp=openPairedHttp(peer);
 const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
@@ -164,10 +166,11 @@ if (authorityHttp && config.ocwProxyBase)
 if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
-const dev = openDev(config.dataDir, {
+const openProfile = (profile) => openDev(config.dataDir, {
+  protectedTaskIds:[pairedProfile,peer].filter(Boolean).map(p=>p.raw.scope.taskId),
   legacy,
   admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
-  ...pairedProfile?.options,
+  ...profile?.options,
   authorityReceiptPrincipal: authorityHttp?.principal.id,
   ...(scopedReconciliation && {
     scopedReconciliation,
@@ -182,6 +185,10 @@ const dev = openDev(config.dataDir, {
     minFree: config.minFreeBytes,
   },
 });
+const dev=openProfile(pairedProfile);
+const peerDev=peer&&openProfile(peer);
+const isPeer=(id)=>Boolean(peer&&String(peer.raw.scope.taskId)===id);
+const taskDev=id=>isPeer(id)?peerDev:dev;
 const reports = openReports(config.dataDir, {
   maxTotal: Number(env.REPORTS_MAX_BYTES ?? 5 * 1024 ** 3),
   minFree: config.minFreeBytes,
@@ -511,10 +518,16 @@ async function handle(req, res) {
     res.setHeader('Cache-Control','no-store');
     if(!pairedHttp)throw new HttpError(404,'Выбранный независимый профиль выключен');
     if(['authorization',ADMISSION_HEADER,AUTHORITY_HEADER,SCOPED_HEADER,DAILY_REPORT_AUTH_HEADER,queueHeader,'x-firebase-appcheck'].some(h=>Object.hasOwn(req.headers,h)))throw new HttpError(403,'Смешанные полномочия');
-    const {parts,params,post,who}=pairedHttp.authorize(req);
+    const http=isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])?peerHttp:pairedHttp;
+    const {parts,params,post,who}=http.authorize(req);
     const body=post?await readJsonBody(req,16384):null;
-    if(post)pairedHttp.checkBody(body,who);
-    const [status,result]=await dev.route(post?'POST':'GET',parts,params,body,who);
+    if(post)http.checkBody(body,who);
+    const method=post?'POST':'GET';
+    const [status,result]=await taskDev(parts[1]).route(method,parts,params,body,who);
+    if(peerDev&&parts[0]==='worker'){
+      const [code,other]=await peerDev.route(method,parts,params,body,who);
+      if(code!==status||JSON.stringify(other)!==JSON.stringify(result))throw new HttpError(409,'Возможности исполнителей различаются');
+    }
     return json(res,status,result);
   }
   if((req.headers.authorization??'').startsWith('Bearer tfcp_')) {
@@ -538,7 +551,7 @@ async function handle(req, res) {
       throw new HttpError(403, 'Смешанные полномочия');
     const { parts, params, post } = authorityHttp.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
-    const [status, result] = await dev.route(post ? 'POST' : 'GET', parts, params, body, authorityHttp.principal);
+    const [status, result] = await taskDev(parts[1]).route(post ? 'POST' : 'GET', parts, params, body, authorityHttp.principal);
     authorityHttp.checkResult(result);
     return json(res, status, result);
   }
@@ -565,7 +578,7 @@ async function handle(req, res) {
     const parts = admissionHttp.authorize(req);
     const body = await readJsonBody(req, 16384);
     admissionHttp.checkBody(body);
-    const [status, result] = await dev.route('POST', parts, new URLSearchParams(), body, admissionHttp.principal);
+    const [status, result] = await taskDev(parts[1]).route('POST', parts, new URLSearchParams(), body, admissionHttp.principal);
     return json(res, status, result);
   }
   if (Object.hasOwn(req.headers, SCOPED_HEADER)) {

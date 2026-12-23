@@ -297,6 +297,7 @@ export function openDev(
     ordinaryLaunchControl = false,
     ordinaryEvidenceKeys,
     ordinaryCheckPolicy,
+    protectedTaskIds = [],
     authorizeReconciliationController,
     authorizeReconciliationControl,
     scopedReconciliation,
@@ -1163,7 +1164,7 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
-    if (pair && (ordinaryCheckPolicy.devId === Number(id) || protectedSnapshot ||
+    if (pair && (ordinaryCheckPolicy.devId === Number(id) || protectedTaskIds.includes(Number(id)) || protectedSnapshot ||
       ['queueClaim', 'executorAdmission', 'artifactOnlyAdmission'].some(key => Object.hasOwn(b, key))))
       throw new HttpError(409, 'Только адресный запуск');
     launch.available(Number(id));

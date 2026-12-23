@@ -125,3 +125,14 @@ open list. Approval records a conditional receipt with an empty applied list.
 Only an accepted terminal transaction marks the whole list and enters review,
 so a failed commit leaves every item open. The single-item form retains its
 original semantics. Stop alone never completes deferred items.
+
+The optional TASK_PAIRED_PEER_FILE selects a second pinned task in the same canonical
+store. Both files must have identical role pins, admission transport, project, Pack UID
+and boot. Task, slot, runner UID, queue, claim, invocation, enrollment and root scope
+must differ. Capabilities are negotiated on both handles. Each private route uses its
+task's pinned handle. Neither card can start via the legacy route. The public export
+from pairedExecutionPins contains only verification material for the execution host.
+
+The slot identity remains main or freellmapi even if both use NVIDIA. In a scoped
+snapshot, activeByExecutor binds the slot, model, task, queue and provider. A shared
+provider has a null legacy summary. The earlier unscoped shape retains its checks.

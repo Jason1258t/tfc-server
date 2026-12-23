@@ -9,7 +9,12 @@ import { tmpdir } from 'node:os';
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { generateKeyPairSync, randomUUID, randomBytes, createHash, X509Certificate } from 'node:crypto';
-import { parsePairedProfile, loadPairedProfile } from '../pack-server/lib/paired-profile.mjs';
+import {
+  checkPairedPool,
+  parsePairedProfile,
+  loadPairedProfile,
+  pairedExecutionPins,
+} from '../pack-server/lib/paired-profile.mjs';
 import { openPairedHttp, PAIRED_HEADER } from '../pack-server/lib/paired-http.mjs';
 import { openDev } from '../pack-server/lib/dev.mjs';
 import { admissionDigest } from '../pack-server/lib/task-admission.mjs';
@@ -220,6 +225,11 @@ for (const [selectedExecutor, cancel] of [
         admissionDigest: admissionDigest(1, config.scope.request, { exclusive: true, pairOwner: loaded.pairOwner }),
         stateVersion: 5,
       });
+      const pins = pairedExecutionPins(file);
+      assert.equal(pins.digest, binding.admissionDigest);
+      assert.deepEqual(pins.pairScope, loaded.pairScope);
+      assert.equal(pins.roles.controller, roles.controller.uid);
+      assert.doesNotMatch(JSON.stringify(pins), /PRIVATE KEY|tokenSha256|clientKeyFile/);
       const message = JSON.stringify([
         'ocw-admission-pair-v1',
         loaded.pairScope,
@@ -643,3 +653,106 @@ for (const [selectedExecutor, cancel] of [
       assert.equal(fs.existsSync(data), false);
     },
   );
+
+test('Две линии NVIDIA подтверждаются раздельно, конфликт проекций удерживает допуск', () => {
+  const snapshot = {
+    publishedAt: Date.now(),
+    stateVersion: 3,
+    publishedBy: 'worker',
+    paused: false,
+    instances: [],
+    currentByExecutor: {},
+    activeByProvider: { nvidia: null },
+    activeByExecutor: {},
+  };
+  const requests = ['main', 'freellmapi'].map((executorId, slot) => {
+    const queueId = randomUUID(),
+      devId = slot + 1,
+      branch = 'review' + slot,
+      profileId = 'bounded-docs-review-v1';
+    const active = {
+      provider: 'nvidia',
+      model: 'nvidia/fixture',
+      devId,
+      queueId,
+      slot,
+      status: 'running',
+      attempt: { number: 1, branch },
+    };
+    snapshot.instances.push({
+      id: executorId,
+      current: { devId, queueId },
+      provider: 'nvidia',
+      paused: false,
+      role: slot ? 'test' : 'primary',
+      status: 'busy',
+    });
+    snapshot.activeByExecutor[executorId] = active;
+    snapshot.currentByExecutor[executorId] = {
+      ...active,
+      executorId,
+      project: 'fixture',
+      executionProfileId: profileId,
+      trackerRev: 3,
+      queueGeneration: 1,
+      attempts: 1,
+    };
+    return {
+      executorId,
+      profileId,
+      project: 'fixture',
+      queueId,
+      branch,
+      generation: 1,
+      attempt: 1,
+      expectedRev: 3,
+      note: 'Проверить',
+      invocation: randomUUID(),
+    };
+  });
+  for (const r of requests) assert.equal(validateAdmission(snapshot, 'worker', r).executorId, r.executorId);
+  for (const mutate of [
+    (s) => (s.activeByExecutor.freellmapi.slot = 0),
+    (s) => (s.activeByProvider.nvidia = s.activeByExecutor.main),
+    (s) => (s.instances[1].provider = 'freellmapi'),
+    (s) => (s.activeByExecutor.main.model = 'nvidia/other'),
+    (s) => delete s.activeByExecutor.main,
+  ]) {
+    const wrong = structuredClone(snapshot);
+    mutate(wrong);
+    for (const r of requests) assert.throws(() => validateAdmission(wrong, 'worker', r));
+  }
+});
+test('Два допуска требуют разные UID исполнителей и разные задания при единых ключах ролей', () => {
+  const make = (i) => ({
+    rolePinsSha256: 'pins',
+    raw: {
+      packUid: 100,
+      scope: { taskId: i },
+      admissionFile: 'same',
+      bridge: { runnerUid: i, admissionId: 'id' + i, rootScopeHash: 'scope' + i, boot: 'boot' },
+    },
+    request: {
+      claimIdentity: 'claim' + i,
+      invocation: 'launch' + i,
+      queueId: 'queue' + i,
+      executorId: i === 1 ? 'main' : 'freellmapi',
+      project: 'fixture',
+    },
+  });
+  const a = make(1),
+    b = make(2);
+  assert.equal(checkPairedPool(a, b), b);
+  for (const edit of [
+    (x) => (x.raw.bridge.runnerUid = 1),
+    (x) => (x.request.executorId = 'main'),
+    (x) => (x.raw.scope.taskId = 1),
+    (x) => (x.rolePinsSha256 = 'other'),
+    (x) => (x.request.claimIdentity = 'claim1'),
+    (x) => (x.raw.bridge.boot = 'other'),
+  ]) {
+    const invalid = make(2);
+    edit(invalid);
+    assert.throws(() => checkPairedPool(a, invalid));
+  }
+});

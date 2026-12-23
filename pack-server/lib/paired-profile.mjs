@@ -6,7 +6,8 @@ import { validateAuthorityRequest } from './verified-consume-receipt.mjs';
 import { admissionPairScope } from './admission-pair.mjs';
 import { canonicalReceiptJson } from './authority-consume-receipt.mjs';
 import { openAdmissionHttp } from './admission-http.mjs';
-import { createPairedBridge } from './paired-bridge-client.mjs';
+import { admissionDigest } from './task-admission.mjs';
+import { pairedBridgeTarget, pairedBridgeProtocols, createPairedBridge } from './paired-bridge-client.mjs';
 const exact = (v, k) =>
   v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).sort().join(',') === [...k].sort().join(',');
 const pos = (v) => Number.isSafeInteger(v) && v > 0;
@@ -237,4 +238,48 @@ export function loadPairedProfile(env) {
       authorizeReconciliationControl: authorize,
     }),
   });
+}
+
+// Устанавливается владельцем на узле исполнения. Приватные ключи и bearer в экспорт не входят.
+export function pairedExecutionPins(filename) {
+  const c = parsePairedProfile(filename);
+  const { bridge, roles, scope } = c.raw;
+  const cert = new X509Certificate(readPairedTlsFile(bridge.clientCertFile));
+  return {
+    target: pairedBridgeTarget(c),
+    protocols: pairedBridgeProtocols,
+    request: scope.request,
+    stateVersion: scope.stateVersion,
+    roles: Object.fromEntries(Object.entries(roles).map(([name, role]) => [name, role.uid])),
+    pairScope: c.pairScope,
+    digest: admissionDigest(scope.taskId, c.request, { exclusive: true, pairOwner: c.pairOwner }),
+    clientPin: createHash('sha256')
+      .update(cert.publicKey.export({ type: 'spki', format: 'der' }))
+      .digest('hex'),
+    serverPin: bridge.serverSpkiSha256,
+  };
+}
+
+// Два профиля используют одну каноническую базу. На каждую карточку одна неизменяемая пара.
+export function checkPairedPool(a, b) {
+  if (
+    !a ||
+    !b ||
+    a.rolePinsSha256 !== b.rolePinsSha256 ||
+    a.raw.admissionFile !== b.raw.admissionFile ||
+    a.raw.packUid !== b.raw.packUid ||
+    a.raw.bridge.boot !== b.raw.bridge.boot ||
+    a.request.project !== b.request.project ||
+    a.raw.scope.taskId === b.raw.scope.taskId ||
+    ['claimIdentity', 'invocation', 'queueId', 'executorId'].some((k) => a.request[k] === b.request[k]) ||
+    ['runnerUid', 'admissionId', 'rootScopeHash'].some((k) => a.raw.bridge[k] === b.raw.bridge[k])
+  )
+    fail();
+  return b;
+}
+
+export function loadPairedPeer(env, first) {
+  if (env.TASK_PAIRED_PEER_FILE === undefined) return null;
+  if (!first) fail();
+  return checkPairedPool(first, loadPairedProfile({ ...env, TASK_PAIRED_PROFILE_FILE: env.TASK_PAIRED_PEER_FILE }));
 }
