@@ -1,4 +1,4 @@
-import { engineeringCheck, validEngineeringTerminal } from './engineering-scope.mjs';
+import { engineeringCheck, engineeringCheckWindowMs, validEngineeringTerminal } from './engineering-scope.mjs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
@@ -164,7 +164,7 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
         row.recorded_at < issuedAt ||
         row.recorded_at >= validUntil ||
         row.recorded_at > witness.issuedAt ||
-        validUntil - issuedAt > 10000 ||
+        validUntil - issuedAt > engineeringCheckWindowMs ||
         acceptedCheck.protocol !== engineeringCheck ||
         acceptedCheck.reportId !== binding.reportId ||
         acceptedCheck.invocation !== request.invocation ||

@@ -638,7 +638,15 @@ export function openTaskStoreTfc(config = {}) {
       },
     }),
     async reconcile(op, body) {
-      if (!paired && ['reconciliation-stop-evidence', 'reconciliation-no-start'].includes(op.action))
+      if (
+        !paired &&
+        [
+          'reconciliation-stop-evidence',
+          'reconciliation-no-start',
+          'reconciliation-report',
+          'reconciliation-check-signed',
+        ].includes(op.action)
+      )
         throw new HttpError(403, 'Нужен парный контроллер');
       const prefix = paired ? '/task-paired/v1' : '/dev';
       const credentials = paired ?? authHeaders;
@@ -670,7 +678,11 @@ export function openTaskStoreTfc(config = {}) {
     },
     ...(queue && {
       async queueCapabilities(actor) {
-        return tfcRequest('/task-queue/v1/capabilities', { method: 'POST', body: { actor }, responseLimit: 4096 }, queue);
+        return tfcRequest(
+          '/task-queue/v1/capabilities',
+          { method: 'POST', body: { actor }, responseLimit: 4096 },
+          queue,
+        );
       },
       async queueCommand(command) {
         const tasks = command.tasks.map((row) => {

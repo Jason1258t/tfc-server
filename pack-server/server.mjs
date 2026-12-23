@@ -785,14 +785,14 @@ async function handle(req, res) {
       const entry = runtimeFor(row);
       const { parts, params, post, who } = entry.http.authorize(req);
       const body = post ? await readJsonBody(req, 16384) : null;
-      if (post) entry.http.checkBody(body, who);
+      if (post) entry.http.checkBody(body, who, parts);
       const [status, result] = await entry.dev.route(post ? 'POST' : 'GET', parts, params, body, who);
       return json(res, status, result);
     }
     const http = isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1]) ? peerHttp : pairedHttp;
     const { parts, params, post, who } = http.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
-    if (post) http.checkBody(body, who);
+    if (post) http.checkBody(body, who, parts);
     const method = post ? 'POST' : 'GET';
     const [status, result] = await taskDev(parts[1]).route(method, parts, params, body, who);
     if (peerDev && parts[0] === 'worker') {

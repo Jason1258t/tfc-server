@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 export const engineeringProfile = 'bounded-engineering-v1';
 export const engineeringCheck = 'ordinary-engineering-check-v1';
+export const engineeringCheckWindowMs = 90000;
 const exact = (v, keys) =>
   v && typeof v === 'object' && !Array.isArray(v) && isDeepStrictEqual(Object.keys(v).sort(), [...keys].sort());
 const sha1 = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
