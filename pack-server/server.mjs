@@ -70,6 +70,10 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { generatedGate } from './lib/generated-gate.mjs';
+import { openGeneratedStorage } from './lib/generated-storage.mjs';
+import { lockGeneratedRuntime } from './lib/generated-runtime.mjs';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -140,6 +144,8 @@ if(pairedProfile) {
 }
 const pairedHttp=openPairedHttp(pairedProfile);
 const peerHttp=openPairedHttp(peer);
+lockGeneratedRuntime(config.dataDir);
+const generated = generatedGate();
 const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
@@ -226,6 +232,8 @@ if (!legacyBuild) {
   process.env.TFC_FIREBASE_PROJECT ??= devSite.projectId;
 }
 const jobs = openJobs(config.dataDir, {
+  generatedGate: generated,
+  minFreeBytes: config.minFreeBytes,
   repoDir,
   scripts,
   workerFile: path.join(here, 'worker.mjs'),
@@ -245,15 +253,62 @@ const site = openSite(config.dataDir, {
   ttlMs: Number(env.SITE_CACHE_SEC ?? 300) * 1000,
   docsUrl: env.SITE_DOCS_URL, // для проверки на заглушке Firestore
 });
-const siteLogins = openSiteLogins(config.dataDir, { projectId: devSite.projectId, googleToken: site.googleToken });
+const siteLogins = openSiteLogins(config.dataDir, {
+  projectId: devSite.projectId,
+  googleToken: site.googleToken,
+});
 const updates = await openUpdates(config.dataDir, store, site);
 const printChecks = openPrintChecks(config.dataDir, { store, site });
 /** После смены текущего снимка: собрать (off — нет) и как публиковать (по умолчанию — только пробно) */
 const autoBuild = env.AUTO_BUILD !== 'off';
 const autoPublish = PUBLISH.includes(env.AUTO_PUBLISH) ? env.AUTO_PUBLISH : 'dry-run';
 const dataRoot = path.join(config.dataDir, 'data');
+await fs.promises.mkdir(dataRoot, { recursive: true });
 const SNAP_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
 const built = (id) => SNAP_RE.test(id ?? '') && fs.existsSync(path.join(dataRoot, id, '.build.json'));
+const probeSecret = randomUUID();
+const retention = await openGeneratedStorage({
+  dataDir: config.dataDir,
+  gate: generated,
+  enabled: env.GENERATED_RETENTION_ENABLED === '1',
+  references: () => ({ ...structuredClone(store.channels()), ...jobs.generatedReferences() }),
+  acceptance: async (refs) => {
+    const rollback = refs.history?.findLast((h) => h.id && h.id !== refs.current)?.id;
+    if (!refs.current || !rollback || !retentionAuthorization) return { ok: false };
+    const base = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${server.address().port}`;
+    const headers = { Authorization: retentionAuthorization, 'X-Generated-Probe': probeSecret };
+    const get = async (url) => {
+      const response = await fetch(base + url, { headers, signal: AbortSignal.timeout(30000) });
+      if (!response.ok) throw Error(`Проверка API: ${response.status}`);
+      return response;
+    };
+    const health = await (await get('/health')).json();
+    if (!health.ok || health.current !== refs.current) return { ok: false };
+    const checks = [];
+    for (const id of [refs.current, rollback]) {
+      const source = await (await get(`/pack/snapshots/${id}`)).json();
+      if (source.id !== id) return { ok: false };
+      const index = await (await get(`/data?snapshot=${id}`)).json();
+      if (index.snapshot !== id || !index.files?.length) return { ok: false };
+      // Реальный historical GET: сверяем все опубликованные байты, потоково и без записи на диск.
+      let bytes = 0;
+      for (const file of index.files) {
+        const response = await get(`/data/${id}/${file.path.split('/').map(encodeURIComponent).join('/')}`);
+        const hash = createHash('sha256');
+        let size = 0;
+        for await (const chunk of response.body) {
+          hash.update(chunk);
+          size += chunk.length;
+        }
+        if (size !== file.size || hash.digest('hex') !== file.sha256) return { ok: false };
+        bytes += size;
+      }
+      checks.push({ id, files: index.files.length, bytes });
+    }
+    return { ok: true, checkedAt: new Date().toISOString(), checks };
+  },
+});
+let retentionAuthorization = null;
 
 // ---------------------------------------------------------------- доступ
 
@@ -295,7 +350,13 @@ async function authorizeDev(req) {
     const c = await siteClaims(req, m[1]);
     // Вход в дев-раздел уже требует Firebase-авторизацию — достаточно валидного ID-токена.
     // Дополнительно лочить по ключу сервера сборки не имеет смысла: без входа в дев-раздел сюда и так не попасть.
-    return { id: c.sub, name: c.keyName ?? 'сайт', role: c.role ?? 'site', player: c.player === true, via: 'site' };
+    return {
+      id: c.sub,
+      name: c.keyName ?? 'сайт',
+      role: c.role ?? 'site',
+      player: c.player === true,
+      via: 'site',
+    };
   }
   return { ...(await authorize(req, 'player')), via: 'key' };
 }
@@ -317,24 +378,29 @@ function devCors(req, res, { allowPut = false } = {}) {
 
 /** Сделать снимок текущим ({ id } или { rollback: true }) и поставить сборку данных сайта */
 async function makeCurrent(body, by) {
-  const r = await store.setCurrent(body, by);
-  console.log(`★ текущий снимок ${r.previous ?? '—'} → ${r.current} — ${by}`);
-  if (autoBuild) {
-    // Уже собранный (откат) — только публикация; новый — сборка и публикация
-    const kind = built(r.current) ? 'publish' : 'build';
-    if (kind === 'build' || autoPublish !== 'none')
-      // Живая выкладка — только свежим кодом разборщиков: старый код собрал бы неполные данные (2026-10-22)
-      r.job = (
-        await jobs.enqueue({
-          kind,
-          snapshot: r.current,
-          publish: autoPublish,
-          pull: kind === 'build' && autoPublish === 'live',
-          by,
-        })
-      ).id;
+  const release = generated.enter('activation');
+  try {
+    const r = await store.setCurrent(body, by);
+    console.log(`★ текущий снимок ${r.previous ?? '—'} → ${r.current} — ${by}`);
+    if (autoBuild) {
+      // Уже собранный (откат) — только публикация; новый — сборка и публикация
+      const kind = built(r.current) ? 'publish' : 'build';
+      if (kind === 'build' || autoPublish !== 'none')
+        // Живая выкладка — только свежим кодом разборщиков: старый код собрал бы неполные данные (2026-10-22)
+        r.job = (
+          await jobs.enqueue({
+            kind,
+            snapshot: r.current,
+            publish: autoPublish,
+            pull: kind === 'build' && autoPublish === 'live',
+            by,
+          })
+        ).id;
+    }
+    return r;
+  } finally {
+    release();
   }
-  return r;
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -628,9 +694,44 @@ async function handle(req, res) {
   const parts = url.pathname.split('/').filter(Boolean);
   const route = `${req.method} /${parts[0] ?? ''}${parts[1] ? `/${parts[1]}` : ''}`;
 
+  if (parts[0] === 'admin' && parts[1] === 'generated-retention') {
+    await authorize(req, 'admin');
+    if (req.method !== 'POST' || parts.length !== 3)
+      throw new HttpError(405, 'Нужен POST и действие plan/quarantine/recover/purge');
+    const body = (await readJsonBody(req)) ?? {};
+    const action = parts[2];
+    if (action === 'plan') return json(res, 200, await retention.plan());
+    // Запрос операции сериализуется отдельно от request/job gate; токен нужен только локальным API probes.
+    if (retentionAuthorization) throw new HttpError(409, 'Другая операция retention уже выполняется');
+    retentionAuthorization = req.headers.authorization;
+    try {
+      if (action === 'quarantine') return json(res, 200, await retention.quarantine(body));
+      if (action === 'recover') return json(res, 200, await retention.recover(body));
+      if (action === 'purge') return json(res, 200, await retention.purge(body));
+      throw new HttpError(404, 'Нет такого действия retention');
+    } finally {
+      retentionAuthorization = null;
+    }
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     const s = store.stats();
-    return json(res, 200, { ok: true, current: s.current, snapshots: s.snapshots, blobs: s.blobs, bytes: s.bytes });
+    const disk = await fs.promises.statfs(dataRoot);
+    return json(res, 200, {
+      ok: true,
+      current: s.current,
+      snapshots: s.snapshots,
+      blobs: s.blobs,
+      bytes: s.bytes,
+      generatedRetention: {
+        enabled: env.GENERATED_RETENTION_ENABLED === '1',
+        disk: {
+          freeBytes: disk.bavail * disk.bsize,
+          minFreeBytes: config.minFreeBytes,
+          lowSpace: disk.bavail * disk.bsize < config.minFreeBytes,
+        },
+        ...generated.state(),
+      },
+    });
   }
 
   if (req.method === 'GET' && url.pathname === '/auth/me') {
@@ -845,7 +946,10 @@ async function handle(req, res) {
     const who = await authorize(req, 'admin');
     const body = await readJsonBody(req);
     const snap = await changeDatapacks(store, site, body, who);
-    return json(res, 201, { snapshot: snap.id, ...(await makeCurrent({ id: snap.id, base: body.base }, who.name)) });
+    return json(res, 201, {
+      snapshot: snap.id,
+      ...(await makeCurrent({ id: snap.id, base: body.base }, who.name)),
+    });
   }
 
   // --- ключи
@@ -978,7 +1082,12 @@ async function handle(req, res) {
       const dir = path.join(dataRoot, id);
       const build = JSON.parse(await fs.promises.readFile(path.join(dir, '.build.json'), 'utf8'));
       const index = JSON.parse(await fs.promises.readFile(path.join(dir, '.index.json'), 'utf8'));
-      return json(res, 200, { snapshot: id, current: id === store.channels().current, build, files: index.files });
+      return json(res, 200, {
+        snapshot: id,
+        current: id === store.channels().current,
+        build,
+        files: index.files,
+      });
     }
     const rel = parts.slice(2).map(decodeURIComponent);
     if (!built(parts[1]) || rel.some((s) => s.startsWith('.') || s.includes('/') || s.includes('\\')))
@@ -1066,7 +1175,9 @@ async function handle(req, res) {
     const [, id, sub, more] = parts.map(decodeURIComponent);
     if (!id && req.method === 'GET') {
       const kind = url.searchParams.get('kind');
-      return json(res, 200, { reports: reports.list(['crash', 'log', 'stand'].includes(kind) ? kind : null) });
+      return json(res, 200, {
+        reports: reports.list(['crash', 'log', 'stand'].includes(kind) ? kind : null),
+      });
     }
     if (id && !sub && req.method === 'GET') return json(res, 200, { report: reports.get(id) });
     if (id && !sub && req.method === 'DELETE') {
@@ -1102,7 +1213,10 @@ async function handle(req, res) {
       const current = await store.getCurrent();
       const deployed = deploymentsOf(current);
       const inventory = url.searchParams.get('all') === 'true';
-      const result = await site.datapacks(names, { all: inventory, fresh: url.searchParams.get('fresh') === 'true' });
+      const result = await site.datapacks(names, {
+        all: inventory,
+        fresh: url.searchParams.get('fresh') === 'true',
+      });
       let snapshotItems = [];
       if (url.searchParams.get('v') === '2') {
         const cards = inventory ? result.items : (await site.datapacks([], { all: true })).items;
@@ -1132,7 +1246,10 @@ async function handle(req, res) {
       return json(
         res,
         200,
-        await site.addons({ manual: url.searchParams.get('v') === '2', beta: url.searchParams.get('beta') === '1' }),
+        await site.addons({
+          manual: url.searchParams.get('v') === '2',
+          beta: url.searchParams.get('beta') === '1',
+        }),
       );
     if (parts[1] === 'files' && parts.length === 3) {
       const file = await site.filePath(parts[2]);
@@ -1153,14 +1270,43 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  handle(req, res).catch((e) => {
-    const status = e instanceof HttpError ? e.status : 500;
-    if (status === 500) console.error(e);
-    if (res.headersSent) return res.destroy();
-    // Тело недочитано (отказ до приёма файла) — закрываем соединение, чтобы клиент не слал дальше
-    if (!req.complete) res.setHeader('Connection', 'close');
-    json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+  let release;
+  let handled = false;
+  let closed = false;
+  const done = () => {
+    if (handled && closed) release?.();
+  };
+  res.once('finish', () => {
+    closed = true;
+    done();
   });
+  res.once('close', () => {
+    closed = true;
+    done();
+  });
+  Promise.resolve()
+    .then(() => {
+      const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+      const sensitive = /^\/(data(?:\/|$)|pack\/current(?:\/|$)|admin\/(rebuild|publish)(?:\/|$))/.test(pathname);
+      const probe =
+        ['GET', 'HEAD'].includes(req.method) &&
+        req.headers['x-generated-probe'] === probeSecret &&
+        ['127.0.0.1', '::1'].includes(req.socket.remoteAddress);
+      if (sensitive && !probe) release = generated.enter(`http:${req.method}:${pathname}`);
+      return handle(req, res);
+    })
+    .catch((e) => {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      if (res.headersSent) return res.destroy();
+      // Тело недочитано (отказ до приёма файла) — закрываем соединение, чтобы клиент не слал дальше
+      if (!req.complete) res.setHeader('Connection', 'close');
+      json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+    })
+    .finally(() => {
+      handled = true;
+      done();
+    });
 });
 server.requestTimeout = 60 * 60_000; // заливка jar на сотни МБ по медленному каналу
 server.listen(config.port, config.host, async () => {

@@ -22,6 +22,7 @@
     "worker.mjs",
     "deploy/",
     "README.md",
+    "GENERATED-RETENTION.md",
     ".env.example"
   ]
 }
