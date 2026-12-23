@@ -70,6 +70,10 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { generatedGate } from './lib/generated-gate.mjs';
+import { openGeneratedStorage } from './lib/generated-storage.mjs';
+import { lockGeneratedRuntime } from './lib/generated-runtime.mjs';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -108,8 +112,8 @@ import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
-import {loadPairedProfile,loadPairedPeer} from './lib/paired-profile.mjs';
-import {openPairedHttp,PAIRED_HEADER} from './lib/paired-http.mjs';
+import { loadPairedProfile, loadPairedPeer } from './lib/paired-profile.mjs';
+import { openPairedHttp, PAIRED_HEADER } from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
@@ -128,25 +132,40 @@ const config = {
 };
 
 // Явный полный профиль проверяется вместе с bridge до открытия любых БД.
-const pairedProfile=loadPairedProfile(env);
-const peer=loadPairedPeer(env,pairedProfile);
-if(pairedProfile) {
-  const existing=openKeys(config.dataDir),roles=pairedProfile.raw.roles;
-  const ids=(await existing.list()).map(k=>k.id);
-  for(const name of ['admission','controller','operator'])if(ids.includes(roles[name].id)||await existing.hasHash(roles[name].tokenSha256)||roles[name].tokenSha256===env.PACK_PANEL_QUEUE_TOKEN_SHA256)throw Error('Роли профиля должны иметь отдельные ключи');
-  const readAuthority=openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
-  if(!readAuthority)throw Error("Для парного профиля нужен канал канонических квитанций");
-  if(readAuthority&&(Object.values(roles).some(r=>r.id===readAuthority.principal.id)||['admission','controller','operator'].some(name=>roles[name].tokenSha256===readAuthority.tokenSha256)))throw Error('Чтение квитанций должно иметь отдельный ключ');
+const pairedProfile = loadPairedProfile(env);
+const peer = loadPairedPeer(env, pairedProfile);
+if (pairedProfile) {
+  const existing = openKeys(config.dataDir),
+    roles = pairedProfile.raw.roles;
+  const ids = (await existing.list()).map((k) => k.id);
+  for (const name of ['admission', 'controller', 'operator'])
+    if (
+      ids.includes(roles[name].id) ||
+      (await existing.hasHash(roles[name].tokenSha256)) ||
+      roles[name].tokenSha256 === env.PACK_PANEL_QUEUE_TOKEN_SHA256
+    )
+      throw Error('Роли профиля должны иметь отдельные ключи');
+  const readAuthority = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
+  if (!readAuthority) throw Error('Для парного профиля нужен канал канонических квитанций');
+  if (
+    readAuthority &&
+    (Object.values(roles).some((r) => r.id === readAuthority.principal.id) ||
+      ['admission', 'controller', 'operator'].some((name) => roles[name].tokenSha256 === readAuthority.tokenSha256))
+  )
+    throw Error('Чтение квитанций должно иметь отдельный ключ');
 }
-const pairedHttp=openPairedHttp(pairedProfile);
-const peerHttp=openPairedHttp(peer);
+const pairedHttp = openPairedHttp(pairedProfile);
+const peerHttp = openPairedHttp(peer);
+lockGeneratedRuntime(config.dataDir);
+const generated = generatedGate();
 const store = await openStore(config.dataDir, config);
 const neoforge = openNeoforge(config.dataDir, store);
 const keys = openKeys(config.dataDir);
 const dailyReportKeys = openDailyReportKeys(config.dataDir);
 if (queueAccess && (await keys.hasHash(env.PACK_PANEL_QUEUE_TOKEN_SHA256))) throw Error('Нужен отдельный ключ очереди');
 const authorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
-const admissionHttp = pairedProfile?.admission ?? openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
+const admissionHttp =
+  pairedProfile?.admission ?? openAdmissionHttp(env.TASK_ADMISSION_HTTP_FILE, env.TASK_ADMISSION_KEY_ID);
 if (
   admissionHttp &&
   ((await keys.list()).some((k) => k.id === admissionHttp.principal.id) ||
@@ -166,29 +185,30 @@ if (authorityHttp && config.ocwProxyBase)
 if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
-const openProfile = (profile) => openDev(config.dataDir, {
-  protectedTaskIds:[pairedProfile,peer].filter(Boolean).map(p=>p.raw.scope.taskId),
-  legacy,
-  admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
-  ...profile?.options,
-  authorityReceiptPrincipal: authorityHttp?.principal.id,
-  ...(scopedReconciliation && {
-    scopedReconciliation,
-    verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
-    authorizeReconciliationController: scopedReconciliation.authorize,
-    authorizeReconciliationControl: scopedReconciliation.authorize,
-  }),
-  workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
-  files: {
-    maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
-    maxTotal: Number(env.DEV_FILES_MAX_BYTES ?? 5 * 1024 ** 3),
-    minFree: config.minFreeBytes,
-  },
-});
-const dev=openProfile(pairedProfile);
-const peerDev=peer&&openProfile(peer);
-const isPeer=(id)=>Boolean(peer&&String(peer.raw.scope.taskId)===id);
-const taskDev=id=>isPeer(id)?peerDev:dev;
+const openProfile = (profile) =>
+  openDev(config.dataDir, {
+    protectedTaskIds: [pairedProfile, peer].filter(Boolean).map((p) => p.raw.scope.taskId),
+    legacy,
+    admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
+    ...profile?.options,
+    authorityReceiptPrincipal: authorityHttp?.principal.id,
+    ...(scopedReconciliation && {
+      scopedReconciliation,
+      verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
+      authorizeReconciliationController: scopedReconciliation.authorize,
+      authorizeReconciliationControl: scopedReconciliation.authorize,
+    }),
+    workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
+    files: {
+      maxFile: Number(env.DEV_FILE_MAX_BYTES ?? 50 * 1024 ** 2),
+      maxTotal: Number(env.DEV_FILES_MAX_BYTES ?? 5 * 1024 ** 3),
+      minFree: config.minFreeBytes,
+    },
+  });
+const dev = openProfile(pairedProfile);
+const peerDev = peer && openProfile(peer);
+const isPeer = (id) => Boolean(peer && String(peer.raw.scope.taskId) === id);
+const taskDev = (id) => (isPeer(id) ? peerDev : dev);
 const reports = openReports(config.dataDir, {
   maxTotal: Number(env.REPORTS_MAX_BYTES ?? 5 * 1024 ** 3),
   minFree: config.minFreeBytes,
@@ -219,13 +239,19 @@ const repoDir = path.resolve(
 const packRoot = path.resolve(env.TFC_PACK_ROOT ?? config.dataDir);
 const scripts = legacyBuild
   ? null
-  : () => scriptsRuntime({ dir: env.TFC_SCRIPTS_DIR, version: env.TFC_SCRIPTS_VERSION });
+  : () =>
+      scriptsRuntime({
+        dir: env.TFC_SCRIPTS_DIR,
+        version: env.TFC_SCRIPTS_VERSION,
+      });
 if (!legacyBuild) {
   // Scripts auth and paths are captured lazily on module import, not from a site checkout.
   process.env.TFC_PACK_ROOT = packRoot;
   process.env.TFC_FIREBASE_PROJECT ??= devSite.projectId;
 }
 const jobs = openJobs(config.dataDir, {
+  generatedGate: generated,
+  minFreeBytes: config.minFreeBytes,
   repoDir,
   scripts,
   workerFile: path.join(here, 'worker.mjs'),
@@ -245,15 +271,71 @@ const site = openSite(config.dataDir, {
   ttlMs: Number(env.SITE_CACHE_SEC ?? 300) * 1000,
   docsUrl: env.SITE_DOCS_URL, // для проверки на заглушке Firestore
 });
-const siteLogins = openSiteLogins(config.dataDir, { projectId: devSite.projectId, googleToken: site.googleToken });
+const siteLogins = openSiteLogins(config.dataDir, {
+  projectId: devSite.projectId,
+  googleToken: site.googleToken,
+});
 const updates = await openUpdates(config.dataDir, store, site);
 const printChecks = openPrintChecks(config.dataDir, { store, site });
 /** После смены текущего снимка: собрать (off — нет) и как публиковать (по умолчанию — только пробно) */
 const autoBuild = env.AUTO_BUILD !== 'off';
 const autoPublish = PUBLISH.includes(env.AUTO_PUBLISH) ? env.AUTO_PUBLISH : 'dry-run';
 const dataRoot = path.join(config.dataDir, 'data');
+await fs.promises.mkdir(dataRoot, { recursive: true });
 const SNAP_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
 const built = (id) => SNAP_RE.test(id ?? '') && fs.existsSync(path.join(dataRoot, id, '.build.json'));
+const probeSecret = randomUUID();
+const retention = await openGeneratedStorage({
+  dataDir: config.dataDir,
+  gate: generated,
+  enabled: env.GENERATED_RETENTION_ENABLED === '1',
+  references: () => ({
+    ...structuredClone(store.channels()),
+    ...jobs.generatedReferences(),
+  }),
+  acceptance: async (refs) => {
+    const rollback = refs.history?.findLast((h) => h.id && h.id !== refs.current)?.id;
+    if (!refs.current || !rollback || !retentionAuthorization) return { ok: false };
+    const base = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${server.address().port}`;
+    const headers = {
+      Authorization: retentionAuthorization,
+      'X-Generated-Probe': probeSecret,
+    };
+    const get = async (url) => {
+      const response = await fetch(base + url, {
+        headers,
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!response.ok) throw Error(`Проверка API: ${response.status}`);
+      return response;
+    };
+    const health = await (await get('/health')).json();
+    if (!health.ok || health.current !== refs.current) return { ok: false };
+    const checks = [];
+    for (const id of [refs.current, rollback]) {
+      const source = await (await get(`/pack/snapshots/${id}`)).json();
+      if (source.id !== id) return { ok: false };
+      const index = await (await get(`/data?snapshot=${id}`)).json();
+      if (index.snapshot !== id || !index.files?.length) return { ok: false };
+      // Реальный historical GET: сверяем все опубликованные байты, потоково и без записи на диск.
+      let bytes = 0;
+      for (const file of index.files) {
+        const response = await get(`/data/${id}/${file.path.split('/').map(encodeURIComponent).join('/')}`);
+        const hash = createHash('sha256');
+        let size = 0;
+        for await (const chunk of response.body) {
+          hash.update(chunk);
+          size += chunk.length;
+        }
+        if (size !== file.size || hash.digest('hex') !== file.sha256) return { ok: false };
+        bytes += size;
+      }
+      checks.push({ id, files: index.files.length, bytes });
+    }
+    return { ok: true, checkedAt: new Date().toISOString(), checks };
+  },
+});
+let retentionAuthorization = null;
 
 // ---------------------------------------------------------------- доступ
 
@@ -295,7 +377,13 @@ async function authorizeDev(req) {
     const c = await siteClaims(req, m[1]);
     // Вход в дев-раздел уже требует Firebase-авторизацию — достаточно валидного ID-токена.
     // Дополнительно лочить по ключу сервера сборки не имеет смысла: без входа в дев-раздел сюда и так не попасть.
-    return { id: c.sub, name: c.keyName ?? 'сайт', role: c.role ?? 'site', player: c.player === true, via: 'site' };
+    return {
+      id: c.sub,
+      name: c.keyName ?? 'сайт',
+      role: c.role ?? 'site',
+      player: c.player === true,
+      via: 'site',
+    };
   }
   return { ...(await authorize(req, 'player')), via: 'key' };
 }
@@ -317,30 +405,38 @@ function devCors(req, res, { allowPut = false } = {}) {
 
 /** Сделать снимок текущим ({ id } или { rollback: true }) и поставить сборку данных сайта */
 async function makeCurrent(body, by) {
-  const r = await store.setCurrent(body, by);
-  console.log(`★ текущий снимок ${r.previous ?? '—'} → ${r.current} — ${by}`);
-  if (autoBuild) {
-    // Уже собранный (откат) — только публикация; новый — сборка и публикация
-    const kind = built(r.current) ? 'publish' : 'build';
-    if (kind === 'build' || autoPublish !== 'none')
-      // Живая выкладка — только свежим кодом разборщиков: старый код собрал бы неполные данные (2026-10-22)
-      r.job = (
-        await jobs.enqueue({
-          kind,
-          snapshot: r.current,
-          publish: autoPublish,
-          pull: kind === 'build' && autoPublish === 'live',
-          by,
-        })
-      ).id;
+  const release = generated.enter('activation');
+  try {
+    const r = await store.setCurrent(body, by);
+    console.log(`★ текущий снимок ${r.previous ?? '—'} → ${r.current} — ${by}`);
+    if (autoBuild) {
+      // Уже собранный (откат) — только публикация; новый — сборка и публикация
+      const kind = built(r.current) ? 'publish' : 'build';
+      if (kind === 'build' || autoPublish !== 'none')
+        // Живая выкладка — только свежим кодом разборщиков: старый код собрал бы неполные данные (2026-10-22)
+        r.job = (
+          await jobs.enqueue({
+            kind,
+            snapshot: r.current,
+            publish: autoPublish,
+            pull: kind === 'build' && autoPublish === 'live',
+            by,
+          })
+        ).id;
+    }
+    return r;
+  } finally {
+    release();
   }
-  return r;
 }
 
 // ---------------------------------------------------------------- HTTP
 
 function json(res, status, body) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
   res.end(JSON.stringify(body));
 }
 
@@ -435,7 +531,10 @@ async function sendPack(res, list) {
     total += size;
   }
   if (total > PACK_BYTES) throw new HttpError(413, `Пакет больше ${PACK_BYTES} Б — разбейте на части`);
-  res.writeHead(200, { 'Content-Type': 'application/gzip', 'Cache-Control': 'no-store' });
+  res.writeHead(200, {
+    'Content-Type': 'application/gzip',
+    'Cache-Control': 'no-store',
+  });
   // Генератор в pipeline: клиент оборвал связь — чтение файлов прекращается, а не ждёт drain вечно
   await pipeline(
     async function* () {
@@ -479,7 +578,10 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
       length: req.headers['content-length'] === undefined ? NaN : Number(req.headers['content-length']),
       by: by && by.length >= 2 && by.length <= 24 ? by : who.name,
       ...(admin && req.headers['x-file-id'] && { id: String(req.headers['x-file-id']) }),
-      ...(admin && req.headers['x-file-created'] && { createdAt: Number(req.headers['x-file-created']) }),
+      ...(admin &&
+        req.headers['x-file-created'] && {
+          createdAt: Number(req.headers['x-file-created']),
+        }),
     });
     if (!r.existed) console.log(`+ dev #${t.id} вложение ${r.file.id} «${r.file.name}» ${r.file.size} Б — ${who.name}`);
     return (json(res, r.existed ? 200 : 201, r), true);
@@ -514,25 +616,37 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
-  if(Object.hasOwn(req.headers,PAIRED_HEADER)||req.url?.startsWith('/task-paired/')) {
-    res.setHeader('Cache-Control','no-store');
-    if(!pairedHttp)throw new HttpError(404,'Выбранный независимый профиль выключен');
-    if(['authorization',ADMISSION_HEADER,AUTHORITY_HEADER,SCOPED_HEADER,DAILY_REPORT_AUTH_HEADER,queueHeader,'x-firebase-appcheck'].some(h=>Object.hasOwn(req.headers,h)))throw new HttpError(403,'Смешанные полномочия');
-    const http=isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])?peerHttp:pairedHttp;
-    const {parts,params,post,who}=http.authorize(req);
-    const body=post?await readJsonBody(req,16384):null;
-    if(post)http.checkBody(body,who);
-    const method=post?'POST':'GET';
-    const [status,result]=await taskDev(parts[1]).route(method,parts,params,body,who);
-    if(peerDev&&parts[0]==='worker'){
-      const [code,other]=await peerDev.route(method,parts,params,body,who);
-      if(code!==status||JSON.stringify(other)!==JSON.stringify(result))throw new HttpError(409,'Возможности исполнителей различаются');
+  if (Object.hasOwn(req.headers, PAIRED_HEADER) || req.url?.startsWith('/task-paired/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!pairedHttp) throw new HttpError(404, 'Выбранный независимый профиль выключен');
+    if (
+      [
+        'authorization',
+        ADMISSION_HEADER,
+        AUTHORITY_HEADER,
+        SCOPED_HEADER,
+        DAILY_REPORT_AUTH_HEADER,
+        queueHeader,
+        'x-firebase-appcheck',
+      ].some((h) => Object.hasOwn(req.headers, h))
+    )
+      throw new HttpError(403, 'Смешанные полномочия');
+    const http = isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1]) ? peerHttp : pairedHttp;
+    const { parts, params, post, who } = http.authorize(req);
+    const body = post ? await readJsonBody(req, 16384) : null;
+    if (post) http.checkBody(body, who);
+    const method = post ? 'POST' : 'GET';
+    const [status, result] = await taskDev(parts[1]).route(method, parts, params, body, who);
+    if (peerDev && parts[0] === 'worker') {
+      const [code, other] = await peerDev.route(method, parts, params, body, who);
+      if (code !== status || JSON.stringify(other) !== JSON.stringify(result))
+        throw new HttpError(409, 'Возможности исполнителей различаются');
     }
-    return json(res,status,result);
+    return json(res, status, result);
   }
-  if((req.headers.authorization??'').startsWith('Bearer tfcp_')) {
-    res.setHeader('Cache-Control','no-store');
-    throw new HttpError(403,'Ключ закрытой роли требует отдельного входа');
+  if ((req.headers.authorization ?? '').startsWith('Bearer tfcp_')) {
+    res.setHeader('Cache-Control', 'no-store');
+    throw new HttpError(403, 'Ключ закрытой роли требует отдельного входа');
   }
 
   if (Object.hasOwn(req.headers, AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
@@ -551,7 +665,13 @@ async function handle(req, res) {
       throw new HttpError(403, 'Смешанные полномочия');
     const { parts, params, post } = authorityHttp.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
-    const [status, result] = await taskDev(parts[1]).route(post ? 'POST' : 'GET', parts, params, body, authorityHttp.principal);
+    const [status, result] = await taskDev(parts[1]).route(
+      post ? 'POST' : 'GET',
+      parts,
+      params,
+      body,
+      authorityHttp.principal,
+    );
     authorityHttp.checkResult(result);
     return json(res, status, result);
   }
@@ -578,7 +698,13 @@ async function handle(req, res) {
     const parts = admissionHttp.authorize(req);
     const body = await readJsonBody(req, 16384);
     admissionHttp.checkBody(body);
-    const [status, result] = await taskDev(parts[1]).route('POST', parts, new URLSearchParams(), body, admissionHttp.principal);
+    const [status, result] = await taskDev(parts[1]).route(
+      'POST',
+      parts,
+      new URLSearchParams(),
+      body,
+      admissionHttp.principal,
+    );
     return json(res, status, result);
   }
   if (Object.hasOwn(req.headers, SCOPED_HEADER)) {
@@ -628,9 +754,44 @@ async function handle(req, res) {
   const parts = url.pathname.split('/').filter(Boolean);
   const route = `${req.method} /${parts[0] ?? ''}${parts[1] ? `/${parts[1]}` : ''}`;
 
+  if (parts[0] === 'admin' && parts[1] === 'generated-retention') {
+    await authorize(req, 'admin');
+    if (req.method !== 'POST' || parts.length !== 3)
+      throw new HttpError(405, 'Нужен POST и действие plan/quarantine/recover/purge');
+    const body = (await readJsonBody(req)) ?? {};
+    const action = parts[2];
+    if (action === 'plan') return json(res, 200, await retention.plan());
+    // Запрос операции сериализуется отдельно от request/job gate; токен нужен только локальным API probes.
+    if (retentionAuthorization) throw new HttpError(409, 'Другая операция retention уже выполняется');
+    retentionAuthorization = req.headers.authorization;
+    try {
+      if (action === 'quarantine') return json(res, 200, await retention.quarantine(body));
+      if (action === 'recover') return json(res, 200, await retention.recover(body));
+      if (action === 'purge') return json(res, 200, await retention.purge(body));
+      throw new HttpError(404, 'Нет такого действия retention');
+    } finally {
+      retentionAuthorization = null;
+    }
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     const s = store.stats();
-    return json(res, 200, { ok: true, current: s.current, snapshots: s.snapshots, blobs: s.blobs, bytes: s.bytes });
+    const disk = await fs.promises.statfs(dataRoot);
+    return json(res, 200, {
+      ok: true,
+      current: s.current,
+      snapshots: s.snapshots,
+      blobs: s.blobs,
+      bytes: s.bytes,
+      generatedRetention: {
+        enabled: env.GENERATED_RETENTION_ENABLED === '1',
+        disk: {
+          freeBytes: disk.bavail * disk.bsize,
+          minFreeBytes: config.minFreeBytes,
+          lowSpace: disk.bavail * disk.bsize < config.minFreeBytes,
+        },
+        ...generated.state(),
+      },
+    });
   }
 
   if (req.method === 'GET' && url.pathname === '/auth/me') {
@@ -725,7 +886,12 @@ async function handle(req, res) {
       await authorizeDev(req);
       return json(res, 200, await printChecks.status());
     }
-    const action = { claim: 'claim', progress: 'progress', result: 'finish', recheck: 'recheck' }[parts[1]];
+    const action = {
+      claim: 'claim',
+      progress: 'progress',
+      result: 'finish',
+      recheck: 'recheck',
+    }[parts[1]];
     if (req.method !== 'POST' || parts.length !== 2 || !action) throw new HttpError(404, 'Нет такого адреса');
     const who = await authorize(req, action === 'recheck' ? 'admin' : 'worker');
     return json(res, 200, await printChecks[action](await readJsonBody(req), who));
@@ -744,7 +910,9 @@ async function handle(req, res) {
 
   // --- задачи разработки
   if (parts[0] === 'dev') {
-    devCors(req, res, { allowPut: !!legacy && url.pathname === '/dev/worker/maintenance' });
+    devCors(req, res, {
+      allowPut: !!legacy && url.pathname === '/dev/worker/maintenance',
+    });
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       return res.end();
@@ -824,7 +992,10 @@ async function handle(req, res) {
     if (parts[1] === 'snapshots' && parts.length === 2) {
       if (req.method === 'GET') {
         await authorize(req, 'player');
-        return json(res, 200, { current: store.channels().current, snapshots: store.listSnapshots() });
+        return json(res, 200, {
+          current: store.channels().current,
+          snapshots: store.listSnapshots(),
+        });
       }
       if (req.method === 'POST') {
         const who = await authorize(req, 'admin');
@@ -845,7 +1016,10 @@ async function handle(req, res) {
     const who = await authorize(req, 'admin');
     const body = await readJsonBody(req);
     const snap = await changeDatapacks(store, site, body, who);
-    return json(res, 201, { snapshot: snap.id, ...(await makeCurrent({ id: snap.id, base: body.base }, who.name)) });
+    return json(res, 201, {
+      snapshot: snap.id,
+      ...(await makeCurrent({ id: snap.id, base: body.base }, who.name)),
+    });
   }
 
   // --- ключи
@@ -978,7 +1152,12 @@ async function handle(req, res) {
       const dir = path.join(dataRoot, id);
       const build = JSON.parse(await fs.promises.readFile(path.join(dir, '.build.json'), 'utf8'));
       const index = JSON.parse(await fs.promises.readFile(path.join(dir, '.index.json'), 'utf8'));
-      return json(res, 200, { snapshot: id, current: id === store.channels().current, build, files: index.files });
+      return json(res, 200, {
+        snapshot: id,
+        current: id === store.channels().current,
+        build,
+        files: index.files,
+      });
     }
     const rel = parts.slice(2).map(decodeURIComponent);
     if (!built(parts[1]) || rel.some((s) => s.startsWith('.') || s.includes('/') || s.includes('\\')))
@@ -992,10 +1171,9 @@ async function handle(req, res) {
       'Cache-Control': 'private, no-cache',
     });
     if (req.method === 'HEAD') return res.end();
-    return fs
-      .createReadStream(file)
-      .on('error', () => res.destroy())
-      .pipe(res);
+    // Ожидаем закрытия файлового потока: GC lease нельзя снять раньше fd, включая обрыв клиента.
+    await pipeline(fs.createReadStream(file), res);
+    return;
   }
 
   // Публикация исходника схемы: роль и ревизия проверяются на сервере.
@@ -1066,7 +1244,9 @@ async function handle(req, res) {
     const [, id, sub, more] = parts.map(decodeURIComponent);
     if (!id && req.method === 'GET') {
       const kind = url.searchParams.get('kind');
-      return json(res, 200, { reports: reports.list(['crash', 'log', 'stand'].includes(kind) ? kind : null) });
+      return json(res, 200, {
+        reports: reports.list(['crash', 'log', 'stand'].includes(kind) ? kind : null),
+      });
     }
     if (id && !sub && req.method === 'GET') return json(res, 200, { report: reports.get(id) });
     if (id && !sub && req.method === 'DELETE') {
@@ -1102,7 +1282,10 @@ async function handle(req, res) {
       const current = await store.getCurrent();
       const deployed = deploymentsOf(current);
       const inventory = url.searchParams.get('all') === 'true';
-      const result = await site.datapacks(names, { all: inventory, fresh: url.searchParams.get('fresh') === 'true' });
+      const result = await site.datapacks(names, {
+        all: inventory,
+        fresh: url.searchParams.get('fresh') === 'true',
+      });
       let snapshotItems = [];
       if (url.searchParams.get('v') === '2') {
         const cards = inventory ? result.items : (await site.datapacks([], { all: true })).items;
@@ -1132,7 +1315,10 @@ async function handle(req, res) {
       return json(
         res,
         200,
-        await site.addons({ manual: url.searchParams.get('v') === '2', beta: url.searchParams.get('beta') === '1' }),
+        await site.addons({
+          manual: url.searchParams.get('v') === '2',
+          beta: url.searchParams.get('beta') === '1',
+        }),
       );
     if (parts[1] === 'files' && parts.length === 3) {
       const file = await site.filePath(parts[2]);
@@ -1153,14 +1339,46 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  handle(req, res).catch((e) => {
-    const status = e instanceof HttpError ? e.status : 500;
-    if (status === 500) console.error(e);
-    if (res.headersSent) return res.destroy();
-    // Тело недочитано (отказ до приёма файла) — закрываем соединение, чтобы клиент не слал дальше
-    if (!req.complete) res.setHeader('Connection', 'close');
-    json(res, status, { error: status === 500 ? 'Внутренняя ошибка сервера' : e.message, ...e.extra });
+  let release;
+  let handled = false;
+  let closed = false;
+  const done = () => {
+    if (handled && closed) release?.();
+  };
+  res.once('finish', () => {
+    closed = true;
+    done();
   });
+  res.once('close', () => {
+    closed = true;
+    done();
+  });
+  Promise.resolve()
+    .then(() => {
+      const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+      const sensitive = /^\/(data(?:\/|$)|pack\/current(?:\/|$)|admin\/(rebuild|publish)(?:\/|$))/.test(pathname);
+      const probe =
+        ['GET', 'HEAD'].includes(req.method) &&
+        req.headers['x-generated-probe'] === probeSecret &&
+        ['127.0.0.1', '::1'].includes(req.socket.remoteAddress);
+      if (sensitive && !probe) release = generated.enter(`http:${req.method}:${pathname}`);
+      return handle(req, res);
+    })
+    .catch((e) => {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      if (res.headersSent) return res.destroy();
+      // Тело недочитано (отказ до приёма файла) — закрываем соединение, чтобы клиент не слал дальше
+      if (!req.complete) res.setHeader('Connection', 'close');
+      json(res, status, {
+        error: status === 500 ? 'Внутренняя ошибка сервера' : e.message,
+        ...e.extra,
+      });
+    })
+    .finally(() => {
+      handled = true;
+      done();
+    });
 });
 server.requestTimeout = 60 * 60_000; // заливка jar на сотни МБ по медленному каналу
 server.listen(config.port, config.host, async () => {
