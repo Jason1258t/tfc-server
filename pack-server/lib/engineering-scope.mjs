@@ -13,9 +13,30 @@ const repo = (v) =>
   /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v) &&
   !v.includes('..') &&
   !v.endsWith('.git');
+export const sybilModel = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214';
+export const sybilModel1017 = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1017';
+const sybilModels = [sybilModel, sybilModel1017];
+export const sybilFreeDeadline = Date.parse('2026-12-31T10:00:00Z');
+export function validSybilRoute(route) {
+  return Boolean(
+    exact(route, ['provider', 'model', 'transport', 'freeUntil']) &&
+    route.provider === 'sybil' &&
+    sybilModels.includes(route.model) &&
+    route.transport === 'opencode' &&
+    Number.isSafeInteger(route.freeUntil) &&
+    route.freeUntil > 0 &&
+    route.freeUntil <= sybilFreeDeadline,
+  );
+}
+export function sybilRouteOpen(scope, now = Date.now()) {
+  return !scope?.providerRoute || (validSybilRoute(scope.providerRoute) && now < scope.providerRoute.freeUntil);
+}
 export function validEngineeringScope(scope, request, id) {
   return Boolean(
-    exact(scope, ['sourceCommit', 'repository', 'destinationRef', 'scopeSha256']) &&
+    (exact(scope, ['sourceCommit', 'repository', 'destinationRef', 'scopeSha256']) ||
+      (exact(scope, ['sourceCommit', 'repository', 'destinationRef', 'scopeSha256', 'providerRoute']) &&
+        request.executorId === 'freellmapi' &&
+        validSybilRoute(scope.providerRoute))) &&
     sha1(scope.sourceCommit) &&
     repo(scope.repository) &&
     sha256(scope.scopeSha256) &&

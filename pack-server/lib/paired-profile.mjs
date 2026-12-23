@@ -186,7 +186,10 @@ export function parsePairedProfile(filename) {
       invocation: request.invocation,
       commit: c.policy.commit,
       operatorKey: keys.operator,
-      ...(request.profileId === engineeringProfile && { engineeringScope: request.engineeringScope }),
+      ...(request.profileId === engineeringProfile && {
+        engineeringScope: request.engineeringScope,
+        executorId: request.executorId,
+      }),
     };
     const evidenceKeys = { controller: keys.controller, witness: keys.effectAuthority };
     const pairScope = admissionPairScope(c.roles.admission.id, policy, evidenceKeys, keys.processWitness);

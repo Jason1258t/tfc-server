@@ -1,4 +1,4 @@
-import { engineeringProfile, validEngineeringScope } from './engineering-scope.mjs';
+import { engineeringProfile, validEngineeringScope, sybilRouteOpen } from './engineering-scope.mjs';
 import { pinnedChecklist } from './ordinary-check-approval.mjs';
 import { HttpError } from './util.mjs';
 import { createHash } from 'node:crypto';
@@ -77,6 +77,16 @@ export function admissionDigest(id, request, { exclusive = false, pairOwner } = 
                 request.engineeringScope?.repository,
                 request.engineeringScope?.destinationRef,
                 request.engineeringScope?.scopeSha256,
+                ...(request.engineeringScope?.providerRoute
+                  ? [
+                      [
+                        request.engineeringScope.providerRoute.provider,
+                        request.engineeringScope.providerRoute.model,
+                        request.engineeringScope.providerRoute.transport,
+                        request.engineeringScope.providerRoute.freeUntil,
+                      ],
+                    ]
+                  : []),
               ],
             ]
           : []),
@@ -170,6 +180,13 @@ export function admittedStart(
     (profileId !== engineeringProfile && b.engineeringScope !== undefined)
   )
     throw new HttpError(409, 'Engineering scope unavailable');
+  if (
+    !lookupOnly &&
+    profileId === engineeringProfile &&
+    (!sybilRouteOpen(b.engineeringScope) ||
+      (b.engineeringScope?.providerRoute && expiresAt > b.engineeringScope.providerRoute.freeUntil))
+  )
+    throw new HttpError(409, 'Бесплатный допуск Sybil истёк');
   if (!exclusive && b.invocation !== undefined) throw new HttpError(409, 'Режим v3 выключен');
   pair?.match(id, b);
   const controller = pair?.controller ?? who.id;

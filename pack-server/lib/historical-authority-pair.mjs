@@ -60,6 +60,9 @@ export function readHistoricalAuthorityPair(
             generation: savedScope[7],
             attempt: savedScope[8],
             invocation: savedScope[10],
+            // The signed providerRoute can only be created by a second-lane policy;
+            // the verified request additionally binds executorId via admissionDigest.
+            ...(savedScope[18]?.providerRoute && { executorId: 'freellmapi' }),
           },
           id,
         ))

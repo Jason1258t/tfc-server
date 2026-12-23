@@ -1,6 +1,6 @@
 import { createHash, randomUUID, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { engineeringProfile } from './engineering-scope.mjs';
+import { engineeringProfile, sybilRouteOpen } from './engineering-scope.mjs';
 import { HttpError } from './util.mjs';
 
 function deny() {
@@ -54,6 +54,14 @@ export function admissionPairScope(admission, policy, keys, observer) {
             repository: policy.engineeringScope.repository,
             destinationRef: policy.engineeringScope.destinationRef,
             scopeSha256: policy.engineeringScope.scopeSha256,
+            ...(policy.engineeringScope.providerRoute && {
+              providerRoute: {
+                provider: policy.engineeringScope.providerRoute.provider,
+                model: policy.engineeringScope.providerRoute.model,
+                transport: policy.engineeringScope.providerRoute.transport,
+                freeUntil: policy.engineeringScope.providerRoute.freeUntil,
+              },
+            }),
           },
         ]
       : []),
@@ -194,6 +202,7 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
         deny();
     },
     verify(binding) {
+      if (binding.phase && !sybilRouteOpen(policy.engineeringScope)) deny();
       if (binding.phase !== 'start') {
         const prior = stored(binding.start.claimIdentity, binding.phase === 'consume' ? 'start' : 'consume');
         if (
@@ -204,7 +213,15 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
           deny();
       }
       check(binding);
-      return exclude(binding);
+      const proof = exclude(binding);
+      if (
+        binding.phase &&
+        policy.engineeringScope?.providerRoute &&
+        (!sybilRouteOpen(policy.engineeringScope) ||
+          proof?.validUntil > policy.engineeringScope.providerRoute.freeUntil)
+      )
+        deny();
+      return proof;
     },
   });
 }

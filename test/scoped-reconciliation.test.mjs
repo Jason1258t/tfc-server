@@ -3,7 +3,6 @@ import test from 'node:test';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
@@ -99,11 +98,8 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
   await config();
 
   async function launch(enabled = true) {
-    const listener = createServer();
-    await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
-    const { port } = listener.address();
-    await new Promise((resolve) => listener.close(resolve));
-    const base = `http://127.0.0.1:${port}`;
+    // Let the actual Pack process bind the port. Reserving then closing an ephemeral
+    // listener races parallel CI fixtures; /health alone can answer from another Pack.
     child = spawn(process.execPath, [fileURLToPath(new URL('../pack-server/server.mjs', import.meta.url))], {
       env: {
         PATH: process.env.PATH,
@@ -113,34 +109,45 @@ test('real Pack process: exact terminal release once, scoped ingress, no ordinar
         REPO_MANAGED: '0',
         AUTO_BUILD: 'off',
         HOST: '127.0.0.1',
-        PORT: String(port),
+        PORT: '0',
         ...(enabled && { DEV_RECONCILIATION_SCOPE_FILE: filename }),
       },
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const launched = child;
+    let stdout = '';
+    launched.stdout.setEncoding('utf8').on('data', (data) => {
+      stdout += data;
     });
     let logs = '';
     child.stderr.setEncoding('utf8').on('data', (data) => {
       logs += data;
     });
-    for (let i = 0; i < 80; i++) {
-      if (child.exitCode !== null) assert.fail(logs);
-      try {
-        if ((await fetch(base + '/health')).ok)
-          return async (method, path, body, key = null, extra = {}) => {
-            const headers = { 'content-type': 'application/json', ...extra };
-            if (key?.startsWith('tfcr_')) headers[SCOPED_HEADER] = 'Bearer ' + key;
-            else if (key) headers.authorization = 'Bearer ' + key;
-            const r = await fetch(base + '/dev/' + path, {
-              method,
-              headers,
-              body: body && JSON.stringify(body),
-            });
-            return { status: r.status, body: await r.json() };
-          };
-      } catch {}
+    for (let i = 0; i < 334; i++) {
+      if (launched.exitCode !== null || launched.signalCode !== null) assert.fail(stdout + logs);
+      const startup = /(?:^|\n)Сервер сборки: (http:\/\/127\.0\.0\.1:[1-9]\d{0,4}), данные — ([^,\n]+),/.exec(stdout);
+      if (startup) {
+        const [, base, actualDirectory] = startup;
+        assert.equal(actualDirectory, temp);
+        assert.equal((await fetch(base + '/health')).status, 200);
+        return async (method, path, body, key = null, extra = {}) => {
+          assert.equal(child, launched, 'Wrong Pack launch');
+          assert.equal(launched.exitCode, null, stdout + logs);
+          assert.equal(launched.signalCode, null, stdout + logs);
+          const headers = { 'content-type': 'application/json', ...extra };
+          if (key?.startsWith('tfcr_')) headers[SCOPED_HEADER] = 'Bearer ' + key;
+          else if (key) headers.authorization = 'Bearer ' + key;
+          const r = await fetch(base + '/dev/' + path, {
+            method,
+            headers,
+            body: body && JSON.stringify(body),
+          });
+          return { status: r.status, body: await r.json() };
+        };
+      }
       await sleep(30);
     }
-    assert.fail('Pack did not start: ' + logs);
+    assert.fail('Pack did not start: ' + stdout + logs);
   }
 
   let call = await launch();
