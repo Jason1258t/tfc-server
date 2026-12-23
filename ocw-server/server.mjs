@@ -73,9 +73,14 @@ validateAdapterStorage(config);
 const auth = openAuth(config.dataDir, { roles: config.roles });
 const taskAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_HTTP_FILE);
 const peerAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_PEER_HTTP_FILE);
-if (peerAuthority && (!taskAuthority || peerAuthority.id !== taskAuthority.id ||
-    peerAuthority.tokenSha256 !== taskAuthority.tokenSha256 || peerAuthority.project === taskAuthority.project ||
-    process.env.OCW_PACK_PAIRED_CONTROLLER_FILE === undefined))
+if (
+  peerAuthority &&
+  (!taskAuthority ||
+    peerAuthority.id !== taskAuthority.id ||
+    peerAuthority.tokenSha256 !== taskAuthority.tokenSha256 ||
+    peerAuthority.project === taskAuthority.project ||
+    process.env.OCW_PACK_PAIRED_CONTROLLER_FILE === undefined)
+)
   throw Error('Нужны адресные файлы чтения engineering');
 if (
   taskAuthority &&
@@ -286,9 +291,10 @@ async function handle(req, res) {
       body.schema !== 1
     )
       throw new HttpError(400, 'Неверный запрос проверки квитанции');
-    if (closure && !['stopped', 'terminal', 'unused'].includes(body.kind))
+    if (closure && !['stopped', 'terminal', 'unused', 'never-admitted'].includes(body.kind))
       throw new HttpError(400, 'Неверный вид завершения');
-    const selectedReader = body.request?.project === peerAuthority?.project && peerAuthority ? peerAuthority : taskAuthority;
+    const selectedReader =
+      body.request?.project === peerAuthority?.project && peerAuthority ? peerAuthority : taskAuthority;
     if (selectedReader === peerAuthority && body.request?.profileId !== 'bounded-engineering-v1')
       throw new HttpError(403, 'Дополнительный reader допускается только для engineering');
     selectedReader.checkRequest(body);

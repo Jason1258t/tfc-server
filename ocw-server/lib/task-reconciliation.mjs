@@ -19,6 +19,7 @@ const reads = new Map([
 const writes = new Set([
   'reconciliation-evidence',
   'reconciliation-stop-evidence',
+  'reconciliation-no-start',
   'reconciliation-arm',
   'reconciliation-revoke',
   'reconcile-attempt-ordered',

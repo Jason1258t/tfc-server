@@ -79,3 +79,59 @@ not installed readiness. The actual HTTP fixture reads real committed writer clo
 Pack and OCW servers, including stopped evidence already expired and a replaced latest-start context.
 It checks exact normalized equality, body/mapping/completion/kind/project/auth failures and default-off/
 unsupported behavior. No release producer, root lane release or operational activation is performed.
+
+### Explicit never-admitted fence (bounded-engineering-v1 only)
+
+A reserved local scope can have no Pack start admission (for example a lost
+request failed before Pack). A 404, or mere absence of a start receipt, does not
+fence a delayed start. Never manufacture an `unused` receipt: that kind requires
+an actual enrolled start with consume=0.
+
+Designated controller only, POST on OCW TaskService
+`/tasks/<encodeURIComponent(TaskRef)>/reconciliation-no-start` (same authenticated
+TaskService base as existing reconciliation; Pack forwards internally to
+`/task-paired/v1/tasks/:id/reconciliation-no-start`). Body is exactly
+`{claimIdentity,invocation}`, from the explicit current paired engineering
+profile. Capability `noStartFence: "never-admitted-v1"` is advertised for that
+profile. Pack uses one immediate SQLite transaction to check the exact queued
+card revision/generation/project, zero admissions/start/control/launch/effect
+receipts and seal an immutable deny record. Response:
+`{state:"never-admitted",claimIdentity,invocation,recordedAt}`. A concurrent real
+start wins or the fence wins; never both. Exact repeat is historical readback.
+Neither task status nor revision changes. Existing database triggers also deny
+late legacy start receipt/launch inserts for the fenced identity.
+
+Independent read-only authority uses the **existing** exact POST endpoint
+`/task-authority/v1/tasks/<encodeURIComponent(TaskRef)>/verified-closure-receipt`
+with `{schema:1,kind:"never-admitted",request,completionId:request.invocation}`.
+The normalized receipt has the same versioned closure envelope, with
+`kind:"never-admitted"`; internal Pack startReceipt and terminalReceipt are
+both null. The canonical digest is bound to the exact immutable fence and
+verifiedRequest; no terminal effect or synthetic start is asserted. Historical
+readback remains independent from a later, newly-authorized queue attempt.
+Root must independently establish genuine never-dispatched physical custody
+before release; this receipt proves only server-side absence and denial of the
+old admission. It is not a successful attempt, nor an automatic requeue.
+
+Ingress: no new public authority path is needed. A method-scoped Caddy matcher
+`method POST` and `path_regexp authority ^/task-authority/v1/tasks/.+/verified-(consume|closure)-receipt$`
+continues to forward only these pre-existing paths to OCW, with auth still
+checked by OCW. Do not expose a generic Pack path or permit GET.
+
+### Engineering stopped return
+
+A stopped consumed engineering attempt can return to `todo` only with
+the existing `reconciliation-stop-evidence` pair proving a releasable
+no-effect remainder (controller/witness signatures plus pinned operator
+counter-signature). In the same immediate transaction, Pack verifies the exact
+current consumed claim/revision/generation/holder and independently checks the
+paired Root terminal hold (drained-held or reserved and cancellation marked).
+It closes the stopped launch, writes one ordinary status note, increments the
+task revision once, clears its assignee, and records the immutable
+`ordinary_engineering_stopped_return` audit. Failure of any step rolls the
+whole transaction back. A stopped return is not a successful attempt and is
+never reclassified as a normal terminal receipt. Historical `stopped` authority
+response shape is unchanged; new proof hashes also bind the return audit and
+operator remainder signature. Older stopped receipts retain their historical
+bytes; docs-profile stop behavior is not changed. Exact signed replay is readback
+only, including after a later task revision or restart.

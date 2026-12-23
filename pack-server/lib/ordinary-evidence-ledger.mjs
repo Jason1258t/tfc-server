@@ -13,7 +13,7 @@ const invalid = () => {
 
 // Только явное подключение в изолированном контуре. db открывает ту же dev.db, что и Pack.
 // Доверенные открытые ключи задаются до приёма данных и не передаются в сообщении.
-export function openOrdinaryEvidence(db, { controller, witness }, engineeringScope) {
+export function openOrdinaryEvidence(db, { controller, witness }, engineeringScope, returnEngineeringStopped) {
   const keys = { controller, witness };
   if (
     ![controller, witness].every((k) => k?.type === 'public' && k.asymmetricKeyType === 'ed25519') ||
@@ -106,6 +106,16 @@ export function openOrdinaryEvidence(db, { controller, witness }, engineeringSco
       )
       .run(row.claim, row.task_id, row.claim);
     if (closed.changes !== 1 && row.closed !== 'stopped') invalid();
+    // An engineering stop is a truthful no-effect return, never a successful task.
+    // The callback owns the same transaction so status/closure/evidence roll back together.
+    if (engineeringScope && closed.changes === 1) {
+      if (!db.isTransaction || typeof returnEngineeringStopped !== 'function') invalid();
+      returnEngineeringStopped(
+        binding,
+        proof,
+        Math.min(read('controller', binding.completionId).validUntil, read('witness', binding.completionId).validUntil),
+      );
+    }
   }
   function publishStopped({ source, payload, signature, claimIdentity }, principal, validateBinding) {
     try {

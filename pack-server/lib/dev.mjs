@@ -9,6 +9,7 @@
  */
 import { readAuthorityConsumeReceipt } from './authority-consume-receipt.mjs';
 import { verifiedConsumeReceipt } from './verified-consume-receipt.mjs';
+import { openNoStartFence, readNeverAdmitted } from './ordinary-no-start-fence.mjs';
 import { readAuthorityClosureReceipt } from './authority-closure-receipt.mjs';
 import { admissionPair } from './admission-pair.mjs';
 import { admittedStart, requireLaunchExclusion } from './task-admission.mjs';
@@ -297,6 +298,7 @@ export function openDev(
     ordinaryLaunchControl = false,
     ordinaryEvidenceKeys,
     ordinaryCheckPolicy,
+    ordinaryNoStartRequest,
     protectedTaskIds = [],
     authorizeReconciliationController,
     authorizeReconciliationControl,
@@ -921,7 +923,90 @@ export function openDev(
   )
     throw new Error('Нужен отдельный упорядоченный контроллер');
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
-  const evidence = ordinaryEvidenceKeys && openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope);
+  let returnEngineeringStopped;
+  if (pair && ordinaryCheckPolicy?.engineeringScope) {
+    db.exec(`create table if not exists ordinary_engineering_stopped_return(
+      claim text primary key, completion text unique not null, task_id integer not null,
+      from_rev integer not null, to_rev integer not null, generation integer not null,
+      report_id integer not null, recorded_at integer not null);
+      create trigger if not exists ordinary_engineering_stopped_return_no_update before update on ordinary_engineering_stopped_return
+      begin select raise(abort,'OCW_STOP_RETURN_IMMUTABLE'); end;
+      create trigger if not exists ordinary_engineering_stopped_return_no_delete before delete on ordinary_engineering_stopped_return
+      begin select raise(abort,'OCW_STOP_RETURN_IMMUTABLE'); end;`);
+    returnEngineeringStopped = (binding, proof, evidenceValidUntil) => {
+      const start = binding.start,
+        task = getTask(start.devId);
+      const denied = () => {
+        throw new HttpError(409, 'Безопасный возврат engineering не подтверждён');
+      };
+      if (
+        !db.isTransaction ||
+        proof.kind !== 'releasable' ||
+        proof.safeToReturn !== true ||
+        start.devId !== ordinaryCheckPolicy.devId ||
+        start.project !== ordinaryCheckPolicy.project ||
+        start.generation !== ordinaryCheckPolicy.generation ||
+        start.attempt !== ordinaryCheckPolicy.attempt ||
+        start.queueId !== ordinaryCheckPolicy.queueId ||
+        start.committedRev !== ordinaryCheckPolicy.baseRev + 1 ||
+        proof.invocation !== ordinaryCheckPolicy.invocation ||
+        binding.principal !== pair.controller ||
+        task.status !== 'doing' ||
+        task.project !== start.project ||
+        task.queue_generation !== start.generation ||
+        task.rev !== start.committedRev ||
+        task.assignee !== start.holder ||
+        task.branch !== ordinaryCheckPolicy.branch ||
+        task.claim_id !== null ||
+        task.claim_ttl !== null ||
+        task.claim_expires_at !== null
+      )
+        denied();
+      const admission = db
+        .prepare('select digest,state_version from task_admissions where task_id=? and identity=?')
+        .get(start.devId, start.claimIdentity);
+      if (
+        !admission ||
+        typeof exclusionSource !== 'function' ||
+        exclusionSource(
+          Object.freeze({
+            principal: binding.principal,
+            start: Object.freeze({ ...start }),
+            completionId: binding.completionId,
+            fence: binding.fence,
+            admissionDigest: admission.digest,
+            stateVersion: admission.state_version,
+          }),
+        ) !== true
+      )
+        denied();
+      const now = Date.now();
+      if (!Number.isSafeInteger(evidenceValidUntil) || evidenceValidUntil <= now) denied();
+      setStatus(task, 'todo', start.holder, now, { assignee: null });
+      const after = getTask(start.devId);
+      if (
+        after.status !== 'todo' ||
+        after.assignee !== null ||
+        after.rev !== start.committedRev + 1 ||
+        after.queue_generation !== start.generation ||
+        after.project !== start.project
+      )
+        denied();
+      db.prepare('insert into ordinary_engineering_stopped_return values(?,?,?,?,?,?,?,?)').run(
+        start.claimIdentity,
+        binding.completionId,
+        start.devId,
+        start.committedRev,
+        after.rev,
+        start.generation,
+        binding.reportId,
+        now,
+      );
+    };
+  }
+  const evidence =
+    ordinaryEvidenceKeys &&
+    openOrdinaryEvidence(db, ordinaryEvidenceKeys, ordinaryCheckPolicy?.engineeringScope, returnEngineeringStopped);
   const verifyTerminal = evidence ? evidence.verify : verifyReconciliationAuthority;
   const attemptReconciliation = openAttemptReconciliation({
     db,
@@ -961,6 +1046,20 @@ export function openDev(
 
   const approveCheck =
     ordinaryCheckPolicy && openPinnedOrdinaryCheck(db, ordinaryEvidenceKeys, ordinaryCheckPolicy, pair?.owner);
+  const noStart =
+    pair &&
+    ordinaryNoStartRequest &&
+    openNoStartFence(
+      db,
+      {
+        ...ordinaryNoStartRequest,
+        owner: pair.owner,
+        controller: pair.controller,
+        controllerKey: ordinaryEvidenceKeys.controller,
+      },
+      tx,
+      getTask,
+    );
 
   function routeAttemptReconciliation(method, parts, params, b, who) {
     // The production composition provides neither callback. A Pack worker/admin key by itself
@@ -987,6 +1086,7 @@ export function openDev(
             ...(evidence &&
               controllerPrincipal === who.id &&
               typeof verifyAdmissionExclusion === 'function' && { admittedLaunch: 'invocation-v1' }),
+            ...(noStart ? { noStartFence: 'never-admitted-v1' } : {}),
             ...(evidence ? { evidence: 'signed-pair-v1', ...(pair && { stopEvidence: 'revoked-pair-v1' }) } : {}),
             ...(ordinaryLaunchControl ? { launchFence: 'consume-once-v1', revokeOutcome: 'terminal-launch-v1' } : {}),
             exactStartReceipt: true,
@@ -999,6 +1099,10 @@ export function openDev(
     if (resource !== 'tasks' || parts.length !== 3 || !/^[1-9]\d*$/.test(id ?? '') || !Number.isSafeInteger(Number(id)))
       throw notFound();
     const devId = Number(id);
+    if (action === 'reconciliation-no-start' && method === 'POST' && ![...params].length) {
+      if (!noStart) throw notFound();
+      return [200, noStart(devId, who, b)];
+    }
     pair?.authorize(
       devId,
       method === 'GET' ? params.get('claimIdentity') : b.claimIdentity,
@@ -1166,8 +1270,13 @@ export function openDev(
 
   /** Начать работу: в работе, исполнитель — автор запроса, ветка. Закрытую — только с reopen */
   function startTask(id, b, by, who, protectedSnapshot) {
-    if (pair && (ordinaryCheckPolicy.devId === Number(id) || protectedTaskIds.includes(Number(id)) || protectedSnapshot ||
-      ['queueClaim', 'executorAdmission', 'artifactOnlyAdmission'].some(key => Object.hasOwn(b, key))))
+    if (
+      pair &&
+      (ordinaryCheckPolicy.devId === Number(id) ||
+        protectedTaskIds.includes(Number(id)) ||
+        protectedSnapshot ||
+        ['queueClaim', 'executorAdmission', 'artifactOnlyAdmission'].some((key) => Object.hasOwn(b, key)))
+    )
       throw new HttpError(409, 'Только адресный запуск');
     launch.available(Number(id));
 
@@ -1597,13 +1706,15 @@ export function openDev(
           throw new HttpError(400, 'Неверный запрос исторического завершения');
         return [
           200,
-          readAuthorityClosureReceipt(
-            db,
-            Number(parts[1]),
-            body.kind,
-            { schema: body.schema, request: body.request, completionId: body.completionId },
-            who,
-          ),
+          body.kind === 'never-admitted'
+            ? readNeverAdmitted(db, Number(parts[1]), body, who)
+            : readAuthorityClosureReceipt(
+                db,
+                Number(parts[1]),
+                body.kind,
+                { schema: body.schema, request: body.request, completionId: body.completionId },
+                who,
+              ),
         ];
       }
       return [200, verifiedConsumeReceipt(db, Number(parts[1]), body, who.id)];
@@ -1675,6 +1786,7 @@ export function openDev(
           'reconcile-launch',
           'reconciliation-evidence',
           'reconciliation-stop-evidence',
+          'reconciliation-no-start',
           'reconciliation-arm',
           'reconciliation-revoke',
           'reconcile-attempt-ordered',
@@ -1721,6 +1833,7 @@ export function openDev(
           'reconcile-launch',
           'reconciliation-evidence',
           'reconciliation-stop-evidence',
+          'reconciliation-no-start',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',
