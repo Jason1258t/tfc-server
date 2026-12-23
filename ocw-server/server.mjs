@@ -26,7 +26,7 @@
  *
  * Настройки — переменные окружения (см. .env.example). Запуск: node server.mjs.
  */
-import { openTaskAuthority, TASK_AUTHORITY_HEADER } from './lib/task-authority.mjs';
+import { openTaskAuthority, openTaskAuthorityPool, TASK_AUTHORITY_HEADER } from './lib/task-authority.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { createStreams } from './lib/streams.mjs';
@@ -71,7 +71,15 @@ function requirePanelWrite() {
 validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
-const taskAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_HTTP_FILE);
+const authorityPool = openTaskAuthorityPool(process.env.OCW_TASK_AUTHORITY_POOL_FILE);
+if (
+  authorityPool &&
+  (process.env.OCW_TASK_AUTHORITY_HTTP_FILE !== undefined ||
+    process.env.OCW_TASK_AUTHORITY_PEER_HTTP_FILE !== undefined ||
+    process.env.OCW_PACK_PAIRED_CONTROLLER_FILE === undefined)
+)
+  throw Error('Dynamic authority pool requires separate paired mode');
+const taskAuthority = authorityPool?.first ?? openTaskAuthority(process.env.OCW_TASK_AUTHORITY_HTTP_FILE);
 const peerAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_PEER_HTTP_FILE);
 if (
   peerAuthority &&
@@ -293,9 +301,12 @@ async function handle(req, res) {
       throw new HttpError(400, 'Неверный запрос проверки квитанции');
     if (closure && !['stopped', 'terminal', 'unused', 'never-admitted'].includes(body.kind))
       throw new HttpError(400, 'Неверный вид завершения');
-    const selectedReader =
-      body.request?.project === peerAuthority?.project && peerAuthority ? peerAuthority : taskAuthority;
-    if (selectedReader === peerAuthority && body.request?.profileId !== 'bounded-engineering-v1')
+    const selectedReader = authorityPool
+      ? authorityPool.reader(body.request?.project)
+      : body.request?.project === peerAuthority?.project && peerAuthority
+        ? peerAuthority
+        : taskAuthority;
+    if ((authorityPool || selectedReader === peerAuthority) && body.request?.profileId !== 'bounded-engineering-v1')
       throw new HttpError(403, 'Дополнительный reader допускается только для engineering');
     selectedReader.checkRequest(body);
     const result = await taskStore.readAuthority(
@@ -328,7 +339,7 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
-    if (parts[1] === 'queue' && ['commands','capabilities'].includes(parts[2])) {
+    if (parts[1] === 'queue' && ['commands', 'capabilities'].includes(parts[2])) {
       res.setHeader('Cache-Control', 'no-store');
       const result = await panelQueue(req, config, taskStore, requirePanelWrite, readJsonBody);
       res.setHeader('Task-Service-Version', 'v1');
