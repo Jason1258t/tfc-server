@@ -59,6 +59,8 @@ jobs:
           test/task-authority.test.mjs
           test/authority-closure.test.mjs
           test/paired-profile.test.mjs
+          test/engineering-provisioner.test.mjs
+          test/provisioner-reader.test.mjs
           test/task-lease-response.test.mjs
           test/task-withdraw.test.mjs
           test/panel-queue.test.mjs

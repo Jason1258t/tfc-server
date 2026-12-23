@@ -26,7 +26,8 @@
  *
  * Настройки — переменные окружения (см. .env.example). Запуск: node server.mjs.
  */
-import { openTaskAuthority, TASK_AUTHORITY_HEADER } from './lib/task-authority.mjs';
+import { provisionerReaderGuard } from './lib/provisioner-reader.mjs';
+import { openTaskAuthority, openTaskAuthorityPool, TASK_AUTHORITY_HEADER } from './lib/task-authority.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { createStreams } from './lib/streams.mjs';
@@ -71,7 +72,19 @@ function requirePanelWrite() {
 validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
-const taskAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_HTTP_FILE);
+const selectedProvisionerReader = await provisionerReaderGuard(auth, process.env.OCW_PROVISIONER_READER_ID, {
+  launcher: process.env.OCW_ADMISSION_KEY_ID,
+  controller: process.env.OCW_RECONCILIATION_KEY_ID,
+});
+const authorityPool = openTaskAuthorityPool(process.env.OCW_TASK_AUTHORITY_POOL_FILE);
+if (
+  authorityPool &&
+  (process.env.OCW_TASK_AUTHORITY_HTTP_FILE !== undefined ||
+    process.env.OCW_TASK_AUTHORITY_PEER_HTTP_FILE !== undefined ||
+    process.env.OCW_PACK_PAIRED_CONTROLLER_FILE === undefined)
+)
+  throw Error('Dynamic authority pool requires separate paired mode');
+const taskAuthority = authorityPool?.first ?? openTaskAuthority(process.env.OCW_TASK_AUTHORITY_HTTP_FILE);
 const peerAuthority = openTaskAuthority(process.env.OCW_TASK_AUTHORITY_PEER_HTTP_FILE);
 if (
   peerAuthority &&
@@ -265,6 +278,7 @@ function cors(req, res) {
 
 const transfer = artifactTransfer(taskStore, process.env.OCW_ARTIFACT_TOKEN_SHA256, config.maxBlobSize);
 async function handle(req, res) {
+  if (selectedProvisionerReader) await selectedProvisionerReader(req);
   if (Object.hasOwn(req.headers, TASK_AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
     res.setHeader('Cache-Control', 'no-store');
     if (!taskAuthority) throw new HttpError(404, 'Чтение квитанций выключено');
@@ -293,9 +307,12 @@ async function handle(req, res) {
       throw new HttpError(400, 'Неверный запрос проверки квитанции');
     if (closure && !['stopped', 'terminal', 'unused', 'never-admitted'].includes(body.kind))
       throw new HttpError(400, 'Неверный вид завершения');
-    const selectedReader =
-      body.request?.project === peerAuthority?.project && peerAuthority ? peerAuthority : taskAuthority;
-    if (selectedReader === peerAuthority && body.request?.profileId !== 'bounded-engineering-v1')
+    const selectedReader = authorityPool
+      ? authorityPool.reader(body.request?.project)
+      : body.request?.project === peerAuthority?.project && peerAuthority
+        ? peerAuthority
+        : taskAuthority;
+    if ((authorityPool || selectedReader === peerAuthority) && body.request?.profileId !== 'bounded-engineering-v1')
       throw new HttpError(403, 'Дополнительный reader допускается только для engineering');
     selectedReader.checkRequest(body);
     const result = await taskStore.readAuthority(
@@ -328,7 +345,7 @@ async function handle(req, res) {
 
   // ---------------------------------------------------------------- TaskService v1 (builtin/sqlite)
   if (parts[0] === 'tasks') {
-    if (parts[1] === 'queue' && ['commands','capabilities'].includes(parts[2])) {
+    if (parts[1] === 'queue' && ['commands', 'capabilities'].includes(parts[2])) {
       res.setHeader('Cache-Control', 'no-store');
       const result = await panelQueue(req, config, taskStore, requirePanelWrite, readJsonBody);
       res.setHeader('Task-Service-Version', 'v1');

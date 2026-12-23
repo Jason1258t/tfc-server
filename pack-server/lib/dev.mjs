@@ -1957,6 +1957,11 @@ export function openDev(
         return [200, taskFull(updateTask(id, b, by), 20)];
       }
       if (id && sub === 'checks' && method === 'POST') {
+        if (
+          db.prepare("select 1 from sqlite_master where type='table' and name='engineering_registration'").get() &&
+          db.prepare("select 1 from engineering_registration where task_id=? and state<>'released'").get(Number(id))
+        )
+          throw new HttpError(409, 'Dynamic engineering reserved');
         const t = getTask(id);
         const note = text(b.note, 'note', LIMITS.note);
         const applied = tx(() => {
@@ -2205,7 +2210,14 @@ export function openDev(
         tx,
         getTask,
         launch,
-        scopedReconciliation,
+        scopedReconciliation: {
+          reserved: (id) =>
+            Boolean(
+              scopedReconciliation?.reserved(id) ||
+              (db.prepare("select 1 from sqlite_master where type='table' and name='engineering_registration'").get() &&
+                db.prepare("select 1 from engineering_registration where task_id=? and state<>'released'").get(id)),
+            ),
+        },
         updateTask,
         reorderQueue,
         isWorker,
@@ -2216,7 +2228,7 @@ export function openDev(
       try {
         return await route(...args);
       } catch (error) {
-        if (error.code === 'ERR_SQLITE_ERROR' && error.message === 'OCW_ACTIVE_LAUNCH')
+        if (error.code === 'ERR_SQLITE_ERROR' && ['OCW_ACTIVE_LAUNCH', 'OCW_REGISTRATION_HELD'].includes(error.message))
           throw new HttpError(409, 'Запуск уже зарезервирован или не подтверждён');
         throw error;
       }

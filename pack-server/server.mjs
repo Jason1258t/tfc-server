@@ -76,6 +76,12 @@ import { openGeneratedStorage } from './lib/generated-storage.mjs';
 import { lockGeneratedRuntime } from './lib/generated-runtime.mjs';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  PROVISIONER_HEADER,
+  readProvisionerPolicy,
+  openEngineeringProvisioner,
+} from './lib/engineering-provisioner.mjs';
 import { fileURLToPath } from 'node:url';
 import { queueHeader, queuePolicy, queueCapabilities } from './lib/panel-queue.mjs';
 import { legacyOcw } from './lib/legacy-ocw.mjs';
@@ -112,12 +118,32 @@ import { openMedia } from './lib/media.mjs';
 import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
-import { loadPairedProfile, loadPairedPeer } from './lib/paired-profile.mjs';
+import { loadPairedProfile, loadPairedPeer, pairedRuntime } from './lib/paired-profile.mjs';
 import { openPairedHttp, PAIRED_HEADER } from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
 const env = process.env;
-const legacy = legacyOcw(env.TASK_PAIRED_PROFILE_FILE === undefined ? env : { PACK_OCW_LEGACY_MODE: 'closed' });
+const dynamicPolicy =
+  env.ENGINEERING_PROVISIONER_POLICY_FILE === undefined
+    ? null
+    : readProvisionerPolicy(env.ENGINEERING_PROVISIONER_POLICY_FILE);
+if (
+  dynamicPolicy &&
+  (env.TASK_PAIRED_PROFILE_FILE !== undefined ||
+    env.TASK_PAIRED_PEER_FILE !== undefined ||
+    env.TASK_AUTHORITY_HTTP_FILE !== undefined ||
+    env.TASK_AUTHORITY_PEER_HTTP_FILE !== undefined ||
+    env.TASK_ADMISSION_HTTP_FILE !== undefined ||
+    env.TASK_ADMISSION_KEY_ID !== undefined ||
+    env.DEV_RECONCILIATION_SCOPE_FILE !== undefined ||
+    env.OCW_PROXY_BASE ||
+    env.PACK_OCW_ROLLBACK_KEY_ID !== undefined ||
+    (env.PACK_OCW_LEGACY_MODE !== undefined && env.PACK_OCW_LEGACY_MODE !== 'closed'))
+)
+  throw Error('Dynamic engineering requires isolated closed legacy mode');
+const legacy = legacyOcw(
+  env.TASK_PAIRED_PROFILE_FILE === undefined && !dynamicPolicy ? env : { PACK_OCW_LEGACY_MODE: 'closed' },
+);
 const queueAccess = queuePolicy(env);
 const config = {
   port: Number(env.PORT ?? 8788),
@@ -167,10 +193,14 @@ const authorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_HTTP_FILE);
 const peerAuthorityHttp = openAuthorityHttp(env.TASK_AUTHORITY_PEER_HTTP_FILE);
 const engineeringPeer = peer?.request.profileId === 'bounded-engineering-v1';
 if (engineeringPeer) {
-  if (!peerAuthorityHttp || !authorityHttp || authorityHttp.project !== pairedProfile.request.project ||
-      peerAuthorityHttp.project !== peer.request.project ||
-      peerAuthorityHttp.principal.id !== authorityHttp.principal.id ||
-      peerAuthorityHttp.tokenSha256 !== authorityHttp.tokenSha256)
+  if (
+    !peerAuthorityHttp ||
+    !authorityHttp ||
+    authorityHttp.project !== pairedProfile.request.project ||
+    peerAuthorityHttp.project !== peer.request.project ||
+    peerAuthorityHttp.principal.id !== authorityHttp.principal.id ||
+    peerAuthorityHttp.tokenSha256 !== authorityHttp.tokenSha256
+  )
     throw Error('Нужны адресные файлы чтения для обоих проектов engineering');
 } else if (peerAuthorityHttp) throw Error('Дополнительный reader допускается только для engineering');
 const admissionHttp =
@@ -194,13 +224,37 @@ if (authorityHttp && config.ocwProxyBase)
 if (env.DEV_RECONCILIATION_SCOPE_FILE && config.ocwProxyBase)
   throw new Error('Scoped reconciliation requires the canonical Pack task and snapshot store');
 const scopedReconciliation = openScopedReconciliation(env.DEV_RECONCILIATION_SCOPE_FILE, config.dataDir);
-const openProfile = (profile) =>
+if (dynamicPolicy) {
+  const principals = [dynamicPolicy.provisioner, dynamicPolicy.authority, ...Object.values(dynamicPolicy.roles)];
+  const ids = (await keys.list()).map((k) => k.id);
+  for (const p of principals)
+    if (
+      ids.includes(p.id) ||
+      (p.tokenSha256 && ((await keys.hasHash(p.tokenSha256)) || p.tokenSha256 === env.PACK_PANEL_QUEUE_TOKEN_SHA256))
+    )
+      throw Error('Dynamic roles require separate credentials');
+}
+let registry, registryDb;
+const dynamicDevs = new Map();
+const openProfile = (profile, dynamicRow) =>
   openDev(config.dataDir, {
     protectedTaskIds: [pairedProfile, peer].filter(Boolean).map((p) => p.raw.scope.taskId),
     legacy,
-    admissionPrincipal: pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
+    admissionPrincipal:
+      profile?.raw.roles.admission.id ?? pairedProfile?.raw.roles.admission.id ?? env.TASK_ADMISSION_KEY_ID,
     ...profile?.options,
-    authorityReceiptPrincipal: authorityHttp?.principal.id,
+    ...(dynamicRow && {
+      verifyAdmissionExclusion: (binding) => {
+        if (binding.phase) registry.assertReady(binding.start.devId, binding.start.claimIdentity);
+        const proof = profile.options.verifyAdmissionExclusion(binding);
+        if (!binding.phase) return proof;
+        const row = registry.assertReady(binding.start.devId, binding.start.claimIdentity);
+        if (!proof || proof.exclusive !== true || proof.binding !== binding)
+          throw new HttpError(409, 'Dynamic admission held');
+        return { ...proof, validUntil: Math.min(proof.validUntil, row.expires_at) };
+      },
+    }),
+    authorityReceiptPrincipal: authorityHttp?.principal.id ?? dynamicPolicy?.authority.id,
     ...(scopedReconciliation && {
       scopedReconciliation,
       verifyReconciliationAuthority: scopedReconciliation.verifyAuthority,
@@ -217,6 +271,43 @@ const openProfile = (profile) =>
 const dev = openProfile(pairedProfile);
 const peerDev = peer && openProfile(peer);
 const isPeer = (id) => Boolean(peer && String(peer.raw.scope.taskId) === id);
+function runtimeFor(row, { handshake = false } = {}) {
+  if (dynamicDevs.has(row.admission_id) && !handshake) return dynamicDevs.get(row.admission_id);
+  const p = registry.profileForRow(row),
+    profile = pairedRuntime(p, { handshake });
+  const old = dynamicDevs.get(row.admission_id);
+  if (old) {
+    old.dev.sessions.close();
+    old.dev.close();
+    dynamicDevs.delete(row.admission_id);
+  }
+  const entry = { profile, http: openPairedHttp(profile), dev: openProfile(profile, row) };
+  dynamicDevs.set(row.admission_id, entry);
+  return entry;
+}
+if (dynamicPolicy) {
+  registryDb = new DatabaseSync(path.join(config.dataDir, 'dev.db'));
+  registryDb.exec('pragma busy_timeout=1000');
+  registry = openEngineeringProvisioner(registryDb, dynamicPolicy, {
+    activateProfile: (p) => {
+      const row = registry.activeByTask(p.raw.scope.taskId);
+      if (!row || row.admission_id !== p.raw.bridge.admissionId) throw new HttpError(409, 'Dynamic profile held');
+      runtimeFor(row, { handshake: true });
+    },
+  });
+  // Old active static claims must be recovered under their original role
+  // composition, never silently replaced by a dynamic registration.
+  if (
+    registryDb.prepare("select 1 from sqlite_master where type='table' and name='ordinary_launch'").get() &&
+    registryDb
+      .prepare(
+        "select 1 from ordinary_launch l where l.closed is null and not exists(select 1 from engineering_registration r where r.claim=l.claim and r.state='ready')",
+      )
+      .get()
+  )
+    throw Error('Outstanding old launch requires original recovery');
+  for (const project of Object.keys(dynamicPolicy.authority.files)) registry.reader(project);
+}
 const taskDev = (id) => (isPeer(id) ? peerDev : dev);
 const reports = openReports(config.dataDir, {
   maxTotal: Number(env.REPORTS_MAX_BYTES ?? 5 * 1024 ** 3),
@@ -625,9 +716,40 @@ async function devFileRoute(req, res, [kind, id, sub, more], who) {
 }
 
 async function handle(req, res) {
+  if (Object.hasOwn(req.headers, PROVISIONER_HEADER) || req.url?.startsWith('/task-provisioner/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!registry) throw new HttpError(404, 'Dynamic engineering disabled');
+    if (
+      [
+        'authorization',
+        ADMISSION_HEADER,
+        AUTHORITY_HEADER,
+        PAIRED_HEADER,
+        SCOPED_HEADER,
+        DAILY_REPORT_AUTH_HEADER,
+        queueHeader,
+        'x-firebase-appcheck',
+      ].some((h) => Object.hasOwn(req.headers, h))
+    )
+      throw new HttpError(403, 'Mixed authorities');
+    const action = registry.authorize(req);
+    const body = await readJsonBody(req, 65536);
+    const result = registry[action](body);
+    if (action === 'release') {
+      const old = dynamicDevs.get(result.admissionId);
+      if (old) {
+        old.dev.sessions.close();
+        old.dev.close();
+        dynamicDevs.delete(result.admissionId);
+      }
+    }
+    return json(res, 200, result);
+  }
+  if ((req.headers.authorization ?? '').startsWith('Bearer tfcv_'))
+    throw new HttpError(403, 'Dedicated provisioner entry required');
   if (Object.hasOwn(req.headers, PAIRED_HEADER) || req.url?.startsWith('/task-paired/')) {
     res.setHeader('Cache-Control', 'no-store');
-    if (!pairedHttp) throw new HttpError(404, 'Выбранный независимый профиль выключен');
+    if (!pairedHttp && !registry) throw new HttpError(404, 'Выбранный независимый профиль выключен');
     if (
       [
         'authorization',
@@ -640,6 +762,33 @@ async function handle(req, res) {
       ].some((h) => Object.hasOwn(req.headers, h))
     )
       throw new HttpError(403, 'Смешанные полномочия');
+    if (registry) {
+      if (req.url === '/task-paired/v1/worker/reconciliation-capability') {
+        const ready = registry.activeRows().filter((r) => r.state === 'ready');
+        if (!ready.length) throw new HttpError(409, 'No ready engineering registration');
+        let result;
+        for (const row of ready) {
+          const entry = runtimeFor(row);
+          const { parts, params, who } = entry.http.authorize(req);
+          const [status, value] = await entry.dev.route('GET', parts, params, null, who);
+          if (status !== 200 || (result && JSON.stringify(result) !== JSON.stringify(value)))
+            throw new HttpError(409, 'Dynamic capabilities differ');
+          result = value;
+        }
+        return json(res, 200, result);
+      }
+      const m = /^\/task-paired\/v1\/tasks\/([1-9]\d*)\/([a-z-]+)(?:\?.*)?$/.exec(req.url);
+      const row = m && registry.activeByTask(Number(m[1]));
+      if (!row || (row.state !== 'ready' && m[2] !== 'reconciliation-no-start'))
+        throw new HttpError(409, 'Dynamic profile held');
+      if (m[2] === 'reconcile-launch') registry.assertReady(row.task_id, row.claim);
+      const entry = runtimeFor(row);
+      const { parts, params, post, who } = entry.http.authorize(req);
+      const body = post ? await readJsonBody(req, 16384) : null;
+      if (post) entry.http.checkBody(body, who);
+      const [status, result] = await entry.dev.route(post ? 'POST' : 'GET', parts, params, body, who);
+      return json(res, status, result);
+    }
     const http = isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1]) ? peerHttp : pairedHttp;
     const { parts, params, post, who } = http.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
@@ -660,7 +809,7 @@ async function handle(req, res) {
 
   if (Object.hasOwn(req.headers, AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
     res.setHeader('Cache-Control', 'no-store');
-    if (!authorityHttp) throw new HttpError(404, 'Чтение квитанций выключено');
+    if (!authorityHttp && !registry) throw new HttpError(404, 'Чтение квитанций выключено');
     if (
       [
         'authorization',
@@ -672,7 +821,19 @@ async function handle(req, res) {
       ].some((h) => Object.hasOwn(req.headers, h))
     )
       throw new HttpError(403, 'Смешанные полномочия');
-    const reader = (engineeringPeer && isPeer(/^\/task-authority\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])) ? peerAuthorityHttp : authorityHttp;
+    if (registry) {
+      const first = registry.reader(Object.keys(dynamicPolicy.authority.files)[0]);
+      const { parts, params, post } = first.authorize(req);
+      const body = post ? await readJsonBody(req, 16384) : null;
+      if (post) registry.reader(body?.request?.project); // exact approved project, same authority credential
+      const [status, result] = await dev.route(post ? 'POST' : 'GET', parts, params, body, first.principal);
+      registry.reader(result?.verifiedRequest?.project ?? result?.startReceipt?.project).checkResult(result);
+      return json(res, status, result);
+    }
+    const reader =
+      engineeringPeer && isPeer(/^\/task-authority\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])
+        ? peerAuthorityHttp
+        : authorityHttp;
     const { parts, params, post } = reader.authorize(req);
     const body = post ? await readJsonBody(req, 16384) : null;
     const [status, result] = await taskDev(parts[1]).route(
@@ -705,10 +866,39 @@ async function handle(req, res) {
   }
   // Отдельный вход до обычной авторизации, сверки, прокси и нормализации пути.
   if (Object.hasOwn(req.headers, ADMISSION_HEADER) || req.url?.startsWith('/task-admission/')) {
-    if (!admissionHttp) throw new HttpError(404, 'Служебный допуск выключен');
-    if (['authorization', SCOPED_HEADER, DAILY_REPORT_AUTH_HEADER].some((h) => Object.hasOwn(req.headers, h)))
+    if (!admissionHttp && !registry) throw new HttpError(404, 'Служебный допуск выключен');
+    if (
+      [
+        'authorization',
+        SCOPED_HEADER,
+        DAILY_REPORT_AUTH_HEADER,
+        ...(registry ? [PAIRED_HEADER, AUTHORITY_HEADER, queueHeader, 'x-firebase-appcheck'] : []),
+      ].some((h) => Object.hasOwn(req.headers, h))
+    )
       throw new HttpError(403, 'Ключ допуска нельзя совмещать с другими ключами');
-    const scopedAdmission = (engineeringPeer && isPeer(/^\/task-admission\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])) ? peer.admission : admissionHttp;
+    if (registry) {
+      const m = /^\/task-admission\/v1\/tasks\/([1-9]\d*)\/(start-admitted|admitted-receipt)$/.exec(req.url);
+      const row = m && registry.activeByTask(Number(m[1]));
+      if (!row || row.state !== 'ready') throw new HttpError(409, 'Dynamic admission held');
+      if (m[2] === 'start-admitted') registry.assertReady(row.task_id, row.claim);
+      const entry = runtimeFor(row),
+        scopedAdmission = entry.profile.admission;
+      const parts = scopedAdmission.authorize(req),
+        body = await readJsonBody(req, 16384);
+      scopedAdmission.checkBody(body);
+      const [status, result] = await entry.dev.route(
+        'POST',
+        parts,
+        new URLSearchParams(),
+        body,
+        scopedAdmission.principal,
+      );
+      return json(res, status, result);
+    }
+    const scopedAdmission =
+      engineeringPeer && isPeer(/^\/task-admission\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1])
+        ? peer.admission
+        : admissionHttp;
     const parts = scopedAdmission.authorize(req);
     const body = await readJsonBody(req, 16384);
     scopedAdmission.checkBody(body);
@@ -1420,6 +1610,11 @@ for (const sig of ['SIGINT', 'SIGTERM'])
     const drained = jobs.drain();
     media.close();
     dev.sessions.close();
+    for (const entry of dynamicDevs.values()) {
+      entry.dev.sessions.close();
+      entry.dev.close();
+    }
+    registryDb?.close();
     const closed = new Promise((resolve) => server.close(resolve));
     await drained;
     console.log('Все задания завершены; останавливаю сервер');

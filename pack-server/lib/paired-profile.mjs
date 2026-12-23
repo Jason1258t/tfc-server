@@ -233,8 +233,14 @@ export function loadPairedProfile(env) {
     (env.TASK_ADMISSION_HTTP_FILE !== undefined && env.TASK_ADMISSION_HTTP_FILE !== c.raw.admissionFile)
   )
     fail();
+  return pairedRuntime(c);
+}
+// Existing static mode always handshakes. A persisted dynamic registration can
+// re-open for historical/recovery reads without requiring a healthy bridge;
+// every actual start/consume still runs the independent phase proof.
+export function pairedRuntime(c, { handshake = true } = {}) {
   const bridge = Object.freeze(createPairedBridge(c));
-  bridge.handshake();
+  if (handshake) bridge.handshake();
   const authorize = (who) => who?.via === 'key' && who.role === 'worker' && who.id === c.raw.roles.controller.id;
   return Object.freeze({
     ...c,

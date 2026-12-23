@@ -231,6 +231,25 @@ export function admittedStart(
       blockedReasonFor(t.id)
     )
       throw new HttpError(409, 'Допуск истёк или постановка изменилась');
+    const dynamic =
+      db.prepare("select 1 from sqlite_master where type='table' and name='engineering_registration'").get() &&
+      db.prepare("select * from engineering_registration where task_id=? and state<>'released'").get(t.id);
+    if (dynamic) {
+      if (
+        dynamic.state !== 'ready' ||
+        dynamic.expires_at <= Date.now() ||
+        dynamic.claim !== claimIdentity ||
+        dynamic.invocation !== b.invocation ||
+        dynamic.queue_id !== queueId ||
+        dynamic.generation !== generation ||
+        dynamic.attempt !== attempt ||
+        dynamic.expected_rev !== expectedRev ||
+        dynamic.executor_id !== executorId ||
+        profileId !== engineeringProfile
+      )
+        throw new HttpError(409, 'Dynamic admission held');
+      db.prepare('insert into engineering_registration_start_marker values(?,?)').run(t.id, claimIdentity);
+    }
     const by = 'ocworker';
     checks.migrate(t);
     setStatus(t, 'doing', by, now, { assignee: by, ...(branch !== undefined && { branch }) });
@@ -262,6 +281,11 @@ export function admittedStart(
         expiresAt,
       });
     }
+    if (dynamic)
+      db.prepare('delete from engineering_registration_start_marker where task_id=? and claim=?').run(
+        t.id,
+        claimIdentity,
+      );
     return result;
   }, true);
 }
