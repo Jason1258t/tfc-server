@@ -21,11 +21,18 @@ export function openAutonomousEngineeringLifecycle({
   pair,
   readStartReceipt,
   fence,
+  readControl,
   exclude,
   approveCheck,
   addNote,
 }) {
-  if (!policy?.engineeringScope || !pair || typeof approveCheck !== 'function' || typeof exclude !== 'function')
+  if (
+    !policy?.engineeringScope ||
+    !pair ||
+    typeof approveCheck !== 'function' ||
+    typeof exclude !== 'function' ||
+    typeof readControl !== 'function'
+  )
     return null;
   db.exec(`create table if not exists engineering_lifecycle_report(
     claim text primary key, invocation text unique not null, completion text unique not null,
@@ -98,8 +105,8 @@ export function openAutonomousEngineeringLifecycle({
         !admission ||
         !control ||
         control.principal !== who.id ||
-        control.revoked_at !== null ||
-        control.completion_id !== null
+        control.completion_id !== null ||
+        (control.revoked_at !== null && readControl(Number(id), who, b.claimIdentity).state !== 'stop-pending')
       )
         deny();
       // Verify fresh independent physical exclusion but do not consume the

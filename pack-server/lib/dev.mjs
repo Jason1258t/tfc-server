@@ -1073,6 +1073,7 @@ export function openDev(
       pair,
       readStartReceipt,
       fence: attemptReconciliation.fence,
+      readControl: attemptReconciliation.orderedControl?.read,
       exclude: exclusionSource,
       approveCheck,
       addNote: q.addNote,

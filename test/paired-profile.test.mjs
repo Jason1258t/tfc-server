@@ -846,19 +846,6 @@ function registerCase(
           const artifact = { sourceCommit: r.engineeringScope.sourceCommit, changes: [] },
             digest = hash(JSON.stringify(artifact));
           const completionId = randomUUID();
-          fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
-          const report = await call(path + 'reconciliation-report', 'controller', {
-            claimIdentity: r.claimIdentity,
-            invocation: r.invocation,
-            completionId,
-            artifact: digest,
-          });
-          assert.equal(report.status, 200, await report.clone().text());
-          const { reportId } = await report.json();
-          const fence = (await (await call(path + 'reconciliation-fence?claimIdentity=' + r.claimIdentity)).json())
-            .fence;
-          const binding = { principal: roles.controller.id, start, completionId, fence, reportId };
-          fs.writeFileSync(faultFile, '{}');
           const revoked = await call(path + 'reconciliation-revoke', 'controller', {
             claimIdentity: r.claimIdentity,
             queueId: r.queueId,
@@ -868,6 +855,22 @@ function registerCase(
           });
           assert.equal(revoked.status, 200, await revoked.clone().text());
           assert.equal((await revoked.json()).control.state, 'stop-pending');
+          const reportBody = {
+            claimIdentity: r.claimIdentity,
+            invocation: r.invocation,
+            completionId,
+            artifact: digest,
+          };
+          fs.writeFileSync(faultFile, '{}');
+          assert.equal((await call(path + 'reconciliation-report', 'controller', reportBody)).status, 409);
+          fs.writeFileSync(faultFile, JSON.stringify({ drained: true }));
+          const report = await call(path + 'reconciliation-report', 'controller', reportBody);
+          assert.equal(report.status, 200, await report.clone().text());
+          const { reportId } = await report.json();
+          const fence = (await (await call(path + 'reconciliation-fence?claimIdentity=' + r.claimIdentity)).json())
+            .fence;
+          const binding = { principal: roles.controller.id, start, completionId, fence, reportId };
+          fs.writeFileSync(faultFile, '{}');
           const issuedAt = Date.now(),
             validUntil = issuedAt + 30000,
             outcome = 'failed';
