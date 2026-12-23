@@ -26,6 +26,7 @@
  *
  * Настройки — переменные окружения (см. .env.example). Запуск: node server.mjs.
  */
+import { provisionerReaderGuard } from './lib/provisioner-reader.mjs';
 import { openTaskAuthority, openTaskAuthorityPool, TASK_AUTHORITY_HEADER } from './lib/task-authority.mjs';
 import http from 'node:http';
 import https from 'node:https';
@@ -71,6 +72,10 @@ function requirePanelWrite() {
 validateAdapterStorage(config);
 
 const auth = openAuth(config.dataDir, { roles: config.roles });
+const selectedProvisionerReader = await provisionerReaderGuard(auth, process.env.OCW_PROVISIONER_READER_ID, {
+  launcher: process.env.OCW_ADMISSION_KEY_ID,
+  controller: process.env.OCW_RECONCILIATION_KEY_ID,
+});
 const authorityPool = openTaskAuthorityPool(process.env.OCW_TASK_AUTHORITY_POOL_FILE);
 if (
   authorityPool &&
@@ -273,6 +278,7 @@ function cors(req, res) {
 
 const transfer = artifactTransfer(taskStore, process.env.OCW_ARTIFACT_TOKEN_SHA256, config.maxBlobSize);
 async function handle(req, res) {
+  if (selectedProvisionerReader) await selectedProvisionerReader(req);
   if (Object.hasOwn(req.headers, TASK_AUTHORITY_HEADER) || req.url?.startsWith('/task-authority/')) {
     res.setHeader('Cache-Control', 'no-store');
     if (!taskAuthority) throw new HttpError(404, 'Чтение квитанций выключено');
