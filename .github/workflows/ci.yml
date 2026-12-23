@@ -53,6 +53,7 @@ jobs:
           test/executor-control.test.mjs
           test/ocw-safe-start.test.mjs
           test/task-admission.test.mjs
+          test/task-store-routing.test.mjs
           test/task-admission-http.test.mjs
           test/authority-http.test.mjs
           test/task-authority.test.mjs

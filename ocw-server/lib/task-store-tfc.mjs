@@ -70,7 +70,9 @@ function taskFromTfcRow(r, workspace, project) {
     kind: r.kind ?? 'feature',
     area: r.area ?? null,
     priority: Number(r.priority ?? 1),
-    project: r.project ?? project ?? null,
+    // The adapter project in TaskRef is a source namespace, not a repository route.
+    project: r.project ?? null,
+    ...(typeof r.blockedReason === 'string' && r.blockedReason ? { blockedReason: r.blockedReason } : {}),
     executor: r.assignee ?? null,
     state: TFC_TO_TASK_STATE[r.status] ?? 'open',
     rev: Number(r.rev ?? 1),
@@ -183,11 +185,13 @@ export function openTaskStoreTfc(config = {}) {
     // id — TaskRef tfc:workspace/project:externalId
     const ref = parseTaskRef(id);
     if (!ref) return null;
-    if (!parseExternalId(ref.externalId)) return null;
-    const full = await tfcRequest('/dev/tasks/' + encodeURIComponent(ref.externalId));
+    const numeric = parseExternalId(ref.externalId);
+    if (!Number.isSafeInteger(numeric) || numeric < 1 || id !== `tfc:${workspace}/${project}:${numeric}`) return null;
+    const full = await tfcRequest('/dev/tasks/' + numeric);
     const row = full?.task;
     if (!row) return null;
-    const task = taskFromTfcRow(row, ref.workspace ?? workspace, ref.project ?? project);
+    if (row.id !== numeric) throw new HttpError(409, 'Ответ не соответствует адресу задачи');
+    const task = taskFromTfcRow(row, workspace, project);
     // подтягиваем чек-лист/документы/артефакты из полного ответа, если pack-server отдаёт
 
     if (full) {
