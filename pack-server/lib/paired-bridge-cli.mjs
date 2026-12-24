@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { parsePairedProfile, readPairedTlsFile, pairedHash } from './paired-profile.mjs';
 import { pairedBridgeTarget } from './paired-bridge-client.mjs';
 
+const transient = new Set(['ETIMEDOUT','ECONNRESET','EPIPE','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH','ECONNREFUSED']);
+let terminal = false;
 try {
   if (process.argv.length !== 5 || !['handshake', 'attest', 'exclude'].includes(process.argv[3])) throw Error();
   const config = parsePairedProfile(process.argv[2]),
@@ -27,6 +29,9 @@ try {
     !isDeepStrictEqual(request.target, pairedBridgeTarget(config))
   )
     throw Error();
+  terminal = config.request.profileId === 'bounded-engineering-v1' &&
+    (operation === 'attest' ? JSON.parse(request.data.message)?.[2] === 'terminal' :
+      operation === 'exclude' && request.data.binding?.phase === undefined);
   const bridge = config.raw.bridge,
     url = new URL('/ocw-paired-authority/v1/' + operation, bridge.origin),
     input = Buffer.from(JSON.stringify(request));
@@ -60,7 +65,7 @@ try {
         });
         res.on('error', () => reject(Error()));
         res.on('end', () => {
-          if (res.statusCode !== 200) return reject(Error());
+          if (res.statusCode !== 200) return reject(Object.assign(Error(),{code:res.statusCode>=500 && res.statusCode<600?'ETIMEDOUT':undefined}));
           try {
             resolve(JSON.parse(Buffer.concat(out).toString('utf8')));
           } catch {
@@ -69,13 +74,13 @@ try {
         });
       },
     );
-    const timer = setTimeout(() => req.destroy(Error()), 2500);
+    const timer = setTimeout(() => req.destroy(Object.assign(Error(),{code:'ETIMEDOUT'})), terminal ? 4500 : 2500);
     req.once('close', () => clearTimeout(timer));
-    req.on('error', () => reject(Error()));
+    req.on('error', reject);
     req.end(input);
   });
   process.stdout.write(JSON.stringify(result));
-} catch {
+} catch (error) {
   process.stderr.write('Независимый bridge недоступен\n');
-  process.exitCode = 1;
+  process.exitCode = terminal && transient.has(error?.code) ? 2 : 1;
 }

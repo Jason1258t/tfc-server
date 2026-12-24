@@ -157,11 +157,12 @@ export function admissionPair({ db, admission, policy, keys, attest, exclude }) 
         valid(first, message, pair.controller) &&
         valid(observer, message, pair.witness) &&
         Date.now() >= issued &&
-        Date.now() < issued + 5000 &&
+        Date.now() < issued + (!phase && policy.engineeringScope ? 10000 : 5000) &&
         write.run(start.claimIdentity, phase ?? 'terminal', owner, message, pair.controller, pair.witness).changes === 1
       )
         return;
-    } catch {
+    } catch (error) {
+      if (!phase && policy.engineeringScope && error?.status===503) throw error;
       /* Нет подтверждения. */
     }
     deny();

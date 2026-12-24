@@ -652,6 +652,7 @@ export function openTaskStoreTfc(config = {}) {
           'reconciliation-no-start',
           'reconciliation-report',
           'reconciliation-check-signed',
+          'reconciliation-accepted-recovery',
         ].includes(op.action)
       )
         throw new HttpError(403, 'Нужен парный контроллер');

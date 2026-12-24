@@ -7,6 +7,7 @@ import { canonicalReceiptJson } from './authority-consume-receipt.mjs';
 import { validateAuthorityRequest } from './verified-consume-receipt.mjs';
 import { admissionDigest } from './task-admission.mjs';
 import { reconciliationIntentDigest } from './attempt-reconciliation.mjs';
+import { verifyEngineeringAcceptedRecovery } from './engineering-accepted-recovery.mjs';
 const hash = (x) => createHash('sha256').update(x).digest('hex');
 const pos = (x) => Number.isSafeInteger(x) && x > 0;
 const uuid = (x) => typeof x === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
@@ -57,10 +58,13 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
         claimDigest: control.claim_digest,
       });
     }
+    const recovery = kind==='terminal' && scope.length===19 && pos(control.revoked_at) &&
+      db.prepare("select 1 from sqlite_master where type='table' and name='ordinary_engineering_accepted_recovery'").get()
+      ? db.prepare('select * from ordinary_engineering_accepted_recovery where claim=?').get(request.claimIdentity) : null;
     if (
       kind === 'stopped'
         ? launch.closed !== 'stopped' || !pos(control.revoked_at) || terminal
-        : launch.closed !== 'committed' || control.revoked_at !== null || !terminal
+        : launch.closed !== 'committed' || (control.revoked_at !== null && !recovery) || !terminal
     )
       deny();
     const rows = db.prepare('select * from ordinary_evidence where claim=?').all(request.claimIdentity);
@@ -219,6 +223,18 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
     )
       deny();
     const proof = { pair: proofs, evidence };
+    if (recovery) {
+      if (!accepted || kind!=='terminal' || scope.length!==19 || recovery.claim!==start.claimIdentity ||
+          recovery.completion!==binding.completionId || recovery.task_id!==id || recovery.revoked_at!==control.revoked_at ||
+          recovery.recorded_at!==terminal.recorded_at ||
+          [controller,witness].some(r=>r.issuedAt>control.revoked_at || r.validUntil<=control.revoked_at)) deny();
+      const operatorKey=createPublicKey({key:Buffer.from(scope[14],'base64'),type:'spki',format:'der'});
+      const effectKey=createPublicKey({key:Buffer.from(scope[16],'base64'),type:'spki',format:'der'});
+      verifyEngineeringAcceptedRecovery({scope:JSON.parse(recovery.scope),operatorSignature:recovery.operator_signature,
+        effectSignature:recovery.effect_signature},{operatorKey,effectKey,binding,witness,engineeringScope:scope[18],
+        control,at:recovery.recorded_at});
+      proof.acceptedRecovery=recovery;
+    }
     if (
       kind === 'stopped' &&
       scope.length === 19 &&

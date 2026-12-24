@@ -7,7 +7,7 @@ const maxBody = 65536;
 const route =
   /^\/task-provisioner\/v1\/(stage|register|activate|read|pins|release)$/;
 const lifecycleRoute =
-  /^\/tasks\/tfc%3Apack%2Fpack%3A[1-9]\d{0,14}\/reconciliation-(report|check-signed)$/;
+  /^\/tasks\/tfc%3Apack%2Fpack%3A[1-9]\d{0,14}\/reconciliation-(report|check-signed|accepted-recovery)$/;
 const lifecycleBearer = /^Bearer ocw_[A-Za-z0-9_-]{43}$/;
 const bearer = /^Bearer tfcv_[A-Za-z0-9_-]{43}$/;
 function reply(
