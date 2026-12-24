@@ -14,8 +14,20 @@ export function planGeneratedRetention({
     if (!id) return;
     reasons.set(id, [...(reasons.get(id) ?? []), reason]);
   };
+  const validHistory =
+    Array.isArray(history) &&
+    history.every(
+      (entry) =>
+        entry !== null &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        typeof entry.id === 'string' &&
+        entry.id.trim().length > 0,
+    );
   protect(current, 'current');
-  protect(history?.findLast((entry) => entry.id && entry.id !== current)?.id, 'activation-rollback');
+  if (validHistory) {
+    protect(history.findLast((entry) => entry.id !== current)?.id, 'activation-rollback');
+  }
   pinned.forEach((id) => protect(id, 'pinned'));
   inputs.forEach((id) => protect(id, 'active-or-queued-input'));
   const ids = new Set();
@@ -34,7 +46,7 @@ export function planGeneratedRetention({
   }
   recent.forEach((id) => protect(id, 'recent'));
   const globalHold =
-    !referencesComplete || !current || !Array.isArray(history) || !history.some((e) => e.id !== current);
+    !referencesComplete || !current || !validHistory || !history.some((e) => e.id !== current);
   const entries = builds
     .map((b) => {
       const holds = [...(reasons.get(b.id) ?? [])];
