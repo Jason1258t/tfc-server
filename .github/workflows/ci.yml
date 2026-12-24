@@ -60,6 +60,7 @@ jobs:
           test/authority-closure.test.mjs
           test/paired-profile.test.mjs
           test/engineering-provisioner.test.mjs
+          test/engineering-size.test.mjs
           test/provisioner-reader.test.mjs
           test/provisioner-private-ingress.test.mjs
           test/task-lease-response.test.mjs

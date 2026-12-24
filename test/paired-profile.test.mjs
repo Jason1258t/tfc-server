@@ -1035,7 +1035,8 @@ function registerCase(
             const before = execFileSync('git', ['-C', repo, 'show', source + ':example.mjs'], {
               encoding: 'utf8',
             });
-            const content = 'export const value = ' + (id + 1) + ';\n';
+            // Exercise a real >32 KiB engineering artifact through signed HTTP, store and independent readback.
+            const content = 'export const value = ' + (id + 1) + ';\n/*' + 'x'.repeat(52 * 1024) + '*/\n';
             git(repo, ['switch', '-c', r.branch]);
             fs.writeFileSync(join(repo, 'example.mjs'), content);
             git(repo, ['add', 'example.mjs']);
@@ -1252,6 +1253,10 @@ function registerCase(
               artifact,
               effect,
             };
+            assert.equal(
+              (await call(path + 'reconciliation-evidence', 'controller', envelope('controller', { released: true, exclusiveTerminal: true, padding: 'x'.repeat(17000) }))).status,
+              409,
+            );
             assert.equal((await call(path + 'reconciliation-evidence', 'controller', controller)).status, 200);
             for (const bad of [
               { ...witness, effect: undefined },

@@ -1,4 +1,4 @@
-import { engineeringCheck, engineeringCheckWindowMs, validEngineeringTerminal } from './engineering-scope.mjs';
+import { engineeringCheck, engineeringCheckWindowMs, evidencePayloadLimit, validEngineeringTerminal } from './engineering-scope.mjs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
@@ -77,7 +77,7 @@ export function readAuthorityClosureReceipt(db, id, kind, body, who) {
         row.completion !== body.completionId ||
         row.invocation !== request.invocation ||
         typeof row.payload !== 'string' ||
-        Buffer.byteLength(row.payload) > 16384 ||
+        Buffer.byteLength(row.payload) > evidencePayloadLimit(scope.length === 19 && scope[18], role) ||
         !(row.signature instanceof Uint8Array) ||
         row.signature.length !== 64
       )

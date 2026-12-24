@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
 import { verify } from 'node:crypto';
 import { checkPinnedAcceptance } from './ordinary-check-approval.mjs';
-import { validEngineeringTerminal } from './engineering-scope.mjs';
+import { evidencePayloadLimit, validEngineeringTerminal } from './engineering-scope.mjs';
 import { ordinaryTerminalVerifier } from './ordinary-terminal-proof.mjs';
 
 const roles = ['controller', 'witness'];
@@ -33,7 +33,7 @@ export function openOrdinaryEvidence(db, { controller, witness }, engineeringSco
     if (
       !roles.includes(role) ||
       typeof payload !== 'string' ||
-      Buffer.byteLength(payload) > 16384 ||
+      Buffer.byteLength(payload) > evidencePayloadLimit(engineeringScope, role) ||
       !(signature instanceof Uint8Array) ||
       signature.length !== 64 ||
       !verify(null, Buffer.from(payload), keys[role], signature)

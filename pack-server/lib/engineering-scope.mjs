@@ -4,6 +4,18 @@ import { isDeepStrictEqual } from 'node:util';
 export const engineeringProfile = 'bounded-engineering-v1';
 export const engineeringCheck = 'ordinary-engineering-check-v1';
 export const engineeringCheckWindowMs = 90000;
+export const ENGINEERING_FILE_BYTES = 64 * 1024;
+export const ENGINEERING_TOTAL_BYTES = 192 * 1024;
+export const ENGINEERING_DOCUMENT_BYTES = 512 * 1024;
+export const ENGINEERING_EVIDENCE_PAYLOAD_BYTES = 1280 * 1024;
+export const ENGINEERING_EVIDENCE_BYTES = 2 * 1024 * 1024;
+export const evidencePayloadLimit = (scope, role) =>
+  scope && role === 'witness' ? ENGINEERING_EVIDENCE_PAYLOAD_BYTES : 16384;
+export const pairedBodyLimit = (profile, action) =>
+  profile?.request.profileId === engineeringProfile &&
+  ['reconciliation-evidence', 'reconciliation-stop-evidence'].includes(action)
+    ? ENGINEERING_EVIDENCE_BYTES
+    : 16384;
 const exact = (v, keys) =>
   v && typeof v === 'object' && !Array.isArray(v) && isDeepStrictEqual(Object.keys(v).sort(), [...keys].sort());
 const sha1 = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
@@ -77,16 +89,17 @@ export function validEngineeringEffect(effect, scope, digest) {
     effect.artifactSha256 === digest,
   );
 }
-export function engineeringArtifactDigest(artifact, scope) {
+export function engineeringArtifactDigest(artifact, scope, { allowEmpty = false } = {}) {
   if (
     !exact(artifact, ['sourceCommit', 'changes']) ||
     artifact.sourceCommit !== scope.sourceCommit ||
     !Array.isArray(artifact.changes) ||
-    artifact.changes.length < 1 ||
-    artifact.changes.length > 16
+    (!allowEmpty && artifact.changes.length < 1) ||
+    artifact.changes.length > 6
   )
     return null;
   const paths = new Set();
+  let total = 0;
   for (const change of artifact.changes) {
     if (
       !exact(change, ['file', 'before', 'after', 'content']) ||
@@ -98,15 +111,25 @@ export function engineeringArtifactDigest(artifact, scope) {
       !sha256(change.after) ||
       change.before === change.after ||
       typeof change.content !== 'string' ||
+      Buffer.byteLength(change.content) > ENGINEERING_FILE_BYTES ||
+      (total += Buffer.byteLength(change.content)) > ENGINEERING_TOTAL_BYTES ||
       createHash('sha256').update(change.content).digest('hex') !== change.after
     )
       return null;
     paths.add(change.file);
   }
-  return createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+  const serialized = JSON.stringify(artifact);
+  return Buffer.byteLength(serialized) <= ENGINEERING_DOCUMENT_BYTES
+    ? createHash('sha256').update(serialized).digest('hex')
+    : null;
 }
 export function validEngineeringTerminal(record, scope) {
-  if (record.outcome !== 'success') return record.noIrreversibleEffect === true && record.effect === undefined;
+  if (record.outcome !== 'success')
+    return (
+      record.noIrreversibleEffect === true &&
+      record.effect === undefined &&
+      engineeringArtifactDigest(record.artifact, scope, { allowEmpty: true }) !== null
+    );
   const digest = engineeringArtifactDigest(record.artifact, scope);
   return (
     record.noIrreversibleEffect === false &&
