@@ -18,7 +18,7 @@ test('canonical TFC references remain source-namespaced; exact projects and bloc
       'POST',
       ['tasks'],
       new URLSearchParams(),
-      { title: 'fixture task', ...(project && { project }), status: 'queued' },
+      { title: 'fixture task', ...(project && { project }), status: 'queued', ...(project === 'repo-one' && { checklist: [{text:'Verify result',done:false}] }) },
       admin,
     );
     return result.task.id;
@@ -62,6 +62,11 @@ test('canonical TFC references remain source-namespaced; exact projects and bloc
     ['tfc:pack/pack:' + b, 'repo-two'],
     ['tfc:pack/pack:' + c, null],
   ]);
+  assert.equal(requests, 1, 'queue checklist comes from the same authoritative list row');
+  assert.deepEqual(rows[0].checklist, [{id:'0',text:'Verify result',done:false,order:0}]);
+  assert.deepEqual((await store.getTask(rows[0].id)).checklist, rows[0].checklist);
+  assert.deepEqual(rows[1].checklist, []);
+  assert.deepEqual(rows[2].checklist, []);
   assert.equal(rows[0].blockedReason, undefined);
   assert.match(rows[1].blockedReason, new RegExp('#' + a));
   assert.equal((await store.getTask(rows[1].id)).blockedReason, rows[1].blockedReason);
