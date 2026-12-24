@@ -950,6 +950,7 @@ function registerCase(
           const returned = await getTask();
           assert.equal(returned.task.status, 'todo');
           assert.equal(returned.task.assignee ?? null, null);
+          assert.equal(returned.task.queuedAt, null);
           assert.equal(returned.task.rev, start.committedRev + 1);
           assert.equal(returned.task.queueGeneration, start.generation);
           assert.equal(returned.notes.filter((n) => n.text === 'doing → todo').length, 1);
@@ -959,11 +960,15 @@ function registerCase(
           const replay = await call(path + 'reconciliation-stop-evidence', 'controller', witness);
           assert.deepEqual(await replay.json(), ack);
           assert.equal((await getTask()).task.rev, start.committedRev + 1);
+          assert.equal((await getTask()).task.queuedAt, null);
           await stop();
           const restarted = await bootPairedProfileFixture(dataDir, file, authorityFile, peerFile, peerAuthorityFile);
           t.after(restarted.stop);
           const recovered = openTaskStoreTfc({ ...transport, packBase: restarted.origin, admissionTokenFile });
           assert.deepEqual(await recovered.readAuthority(pair[0].ref, 'stopped', r, completionId), closure);
+          const afterRestart = await fetch(restarted.origin + '/dev/tasks/1', { headers: { authorization: 'Bearer fixture-admin' } });
+          assert.equal(afterRestart.status, 200);
+          assert.equal((await afterRestart.json()).task.queuedAt, null);
           return;
         }
         if (engineering) {

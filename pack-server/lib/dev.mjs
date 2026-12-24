@@ -983,11 +983,14 @@ export function openDev(
         denied();
       const now = Date.now();
       if (!Number.isSafeInteger(evidenceValidUntil) || evidenceValidUntil <= now) denied();
-      setStatus(task, 'todo', start.holder, now, { assignee: null });
+      // The released attempt's queue position is no longer active. Keep the
+      // immutable admission/closure history, but expose a genuinely open card.
+      setStatus(task, 'todo', start.holder, now, { assignee: null, queued_at: null });
       const after = getTask(start.devId);
       if (
         after.status !== 'todo' ||
         after.assignee !== null ||
+        after.queued_at !== null ||
         after.rev !== start.committedRev + 1 ||
         after.queue_generation !== start.generation ||
         after.project !== start.project
