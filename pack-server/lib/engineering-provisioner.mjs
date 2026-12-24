@@ -12,6 +12,7 @@ import { readNeverAdmitted } from './ordinary-no-start-fence.mjs';
 import { parsePairedProfile, pairedExecutionPins } from './paired-profile.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openAuthorityHttp } from './authority-http.mjs';
+import { validEngineeringRetryBudget, checkEngineeringRetryHistory } from './engineering-retry-budget.mjs';
 
 export const PROVISIONER_HEADER = 'x-ocw-provisioner';
 const deny = (status = 409) => {
@@ -235,6 +236,7 @@ function checkCandidate(c, policy, at) {
     r = validateAuthorityRequest({ schema: 1, request: c.request }),
     p = c.profile;
   const has = Object.hasOwn(i ?? {}, 'providerRoute');
+  const retry = Object.hasOwn(i ?? {}, 'retryBudget');
   const fields = [
     'key',
     'version',
@@ -261,7 +263,8 @@ function checkCandidate(c, policy, at) {
     'expiresAt',
   ];
   if (
-    !exact(i, [...fields, ...(has ? ['providerRoute'] : [])]) ||
+    !exact(i, [...fields, ...(has ? ['providerRoute'] : []), ...(retry ? ['retryBudget'] : [])]) ||
+    (retry && !validEngineeringRetryBudget(i.retryBudget, i.generation)) ||
     !exact(a, ['id', 'project', 'devId', 'generation', 'attempt', 'version', 'expiresAt']) ||
     i.version !== policy.projectPolicy.revision ||
     i.policySha256 !== hash(policy.projectPolicy) ||
@@ -528,6 +531,17 @@ export function openEngineeringProvisioner(
       deny();
     return p;
   }
+  function assertRetryBudget(i) {
+    const previous = db.prepare('select * from engineering_registration where task_id=? and generation<? order by generation,attempt').all(i.devId, i.generation);
+    checkEngineeringRetryHistory(i, previous, (row) => {
+      const body = { schema: 1, request: row.saved.request, completionId: row.release.completionId };
+      const who = { via: 'key', role: 'authority', id: policy.authority.id };
+      const proof = row.release.kind === 'never-admitted'
+        ? readNeverAdmitted(db, i.devId, body, who)
+        : readAuthorityClosureReceipt(db, i.devId, row.release.kind, body, who);
+      return proof.closureReceiptSha256;
+    });
+  }
   function register(body) {
     const v = signed(body, ['schema', 'candidate', 'profileSha256']);
     return registerValue(v);
@@ -549,6 +563,7 @@ export function openEngineeringProvisioner(
       }
       if (i.expiresAt <= now()) deny();
       assertCard(i, p);
+      assertRetryBudget(i);
       for (const row of db.prepare("select * from engineering_registration where state<>'released'").all()) {
         const other = currentProfile(row);
         if (
@@ -627,6 +642,7 @@ export function openEngineeringProvisioner(
       return response(previous, true);
     }
     const { a, i, r } = checkCandidate(candidate, policy, now());
+    assertRetryBudget(i);
     // Paths and credentials never come from the HTTP body. Only Pack's private
     // service account can create a stage. Native public pins are signed by the
     // preapproved root provisioner; activation still requires the live bridge.
@@ -740,7 +756,9 @@ export function openEngineeringProvisioner(
         fresh.policy_sha !== policyHash
       )
         deny();
-      assertCard(JSON.parse(fresh.candidate).input, p);
+      const input = JSON.parse(fresh.candidate).input;
+      assertCard(input, p);
+      assertRetryBudget(input);
       const n = db
         .prepare(
           "update engineering_registration set state='ready',readiness_sha=?,activated_at=? where admission_id=? and state='registered'",
