@@ -119,6 +119,7 @@ import { openUpdates } from './lib/updates.mjs';
 import { HttpError, SHA256_RE } from './lib/util.mjs';
 import { openAuthorityHttp, AUTHORITY_HEADER } from './lib/authority-http.mjs';
 import { loadPairedProfile, loadPairedPeer, pairedRuntime } from './lib/paired-profile.mjs';
+import { pairedBodyLimit } from './lib/engineering-scope.mjs';
 import { openPairedHttp, PAIRED_HEADER } from './lib/paired-http.mjs';
 import { proxyDev } from './lib/ocw-proxy.mjs';
 
@@ -784,14 +785,15 @@ async function handle(req, res) {
       if (m[2] === 'reconcile-launch') registry.assertReady(row.task_id, row.claim);
       const entry = runtimeFor(row);
       const { parts, params, post, who } = entry.http.authorize(req);
-      const body = post ? await readJsonBody(req, 16384) : null;
+      const body = post ? await readJsonBody(req, pairedBodyLimit(entry.profile, parts[2])) : null;
       if (post) entry.http.checkBody(body, who, parts);
       const [status, result] = await entry.dev.route(post ? 'POST' : 'GET', parts, params, body, who);
       return json(res, status, result);
     }
-    const http = isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1]) ? peerHttp : pairedHttp;
+    const usePeer = isPeer(/^\/task-paired\/v1\/tasks\/([1-9]\d*)\//.exec(req.url)?.[1]);
+    const http = usePeer ? peerHttp : pairedHttp;
     const { parts, params, post, who } = http.authorize(req);
-    const body = post ? await readJsonBody(req, 16384) : null;
+    const body = post ? await readJsonBody(req, pairedBodyLimit(usePeer ? peer : pairedProfile, parts[2])) : null;
     if (post) http.checkBody(body, who, parts);
     const method = post ? 'POST' : 'GET';
     const [status, result] = await taskDev(parts[1]).route(method, parts, params, body, who);
