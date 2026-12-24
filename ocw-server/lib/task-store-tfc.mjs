@@ -227,7 +227,14 @@ export function openTaskStoreTfc(config = {}) {
         ).toString(),
     );
     const rows = Array.isArray(data && data.tasks) ? data.tasks : [];
-    let list = rows.map((r) => taskFromTfcRow(r, workspace, project));
+    let list = rows.map((r) => {
+      const task = taskFromTfcRow(r, workspace, project);
+      // Pack already returns authoritative current checklist data in this row.
+      // A signed queued origin pins the same projection as GET /tasks/:ref;
+      // losing it here makes correct engineering admission fail closed.
+      if (state === 'queued' && task.state === 'queued') task.checklist = tfcChecksToChecklist(r.checklist);
+      return task;
+    });
     if (state !== undefined) list = list.filter((t) => t.state === state);
     if (prj !== undefined) list = list.filter((t) => t.project === prj);
     if (executor !== undefined) list = list.filter((t) => t.executor === executor);
