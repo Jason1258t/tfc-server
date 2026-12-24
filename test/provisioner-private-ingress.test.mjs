@@ -204,6 +204,11 @@ test("private TLS ingress exact path/method/peer/header/host and bounded transpo
     }),
     { status: 200, body: { schema: 1 } },
   );
-  assert.equal(lifecycleCount, 2);
+  const recovery=lifecycle.replace("report","accepted-recovery");
+  assert.equal((await call(s,{path:recovery,auth:false})).status,401);
+  assert.equal((await call(s,{path:recovery,headers:controller})).status,403);
+  assert.equal((await call(s,{path:recovery+"?x=1",auth:false,headers:controller})).status,404);
+  assert.deepEqual(await call(s,{path:recovery,auth:false,headers:controller}),{status:200,body:{schema:1}});
+  assert.equal(lifecycleCount, 3);
   assert.equal(count, 1);
 });

@@ -78,6 +78,28 @@ export function openOrdinaryEvidence(db, { controller, witness }, engineeringSco
       earliestStatement: Math.min(controllerRecord.issuedAt, witness.issuedAt),
     };
   }
+  function verifiedAcceptedRecovery(binding, control) {
+    // At revocation the original immutable acceptance had to be fresh. Later
+    // recovery requires new independent effect/physical proof; this read does
+    // not refresh or rewrite the old signatures.
+    if (!engineeringScope || !Number.isSafeInteger(control.revoked_at)) invalid();
+    const records = {};
+    for (const role of roles) {
+      const row = get.get(binding.completionId, role);
+      if (!row) invalid();
+      const record = decode(role,row.payload,row.signature,true);
+      if (record.issuedAt > control.revoked_at || record.validUntil <= control.revoked_at) invalid();
+      records[role] = record;
+    }
+    const proof = ordinaryTerminalVerifier(
+      () => records.controller, () => records.witness,
+      (b,r) => validEngineeringTerminal(r,engineeringScope), () => control.revoked_at,
+    )(binding);
+    if (proof?.kind !== 'accepted' || proof.deliverySatisfied !== true) invalid();
+    checkPinnedAcceptance(db, keys, binding, records.witness);
+    return { ...proof, invocation:records.witness.invocation,
+      earliestStatement:Math.min(records.controller.issuedAt,records.witness.issuedAt), witness:records.witness };
+  }
   function append(role, payload, signature) {
     const record = decode(role, payload, signature);
     const id = record.binding.completionId;
@@ -177,6 +199,7 @@ export function openOrdinaryEvidence(db, { controller, witness }, engineeringSco
   }
   return {
     append,
+    verifiedAcceptedRecovery,
     publishStopped,
     // Вызывается внутри BEGIN IMMEDIATE после сверки действующей квитанции запуска.
     publish({ source, payload, signature }, principal, start, fence) {

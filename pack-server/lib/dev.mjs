@@ -18,6 +18,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { openAutonomousEngineeringLifecycle } from './engineering-autonomous-lifecycle.mjs';
 import { openPinnedOrdinaryCheck, commitPinnedChecklist } from './ordinary-check-approval.mjs';
+import { verifyEngineeringAcceptedRecovery } from './engineering-accepted-recovery.mjs';
 import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openLinks } from './dev-links.mjs';
@@ -1042,6 +1043,18 @@ export function openDev(
             return proof;
           }
         : undefined,
+    verifyRecoveredAuthority: pair && ordinaryCheckPolicy?.engineeringScope && evidence
+      ? (binding,control,fresh,commit) => {
+        const proof=evidence.verifiedAcceptedRecovery(binding,control);
+        verifyEngineeringAcceptedRecovery(fresh,{operatorKey:ordinaryCheckPolicy.operatorKey,
+          effectKey:ordinaryEvidenceKeys.witness,binding,witness:proof.witness,
+          engineeringScope:ordinaryCheckPolicy.engineeringScope,control});
+        if (commit) {
+          launch.commit(binding,proof);
+          commitPinnedChecklist(db,ordinaryCheckPolicy,getTask(binding.start.devId));
+        }
+        return proof;
+      } : undefined,
     verifyAdmissionExclusion,
     launchRevocation: launch.revocation,
     pairOwner: pair?.owner,
@@ -1297,6 +1310,10 @@ export function openDev(
       ![...params].length
     )
       return [200, { receipt: attemptReconciliation.reconcile(devId, who, b) }];
+    if (action === 'reconciliation-accepted-recovery' && method === 'POST' && ![...params].length) {
+      if (!attemptReconciliation.recoverAccepted) throw notFound();
+      return [200,{receipt:attemptReconciliation.recoverAccepted(devId,who,b)}];
+    }
     if (action === 'reconcile-receipt' && method === 'GET' && one('completionId'))
       return [200, { receipt: attemptReconciliation.read(devId, who, params.get('completionId')) }];
     throw notFound();
@@ -1823,6 +1840,7 @@ export function openDev(
           'reconciliation-no-start',
           'reconciliation-report',
           'reconciliation-check-signed',
+          'reconciliation-accepted-recovery',
           'reconciliation-arm',
           'reconciliation-revoke',
           'reconcile-attempt-ordered',
@@ -1872,6 +1890,7 @@ export function openDev(
           'reconciliation-no-start',
           'reconciliation-report',
           'reconciliation-check-signed',
+          'reconciliation-accepted-recovery',
           'reconciliation-fence',
           'reconcile-attempt',
           'reconcile-attempt-ordered',

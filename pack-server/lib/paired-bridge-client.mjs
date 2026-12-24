@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, verify } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { HttpError } from './util.mjs';
 import { admissionDigest } from './task-admission.mjs';
 const protocol = 'ocw-paired-authority/v1';
 const exact = (v, k) =>
@@ -95,7 +96,7 @@ function binding(c, b, phase) {
 }
 export function createPairedBridge(c) {
   const target = pairedBridgeTarget(c);
-  const exchange = (operation, data) => {
+  const exchange = (operation, data, terminal = false) => {
     const request = { protocol, operation, nonce: randomUUID(), target, data };
     const input = JSON.stringify(request);
     if (Buffer.byteLength(input) > 16384) fail();
@@ -110,12 +111,13 @@ export function createPairedBridge(c) {
       {
         input,
         encoding: 'utf8',
-        timeout: 3500,
+        timeout: terminal ? 6000 : 3500,
         maxBuffer: 32768,
         env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
         windowsHide: true,
       },
     );
+    if (terminal && (child.status === 2 || child.error?.code === 'ETIMEDOUT')) throw new HttpError(503,'Engineering terminal bridge transport unknown');
     if (child.error || child.status !== 0) fail();
     let response;
     try {
@@ -159,11 +161,11 @@ export function createPairedBridge(c) {
         !['start', 'consume', 'terminal'].includes(parts[2]) ||
         !Number.isSafeInteger(parts[4]) ||
         parts[4] > Date.now() ||
-        parts[4] < Date.now() - 5000
+        parts[4] < Date.now() - (parts[2]==='terminal' && c.request.profileId==='bounded-engineering-v1' ? 10000 : 5000)
       )
         fail();
       binding(c, parts[3], parts[2]);
-      const body = exchange('attest', { message });
+      const body = exchange('attest', { message }, parts[2] === 'terminal' && c.request.profileId==='bounded-engineering-v1');
       if (!exact(body, ['controllerSignature', 'observerSignature', 'rootHold'])) fail();
       hold(c, body.rootHold, parts[2]);
       const signatures = {};
@@ -188,7 +190,7 @@ export function createPairedBridge(c) {
       if (!Object.isFrozen(value) || !Object.isFrozen(value.start)) fail();
       const phase = value.phase ?? 'terminal';
       binding(c, value, phase);
-      const body = exchange('exclude', { binding: value });
+      const body = exchange('exclude', { binding: value }, phase === 'terminal' && c.request.profileId==='bounded-engineering-v1');
       if (!exact(body, ['rootHold'])) fail();
       const validUntil = hold(c, body.rootHold, phase);
       return phase === 'terminal' ? true : { binding: value, exclusive: true, validUntil };

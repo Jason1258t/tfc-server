@@ -1,5 +1,6 @@
 // Internal persistence stage for #1048. No HTTP registration or production authority.
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
 import { isWorkerKey } from './dev-worker.mjs';
 
@@ -74,6 +75,7 @@ export function openAttemptReconciliation({
   setStatus,
   getFreshSnapshot,
   verifyAuthority,
+  verifyRecoveredAuthority,
   verifyAdmissionExclusion,
   launchRevocation,
   pairOwner,
@@ -86,6 +88,14 @@ export function openAttemptReconciliation({
   if (typeof verifyAuthority !== 'function') return null;
   db.exec(SCHEMA);
   if (orderedControl) db.exec(CONTROL_SCHEMA);
+  if (orderedControl && pairOwner && typeof verifyRecoveredAuthority==='function') db.exec(`create table if not exists ordinary_engineering_accepted_recovery(
+    claim text primary key, completion text unique not null, task_id integer not null,
+    revoked_at integer not null, scope text not null, operator_signature text not null,
+    effect_signature text not null, recorded_at integer not null);
+    create trigger if not exists ordinary_accepted_recovery_immutable_update before update on ordinary_engineering_accepted_recovery
+      begin select raise(abort,'OCW_ACCEPTED_RECOVERY_IMMUTABLE'); end;
+    create trigger if not exists ordinary_accepted_recovery_immutable_delete before delete on ordinary_engineering_accepted_recovery
+      begin select raise(abort,'OCW_ACCEPTED_RECOVERY_IMMUTABLE'); end;`);
   const controlStored = db.prepare(
     "select 1 from sqlite_master where name='worker_reconcile_control' and type='table'",
   );
@@ -331,6 +341,49 @@ export function openAttemptReconciliation({
       return read(id, who, b.completionId);
     }, true);
   }
+  function recoverAccepted(id,who,body) {
+    if (!orderedControl || !pairOwner || typeof verifyRecoveredAuthority!=='function') throw missing();
+    const {scope,operatorSignature,effectSignature,...b}=body??{};
+    checked(id,who,b,true);
+    const payloadDigest=reconciliationIntentDigest(id,b);
+    return tx(()=>{
+      const previous=getReceipt.get(who.id,b.completionId);
+      const old=db.prepare('select * from ordinary_engineering_accepted_recovery where claim=?').get(b.claimIdentity);
+      if (previous) {
+        if (!old || previous.task_id!==id || previous.payload_digest!==payloadDigest ||
+            !isDeepStrictEqual(JSON.parse(old.scope),scope) || old.operator_signature!==operatorSignature || old.effect_signature!==effectSignature)
+          throw conflict();
+        return publicReceipt(previous);
+      }
+      if (old || getAttemptReceipt.get(id,b.claimIdentity)) throw conflict();
+      const control=guard(id,who,b);
+      if (!control || !pos(control.revoked_at) || control.completion_id!==b.completionId || control.intent_digest!==payloadDigest) throw conflict();
+      const {task,startReceipt}=matchCurrent(id,who,b);
+      const state=postClaimState(task);
+      if (state.fence!==b.fence || !state.report) throw conflict();
+      const binding=Object.freeze({principal:who.id,start:Object.freeze({...startReceipt}),completionId:b.completionId,
+        fence:b.fence,reportId:state.report.id});
+      const admission=db.prepare('select digest,state_version from task_admissions where task_id=? and identity=?').get(id,b.claimIdentity);
+      if (!admission || typeof verifyAdmissionExclusion!=='function') throw conflict();
+      const fresh={scope,operatorSignature,effectSignature};
+      // Validate fresh signatures and the original acceptance before contacting
+      // independent physical custody. Final commit rechecks both under same tx.
+      verifyRecoveredAuthority(binding,control,fresh,false);
+      if (verifyAdmissionExclusion(Object.freeze({principal:who.id,start:Object.freeze({...startReceipt}),
+          completionId:b.completionId,fence:b.fence,admissionDigest:admission.digest,stateVersion:admission.state_version}))!==true)
+        throw conflict();
+      const proof=verifyRecoveredAuthority(binding,control,fresh,true);
+      if (proof?.kind!=='accepted' || proof.deliverySatisfied!==true || proof.reportId!==state.report.id ||
+          !checks.view(task).checklist.every(x=>x.done===true)) throw conflict();
+      const now=Date.now();
+      if (scope.validUntil<=now) throw conflict();
+      db.prepare('insert into ordinary_engineering_accepted_recovery values(?,?,?,?,?,?,?,?)').run(
+        b.claimIdentity,b.completionId,id,control.revoked_at,JSON.stringify(scope),operatorSignature,effectSignature,now);
+      setStatus(task,'review',startReceipt.holder,now);
+      putReceipt.run(who.id,b.completionId,payloadDigest,id,b.claimIdentity,getTask(id).rev,'review',now);
+      return read(id,who,b.completionId);
+    },true);
+  }
   // Только внутри внешней транзакции stop-evidence; исторический ACK не читает новую карточку.
   function stopBinding(id, who, binding, historical = false) {
     const start = binding?.start;
@@ -374,6 +427,7 @@ export function openAttemptReconciliation({
   return {
     fence,
     reconcile,
+    ...(orderedControl && pairOwner && typeof verifyRecoveredAuthority==='function' && {recoverAccepted}),
     read,
     ...(orderedControl && { orderedControl: { arm, revoke, read: readControl, enroll, stopBinding } }),
   };

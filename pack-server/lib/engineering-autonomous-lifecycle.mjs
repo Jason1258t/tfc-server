@@ -207,6 +207,7 @@ export function openAutonomousEngineeringLifecycle({
         'reconciliation-stop-evidence',
         'reconciliation-arm',
         'reconcile-attempt-ordered',
+        'reconciliation-accepted-recovery',
       ].includes(action)
     )
       return;

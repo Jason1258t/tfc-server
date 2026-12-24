@@ -1288,11 +1288,35 @@ function registerCase(
               );
             const armed = await call(path + 'reconciliation-arm', 'controller', intent);
             assert.equal(armed.status, 200, await armed.clone().text());
-            const done = await call(path + 'reconcile-attempt-ordered', 'controller', intent);
+            let done, repeat;
+            if (i===0) {
+              const {fence: _f,completionId:_c,...claim}=intent;
+              const revoked=await call(path+'reconciliation-revoke','controller',claim);
+              assert.equal(revoked.status,200,await revoked.clone().text());
+              assert.equal((await revoked.json()).control.state,'stop-pending');
+              assert.equal((await call(path+'reconcile-attempt-ordered','controller',intent)).status,409);
+              const issuedAt=Date.now(),fresh={schema:1,kind:'engineering-accepted-recovery-v1',binding,
+                invocation:r.invocation,artifactSha256:digest,effect,issuedAt,validUntil:issuedAt+90000};
+              const recovery=(scope)=>({...intent,scope,
+                operatorSignature:sign(null,Buffer.from(canonicalReceiptJson(scope)),roleKeys.operator.privateKey).toString('base64'),
+                effectSignature:sign(null,Buffer.from(canonicalReceiptJson(scope)),roleKeys.effectAuthority.privateKey).toString('base64')});
+              for(const bad of [{...recovery(fresh),effectSignature:'A'.repeat(88)},
+                recovery({...fresh,effect:{...effect,destinationRef:'refs/heads/main'}}),
+                recovery({...fresh,validUntil:issuedAt+90001}),
+                recovery({...fresh,binding:{...binding,reportId:reportId+1}})])
+                assert.equal((await call(path+'reconciliation-accepted-recovery','controller',bad)).status,409);
+              assert.equal((await call(path+'reconciliation-accepted-recovery','operator',recovery(fresh))).status,403);
+              assert.equal((await directCall(pair[i].ref,'reconciliation-accepted-recovery',recovery(fresh),ordinarySite.key)).status,403);
+              done=await directCall(pair[i].ref,'reconciliation-accepted-recovery',recovery(fresh));
+              assert.equal(done.status,200,await done.clone().text());
+              repeat=await call(path+'reconciliation-accepted-recovery','controller',recovery(fresh));
+            } else {
+              done=await call(path + 'reconcile-attempt-ordered', 'controller', intent);
+              repeat=await call(path + 'reconcile-attempt-ordered', 'controller', intent);
+            }
             assert.equal(done.status, 200, await done.clone().text());
             const terminal = await done.json();
             assert.equal(terminal.receipt.status, 'review');
-            const repeat = await call(path + 'reconcile-attempt-ordered', 'controller', intent);
             assert.deepEqual(await repeat.json(), terminal);
             const closure = await taskStore.readAuthority(pair[i].ref, 'terminal', r, completionId);
             assert.equal(closure.kind, 'terminal');

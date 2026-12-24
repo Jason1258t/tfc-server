@@ -22,6 +22,7 @@ const writes = new Set([
   'reconciliation-no-start',
   'reconciliation-report',
   'reconciliation-check-signed',
+          'reconciliation-accepted-recovery',
   'reconciliation-arm',
   'reconciliation-revoke',
   'reconcile-attempt-ordered',
