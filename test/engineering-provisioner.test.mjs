@@ -14,7 +14,7 @@ const hash = (x) => createHash('sha256').update(canonicalReceiptJson(x)).digest(
 const h = (x) => createHash('sha256').update(x).digest('hex');
 const pem = (k) => k.publicKey.export({ format: 'pem', type: 'spki' });
 const admin = { id: 'fixture-admin', role: 'admin', via: 'key', name: 'admin' };
-test('signed dynamic engineering registration CAS, activation and expiry hold (real canonical SQLite)', async (t) => {
+for (const schema of [1, 2]) test(`signed dynamic engineering registration CAS v${schema} (real canonical SQLite)`, async (t) => {
   const freeDeadline = Date.parse('2026-12-31T10:00:00Z');
   const httpMode = process.platform === 'linux' && process.getuid() === 0 && Date.now() < freeDeadline - 600000;
   const dir = fs.realpathSync(fs.mkdtempSync(join(httpMode ? '/run' : tmpdir(), 'engineering-provisioner-')));
@@ -27,7 +27,7 @@ test('signed dynamic engineering registration CAS, activation and expiry hold (r
       'POST',
       ['tasks'],
       new URLSearchParams(),
-      { title: 'fixture', project, status: 'queued', checklist: ['Verify'] },
+      { title: 'fixture', project, status: 'queued', checklist: ['Verify'], ...(schema === 2 ? { body: 'Fixture body\nOCW profile: work' } : {}) },
       admin,
     );
     tasks.push(result.task);
@@ -74,21 +74,22 @@ test('signed dynamic engineering registration CAS, activation and expiry hold (r
     freeUntil: routeA.freeUntil,
   };
   const projectPolicy = {
-    schema: 1,
+    schema,
     revision: 1,
     registrySha256: 'a'.repeat(64),
     projects: projects.map((id) => ({
       id,
       repository: 'fixture/' + id,
       sourceRef: 'refs/heads/main',
-      allowedFiles: ['src/a.mjs'],
-      checks: [{ id: 'unit', tests: ['test/a.mjs'], expectedNames: ['works'] }],
+      allowedFiles: schema === 2 ? ['src/a.mjs','src/b.mjs'] : ['src/a.mjs'],
+      checks: [...(schema === 2 ? [{ id: 'other', tests: ['test/b.mjs'], expectedNames: ['other'] }] : []), { id: 'unit', tests: ['test/a.mjs'], expectedNames: ['works'] }],
       routes: [routeA, routeB].map(({ executorId, modelId, networkProfile }) => ({
         executorId,
         modelId,
         networkProfile,
       })),
       leaseMs: 300000,
+      ...(schema === 2 ? { profiles:[{ id:'work', files:['src/a.mjs'], checkIds:['unit'], routes:[routeA,routeB].map(({executorId,modelId,networkProfile})=>({executorId,modelId,networkProfile})) }] } : {}),
     })),
   };
   const cert = join(dir, 'cert.pem'),
@@ -192,7 +193,8 @@ test('signed dynamic engineering registration CAS, activation and expiry hold (r
       repository: project.repository,
       sourceCommit: 'c'.repeat(40),
       files: ['src/a.mjs'],
-      checks: project.checks,
+      checks: schema === 2 ? project.checks.filter((c)=>c.id === 'unit') : project.checks,
+      ...(schema === 2 ? {taskProfile:'work',criterionSha256:h('Verify'),taskCardSha256:hash({body:task.body,checklist:[{id:'0',text:'Verify',done:false,order:0}]})}: {}),
       executorId: route.executorId,
       gatewayId: route.gatewayId,
       modelId: route.modelId,
@@ -367,6 +369,22 @@ test('signed dynamic engineering registration CAS, activation and expiry hold (r
     const x = structuredClone(a);
     mutate(x);
     assert.throws(() => provisioner.stage(reg(x)), { status: 409 });
+  }
+  if (schema === 2) {
+    for (const mutate of [
+      (x) => x.candidate.input.taskProfile = 'unknown',
+      (x) => x.candidate.input.criterionSha256 = 'f'.repeat(64),
+      (x) => x.candidate.input.taskCardSha256 = 'f'.repeat(64),
+      (x) => x.candidate.input.checks = projectPolicy.projects[0].checks,
+      (x) => x.candidate.input.files = ['src/b.mjs'],
+    ]) {
+      const x = structuredClone(a);
+      mutate(x);
+      assert.throws(() => provisioner.stage(reg(x)), { status: 409 });
+    }
+    db.prepare('update tasks set body=? where id=?').run('Fixture body\nOCW profile: work\nOCW profile: unknown', tasks[0].id);
+    assert.throws(() => provisioner.stage(reg(a)), { status: 409 });
+    db.prepare('update tasks set body=? where id=?').run(tasks[0].body, tasks[0].id);
   }
   const receipt = provisioner.stage(reg(a));
   assert.equal(receipt.state, 'registered');

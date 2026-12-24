@@ -42,7 +42,7 @@ function key(pem) {
 function validateProjectPolicy(p) {
   if (
     !exact(p, ['schema', 'revision', 'registrySha256', 'projects']) ||
-    p.schema !== 1 ||
+    ![1, 2].includes(p.schema) ||
     !pos(p.revision) ||
     !hex(p.registrySha256) ||
     !Array.isArray(p.projects) ||
@@ -53,7 +53,7 @@ function validateProjectPolicy(p) {
     deny();
   for (const x of p.projects) {
     if (
-      !exact(x, ['id', 'repository', 'sourceRef', 'allowedFiles', 'checks', 'routes', 'leaseMs']) ||
+      !exact(x, ['id', 'repository', 'sourceRef', 'allowedFiles', 'checks', 'routes', 'leaseMs', ...(p.schema === 2 ? ['profiles'] : [])]) ||
       !slug(x.id) ||
       typeof x.repository !== 'string' ||
       !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(x.repository) ||
@@ -93,6 +93,19 @@ function validateProjectPolicy(p) {
       x.leaseMs > 900000
     )
       deny();
+    if (p.schema === 2 && (
+      !Array.isArray(x.profiles) || !x.profiles.length || x.profiles.length > 128 ||
+      !unique(x.profiles.map((profile) => profile?.id)) ||
+      x.profiles.some((profile) =>
+        !exact(profile, ['id', 'files', 'checkIds', 'routes']) || !slug(profile.id) ||
+        !sorted(profile.files) || profile.files.length > 6 || !profile.files.every((f) => x.allowedFiles.includes(f)) ||
+        !sorted(profile.checkIds) || !profile.checkIds.every((id) => x.checks.some((ch) => ch.id === id)) ||
+        profile.checkIds.every((id) => ['syntax', 'node-syntax-only', 'syntax-only'].includes(id)) ||
+        !Array.isArray(profile.routes) || !profile.routes.length ||
+        !unique(profile.routes.map((r) => canonicalReceiptJson(r))) ||
+        !profile.routes.every((r) => x.routes.some((approved) => isDeepStrictEqual(approved, r)))
+      )
+    )) deny();
   }
 }
 export function validateProvisionerPolicy(c) {
@@ -235,6 +248,7 @@ function checkCandidate(c, policy, at) {
     r = validateAuthorityRequest({ schema: 1, request: c.request }),
     p = c.profile;
   const has = Object.hasOwn(i ?? {}, 'providerRoute');
+  const named = policy.projectPolicy.schema === 2;
   const fields = [
     'key',
     'version',
@@ -261,7 +275,8 @@ function checkCandidate(c, policy, at) {
     'expiresAt',
   ];
   if (
-    !exact(i, [...fields, ...(has ? ['providerRoute'] : [])]) ||
+    !exact(i, [...fields, ...(has ? ['providerRoute'] : []), ...(named ? ['taskProfile', 'criterionSha256', 'taskCardSha256'] : [])]) ||
+    (named && (!slug(i.taskProfile) || !hex(i.criterionSha256) || !hex(i.taskCardSha256))) ||
     !exact(a, ['id', 'project', 'devId', 'generation', 'attempt', 'version', 'expiresAt']) ||
     i.version !== policy.projectPolicy.revision ||
     i.policySha256 !== hash(policy.projectPolicy) ||
@@ -292,6 +307,9 @@ function checkCandidate(c, policy, at) {
   )
     deny();
   const project = policy.projectPolicy.projects.find((x) => x.id === i.project);
+  const selected = named ? project?.profiles.find((x) => x.id === i.taskProfile) : null;
+  const checks = named ? project?.checks.filter((x) => selected?.checkIds.includes(x.id)) : project?.checks;
+  const routes = named ? selected?.routes : project?.routes;
   const route = policy.routeBindings.find(
     (x) => x.executorId === i.executorId && x.modelId === i.modelId && x.networkProfile === i.networkProfile,
   );
@@ -302,8 +320,9 @@ function checkCandidate(c, policy, at) {
     !sorted(i.files) ||
     i.files.length > 6 ||
     !i.files.every((f) => project.allowedFiles.includes(f)) ||
-    !isDeepStrictEqual(i.checks, project.checks) ||
-    !project.routes.some(
+    (named && (!selected || !isDeepStrictEqual(i.files, selected.files))) ||
+    !isDeepStrictEqual(i.checks, checks) ||
+    !routes?.some(
       (x) => x.executorId === i.executorId && x.modelId === i.modelId && x.networkProfile === i.networkProfile,
     ) ||
     route.gatewayId !== i.gatewayId ||
@@ -451,12 +470,18 @@ export function openEngineeringProvisioner(
     )
       deny();
     if (t.checklist !== '[]' && t.checklist !== '') deny();
-    pinnedChecklist(
-      p.policy.criterion,
-      db
-        .prepare('select num,text,done from checks where task_id=? and removed_at is null order by position,num')
-        .all(i.devId),
-    );
+    const items = db
+      .prepare('select num,text,done from checks where task_id=? and removed_at is null order by position,num')
+      .all(i.devId);
+    pinnedChecklist(p.policy.criterion, items);
+    if (policy.projectPolicy.schema === 2) {
+      const profileLines = typeof t.body === 'string'
+        ? t.body.split(/\r?\n/).filter((line) => /^OCW profile:/.test(line)) : [];
+      if (profileLines.length !== 1 || profileLines[0] !== 'OCW profile: ' + i.taskProfile || items.length !== 1) deny();
+      const checklist = items.map((item, index) => ({ id: String(index), text: item.text, done: Boolean(item.done), order: index }));
+      if (createHash('sha256').update(items[0].text).digest('hex') !== i.criterionSha256 ||
+          hash({ body: t.body, checklist }) !== i.taskCardSha256) deny();
+    }
   }
   function profileFor(c, sha, at = now()) {
     const { a, i, r } = checkCandidate(c, policy, at);
