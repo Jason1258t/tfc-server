@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 const maxBody = 65536;
 const route =
-  /^\/task-provisioner\/v1\/(stage|register|activate|read|pins|release)$/;
+  /^\/task-provisioner\/v1\/(stage|register|activate|read|pins|release|retry)$/;
 const lifecycleRoute =
   /^\/tasks\/tfc%3Apack%2Fpack%3A[1-9]\d{0,14}\/reconciliation-(report|check-signed|accepted-recovery)$/;
 const lifecycleBearer = /^Bearer ocw_[A-Za-z0-9_-]{43}$/;

@@ -62,6 +62,7 @@ jobs:
           test/engineering-provisioner.test.mjs
           test/engineering-size.test.mjs
           test/engineering-retry-budget.test.mjs
+          test/engineering-auto-retry.test.mjs
           test/provisioner-reader.test.mjs
           test/provisioner-private-ingress.test.mjs
           test/task-lease-response.test.mjs

@@ -211,4 +211,9 @@ test("private TLS ingress exact path/method/peer/header/host and bounded transpo
   assert.deepEqual(await call(s,{path:recovery,auth:false,headers:controller}),{status:200,body:{schema:1}});
   assert.equal(lifecycleCount, 3);
   assert.equal(count, 1);
+  assert.equal((await call(s, { path: "/task-provisioner/v1/retry", auth: false })).status, 401);
+  assert.equal((await call(s, { path: "/task-provisioner/v1/retry?extra=1" })).status, 404);
+  assert.equal((await call(s, { path: "/task-provisioner/v1/retry", headers: controller })).status, 403);
+  assert.deepEqual(await call(s, { path: "/task-provisioner/v1/retry" }), {status:200,body:{schema:1}});
+  assert.equal(count, 2);
 });

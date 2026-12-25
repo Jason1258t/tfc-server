@@ -357,6 +357,24 @@ test('signed dynamic engineering registration CAS, activation and expiry hold (r
       provisioner.authorize({ url: '/task-provisioner/v1/register', method: 'POST', headers: {}, headersDistinct: {} }),
     { status: 401 },
   );
+  const retryUrl = '/task-provisioner/v1/retry';
+  const retryReq = {url:retryUrl,method:'POST',headers:{'content-type':'application/json'},
+    headersDistinct:{'x-ocw-provisioner':['Bearer '+token]}};
+  assert.equal(provisioner.authorize(retryReq),'retry');
+  assert.throws(()=>provisioner.authorize({...retryReq,method:'GET'}),{status:404});
+  assert.throws(()=>provisioner.authorize({...retryReq,headersDistinct:{}}),{status:401});
+  const retryBody = {
+    schema:1,priorAdmissionId:'a'.repeat(32),priorQueueId:randomUUID(),priorGeneration:1,
+    closureSha256:'c'.repeat(64),physicalReleaseSha256:'d'.repeat(64),openRev:3,
+    taskRef:'tfc:pack/pack:'+tasks[0].id,project:projects[0],sourceCommit:'a'.repeat(40),
+    openWitnessSha256:'e'.repeat(64),policySha256:hash(projectPolicy),failureClass:'route-transport-exhausted',
+    requestedTier:'A',route:{executorId:routeA.executorId,modelId:routeA.modelId,model:routeA.model,
+      gatewayId:routeA.gatewayId,networkProfile:routeA.networkProfile},
+    retryBudget:{usedCalls:1,outputReserved:1250,remainingCalls:11,remainingOutputTokens:13750},
+  };
+  assert.throws(()=>provisioner.retry({...signed(retryBody),signature:'bad'}),{status:403});
+  assert.throws(()=>provisioner.retry(signed({...retryBody,arbitrary:true})),{status:400});
+  assert.throws(()=>provisioner.retry(signed(retryBody)),{status:409}); // no genuine prior released scope
   assert.throws(() => provisioner.stage({ ...reg(a), signature: 'bad' }), { status: 403 });
   for (const mutate of [
     (x) => (x.candidate.input.repository = 'other/repo'),

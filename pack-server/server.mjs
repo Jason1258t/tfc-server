@@ -290,6 +290,7 @@ if (dynamicPolicy) {
   registryDb = new DatabaseSync(path.join(config.dataDir, 'dev.db'));
   registryDb.exec('pragma busy_timeout=1000');
   registry = openEngineeringProvisioner(registryDb, dynamicPolicy, {
+    workerNick: env.DEV_WORKER_NICK ?? 'OpenCode',
     activateProfile: (p) => {
       const row = registry.activeByTask(p.raw.scope.taskId);
       if (!row || row.admission_id !== p.raw.bridge.admissionId) throw new HttpError(409, 'Dynamic profile held');

@@ -13,6 +13,7 @@ import { parsePairedProfile, pairedExecutionPins } from './paired-profile.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
 import { openAuthorityHttp } from './authority-http.mjs';
 import { validEngineeringRetryBudget, checkEngineeringRetryHistory } from './engineering-retry-budget.mjs';
+import { openEngineeringAutoRetry, retryRequestFields } from './engineering-auto-retry.mjs';
 
 export const PROVISIONER_HEADER = 'x-ocw-provisioner';
 const deny = (status = 409) => {
@@ -189,7 +190,8 @@ export function validateProvisionerPolicy(c) {
   if (!unique(c.bridges.map((b) => b.origin))) deny();
   for (const r of c.routeBindings) {
     if (
-      !exact(r, ['executorId', 'modelId', 'gatewayId', 'model', 'networkProfile', 'freeUntil']) ||
+      !exact(r, ['executorId', 'modelId', 'gatewayId', 'model', 'networkProfile', 'freeUntil', ...(Object.hasOwn(r ?? {}, 'tier') ? ['tier'] : [])]) ||
+      (Object.hasOwn(r ?? {}, 'tier') && !['S','A','B','C'].includes(r.tier)) ||
       !c.bridges.some((b) => b.executorId === r.executorId) ||
       ![r.modelId, r.gatewayId, r.networkProfile].every(slug) ||
       !pos(r.freeUntil) ||
@@ -376,7 +378,7 @@ const response = (row, replayed = false) => ({
 export function openEngineeringProvisioner(
   db,
   config,
-  { now = Date.now, loadProfile = parsePairedProfile, activateProfile } = {},
+  { now = Date.now, loadProfile = parsePairedProfile, activateProfile, workerNick = 'OpenCode' } = {},
 ) {
   const policy = validateProvisionerPolicy(config),
     pub = key(policy.provisioner.publicKey),
@@ -493,7 +495,7 @@ export function openEngineeringProvisioner(
     if (!h || h.length !== 1) deny(401);
     const token = /^Bearer (tfcv_[A-Za-z0-9_-]{43})$/.exec(h[0])?.[1];
     if (!token || !timingSafeEqual(tokenHash, createHash('sha256').update(token).digest())) deny(403);
-    const action = /^\/task-provisioner\/v1\/(stage|register|activate|read|pins|release)$/.exec(req.url)?.[1];
+    const action = /^\/task-provisioner\/v1\/(stage|register|activate|read|pins|release|retry)$/.exec(req.url)?.[1];
     if (
       !action ||
       req.method !== 'POST' ||
@@ -531,16 +533,22 @@ export function openEngineeringProvisioner(
       deny();
     return p;
   }
+  function verifyRetryClosure(row) {
+    const body = { schema: 1, request: row.saved.request, completionId: row.release.completionId };
+    const who = { via: 'key', role: 'authority', id: policy.authority.id };
+    const proof = row.release.kind === 'never-admitted'
+      ? readNeverAdmitted(db, row.task_id, body, who)
+      : readAuthorityClosureReceipt(db, row.task_id, row.release.kind, body, who);
+    return proof.closureReceiptSha256;
+  }
+  const autoRetry = openEngineeringAutoRetry(db, {policy,tx,now,workerNick,verifyClosure:verifyRetryClosure});
   function assertRetryBudget(i) {
     const previous = db.prepare('select * from engineering_registration where task_id=? and generation<? order by generation,attempt').all(i.devId, i.generation);
-    checkEngineeringRetryHistory(i, previous, (row) => {
-      const body = { schema: 1, request: row.saved.request, completionId: row.release.completionId };
-      const who = { via: 'key', role: 'authority', id: policy.authority.id };
-      const proof = row.release.kind === 'never-admitted'
-        ? readNeverAdmitted(db, i.devId, body, who)
-        : readAuthorityClosureReceipt(db, i.devId, row.release.kind, body, who);
-      return proof.closureReceiptSha256;
-    });
+    checkEngineeringRetryHistory(i, previous, verifyRetryClosure);
+    autoRetry.assertIntent(i);
+  }
+  function retry(body) {
+    return autoRetry.retry(signed(body,[...retryRequestFields,...(body?.failureClass==='legacy-no-response-owner-approved'?['ownerGrantSha256']:[])]));
   }
   function register(body) {
     const v = signed(body, ['schema', 'candidate', 'profileSha256']);
@@ -821,6 +829,7 @@ export function openEngineeringProvisioner(
     register,
     activate,
     release,
+    retry,
     read,
     pins,
     activeRows: () =>
