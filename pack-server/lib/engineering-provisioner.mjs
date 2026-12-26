@@ -1,3 +1,4 @@
+import { engineeringCancellationGuard, upgradeEngineeringCancellationGuard, openAdminCancellationLedger } from './admin-task-cancellation.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, createPublicKey, timingSafeEqual, verify } from 'node:crypto';
@@ -383,6 +384,7 @@ export function openEngineeringProvisioner(
     policyHash = hash(policy);
   const tokenHash = Buffer.from(policy.provisioner.tokenSha256, 'hex');
   openOrdinaryLaunch(db, true);
+  openAdminCancellationLedger(db);
   db.exec(`create table if not exists engineering_registration(
  admission_id text primary key, task_id integer not null, task_ref text not null, project text not null, queue_id text not null,
  generation integer not null, attempt integer not null, expected_rev integer not null, executor_id text not null,
@@ -400,14 +402,7 @@ export function openEngineeringProvisioner(
  begin select raise(abort,'OCW_REGISTRATION_IMMUTABLE'); end;
  create trigger if not exists engineering_registration_no_delete before delete on engineering_registration begin select raise(abort,'OCW_REGISTRATION_IMMUTABLE'); end;
  create table if not exists engineering_registration_start_marker(task_id integer primary key,claim text not null unique);
- create trigger if not exists engineering_registration_task_guard before update of status,project,queue_generation,branch,assignee,claim_id,claim_ttl,claim_expires_at,worker_may_take,queued_at,rev on tasks
- when exists(select 1 from engineering_registration r where r.task_id=old.id and r.state<>'released' and not (
-   (r.state='ready' and old.status='queued' and new.status='doing' and old.rev=r.expected_rev and new.rev=old.rev+1 and new.project=r.project
-    and new.queue_generation=r.generation and new.assignee='ocworker' and exists(select 1 from engineering_registration_start_marker m where m.task_id=r.task_id and m.claim=r.claim))
-   or (old.status='doing' and new.status in ('todo','review') and new.rev=old.rev+1 and new.project=r.project and new.queue_generation=r.generation
-    and exists(select 1 from ordinary_launch l where l.task_id=r.task_id and l.claim=r.claim and l.closed in ('committed','stopped')))
- ))
- begin select raise(abort,'OCW_REGISTRATION_HELD'); end;
+ ${engineeringCancellationGuard.replace('create trigger ', 'create trigger if not exists ')}
  create trigger if not exists engineering_registration_task_delete before delete on tasks
  when exists(select 1 from engineering_registration r where r.task_id=old.id and r.state<>'released')
  begin select raise(abort,'OCW_REGISTRATION_HELD'); end;
@@ -415,6 +410,7 @@ export function openEngineeringProvisioner(
  when exists(select 1 from engineering_registration r where r.task_id=new.task_id and r.state<>'released' and
    (r.state<>'ready' or r.claim<>new.identity or not exists(select 1 from engineering_registration_start_marker m where m.task_id=r.task_id and m.claim=r.claim)))
  begin select raise(abort,'OCW_REGISTRATION_HELD'); end;`);
+  upgradeEngineeringCancellationGuard(db);
   const get = db.prepare('select * from engineering_registration where admission_id=?');
   const tx = (fn) => {
     db.exec('begin immediate');
@@ -832,7 +828,8 @@ export function openEngineeringProvisioner(
       const row = db
         .prepare("select * from engineering_registration where task_id=? and claim=? and state='ready'")
         .get(id, claim);
-      if (!row || row.expires_at <= now() || row.policy_sha !== policyHash) deny();
+      if (!row || row.expires_at <= now() || row.policy_sha !== policyHash ||
+        db.prepare('select 1 from admin_task_cancellation where task_id=? and (registration_claim=? or launch_claim=?)').get(id, claim, claim)) deny();
       return row;
     },
     reader: (project) => {

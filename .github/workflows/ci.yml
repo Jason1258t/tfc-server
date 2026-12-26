@@ -77,5 +77,6 @@ jobs:
           test/attempt-reconciliation.test.mjs
           test/ordinary-evidence-ledger.test.mjs
           test/ordinary-launch.test.mjs
+          test/admin-task-cancellation.test.mjs
           test/ordinary-legacy-writer.test.mjs
           test/scoped-reconciliation.test.mjs

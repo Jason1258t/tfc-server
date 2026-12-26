@@ -21,6 +21,7 @@ import { openPinnedOrdinaryCheck, commitPinnedChecklist } from './ordinary-check
 import { verifyEngineeringAcceptedRecovery } from './engineering-accepted-recovery.mjs';
 import { openOrdinaryEvidence } from './ordinary-evidence-ledger.mjs';
 import { openOrdinaryLaunch } from './ordinary-launch.mjs';
+import { cancelHeldWorkerTask, openAdminCancellationLedger, upgradeEngineeringCancellationGuard } from './admin-task-cancellation.mjs';
 import { openLinks } from './dev-links.mjs';
 import { devLogRoutes } from './dev-log.mjs';
 import { executeQueueCommand } from './panel-queue.mjs';
@@ -924,7 +925,9 @@ export function openDev(
       scopedReconciliation)
   )
     throw new Error('Нужен отдельный упорядоченный контроллер');
+  openAdminCancellationLedger(db);
   const launch = openOrdinaryLaunch(db, ordinaryLaunchControl);
+  upgradeEngineeringCancellationGuard(db);
   let returnEngineeringStopped;
   if (pair && ordinaryCheckPolicy?.engineeringScope) {
     db.exec(`create table if not exists ordinary_engineering_stopped_return(
@@ -2011,6 +2014,10 @@ export function openDev(
       if (id && !sub && method === 'GET') return [200, taskFull(id, Math.min(500, Number(params.get('notes')) || 50))];
       if (id && !sub && method === 'PATCH') {
         rejectUnknown(b, [...TASK_WRITE, 'baseRev', 'noteKind'], CHECK_HINT);
+        if (b.status === 'dropped') {
+          const cancelled = cancelHeldWorkerTask({ db, tx, getTask, checkRev, addNote: q.addNote }, id, b, who);
+          if (cancelled !== null) return [200, taskFull(cancelled, 20)];
+        }
         return [200, taskFull(updateTask(id, b, by), 20)];
       }
       if (id && sub === 'checks' && method === 'POST') {
@@ -2285,7 +2292,7 @@ export function openDev(
       try {
         return await route(...args);
       } catch (error) {
-        if (error.code === 'ERR_SQLITE_ERROR' && ['OCW_ACTIVE_LAUNCH', 'OCW_REGISTRATION_HELD'].includes(error.message))
+        if (error.code === 'ERR_SQLITE_ERROR' && ['OCW_ACTIVE_LAUNCH', 'OCW_REGISTRATION_HELD', 'OCW_CANCEL_FENCED'].includes(error.message))
           throw new HttpError(409, 'Запуск уже зарезервирован или не подтверждён');
         throw error;
       }
