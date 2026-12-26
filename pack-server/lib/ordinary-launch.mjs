@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from './util.mjs';
+import { adminCancellationTransition, installCancellationAwareGuard, openAdminCancellationLedger } from './admin-task-cancellation.mjs';
 
 const conflict = () => {
   throw new HttpError(409, 'Запуск уже зарезервирован или не подтверждён');
@@ -21,15 +22,15 @@ export function openOrdinaryLaunch(db, enabled) {
   // Старт меняет карточку до enroll, завершение закрывает резерв до setStatus
   // внутри той же транзакции. Чтение, отчёты и чек-лист остаются доступны.
   if (enabled || exists.get()) {
-    for (const [name, event] of [
-      ['owner', 'update of id, status, assignee, branch, project, queue_generation, claim_id'],
-      ['delete', 'delete'],
-    ]) {
-      db.exec(`create trigger if not exists ordinary_launch_guard_${name}
-        before ${event} on tasks
-        when exists(select 1 from ordinary_launch where task_id=old.id and closed is null)
-        begin select raise(abort,'OCW_ACTIVE_LAUNCH'); end`);
-    }
+    openAdminCancellationLedger(db);
+    installCancellationAwareGuard(db, 'ordinary_launch_guard_owner', `create trigger ordinary_launch_guard_owner
+      before update of id, status, assignee, branch, project, queue_generation, claim_id on tasks
+      when exists(select 1 from ordinary_launch where task_id=old.id and closed is null)
+        and not ${adminCancellationTransition}
+      begin select raise(abort,'OCW_ACTIVE_LAUNCH'); end`);
+    db.exec(`create trigger if not exists ordinary_launch_guard_delete before delete on tasks
+      when exists(select 1 from ordinary_launch where task_id=old.id and closed is null)
+      begin select raise(abort,'OCW_ACTIVE_LAUNCH'); end`);
   }
   function active(id) {
     if (!exists.get()) return null;
